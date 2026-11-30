@@ -21,6 +21,14 @@ public struct DownscaleSpec: Equatable, Sendable {
         self.lineHeight = max(1, lineHeight)
     }
     public var pictureHeight: Int { height * lineHeight }
+
+    /// Widths the downscale accepts: the Downscale panel's range. Look files
+    /// are hand-editable, so anything loaded from one goes through
+    /// `clampedWidth`; 0 or a negative width can't make a texture.
+    public static let widthRange = 16...4096
+    public static func clampedWidth(_ width: Int) -> Int {
+        min(widthRange.upperBound, max(widthRange.lowerBound, width))
+    }
 }
 
 /// Encodes one frame of: optional downscale → librashader chain → output texture.
@@ -31,6 +39,15 @@ public struct DownscaleSpec: Equatable, Sendable {
 /// in so the chain can be swapped (different preset) without re-creating the
 /// pipeline.
 public final class Pipeline {
+
+    public enum Error: Swift.Error, LocalizedError {
+        case downscaleTexture(width: Int, height: Int)
+        public var errorDescription: String? {
+            switch self {
+            case let .downscaleTexture(w, h): return "downscale: can't make a \(w)×\(h) texture"
+            }
+        }
+    }
 
     public let context: MetalContext
     private var downscaleCache: (spec: DownscaleSpec, texture: MTLTexture)?
@@ -53,7 +70,7 @@ public final class Pipeline {
                        frameCount: Int) throws -> MTLTexture {
         let chainInput: MTLTexture
         if let spec = downscale {
-            let scratch = obtainDownscaleTexture(for: spec, sourceFormat: inputTexture.pixelFormat)
+            let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: inputTexture.pixelFormat)
             context.downscaler.encode(into: commandBuffer,
                                       source: inputTexture,
                                       destination: scratch,
@@ -131,7 +148,7 @@ public final class Pipeline {
         guard let cb = context.queue.makeCommandBuffer() else {
             throw NtscStage.Error.commandBuffer
         }
-        let scratch = obtainDownscaleTexture(for: spec, sourceFormat: processed.pixelFormat)
+        let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: processed.pixelFormat)
         context.downscaler.encode(into: cb, source: processed,
                                   destination: scratch, method: spec.method)
         cb.commit()
@@ -167,7 +184,7 @@ public final class Pipeline {
     }
 
     private func obtainDownscaleTexture(for spec: DownscaleSpec,
-                                        sourceFormat: MTLPixelFormat) -> MTLTexture {
+                                        sourceFormat: MTLPixelFormat) throws -> MTLTexture {
         if let cached = downscaleCache, cached.spec == spec,
            cached.texture.pixelFormat == sourceFormat {
             return cached.texture
@@ -178,7 +195,9 @@ public final class Pipeline {
         )
         d.usage = [.shaderRead, .shaderWrite]
         d.storageMode = .private
-        let tex = context.device.makeTexture(descriptor: d)!
+        guard let tex = context.device.makeTexture(descriptor: d) else {
+            throw Error.downscaleTexture(width: spec.width, height: spec.height)
+        }
         downscaleCache = (spec, tex)
         return tex
     }

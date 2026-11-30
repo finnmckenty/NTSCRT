@@ -172,7 +172,7 @@ struct LookSettings {
     }
 
     private func setDownscaleWidth(_ state: AppState, _ w: Double) {
-        state.downscaleWidth = Int(min(4096, max(16, w.rounded())))
+        state.downscaleWidth = DownscaleSpec.clampedWidth(Int(min(1e6, max(-1e6, w.rounded()))))
         state.downscalePreset = "Custom"
         state.downscaleEnabled = true
     }
@@ -573,8 +573,8 @@ struct LookSettings {
 
     private mutating func applyTimeline(_ v: Any, _ state: AppState) throws {
         guard let d = v as? [String: Any] else { throw CLIError(message: "\"timeline\" takes {duration, fps, loop}.") }
-        if let s = Self.number(d["duration"]) { state.timelineDuration = min(600, max(0.1, s)) }
-        if let f = Self.number(d["fps"]) { state.timelineFPS = Int(min(120, max(1, f.rounded()))) }
+        if let s = Self.number(d["duration"]) { state.timelineDuration = AppState.clampedTimelineDuration(s) }
+        if let f = Self.number(d["fps"]) { state.timelineFPS = AppState.clampedTimelineFPS(Int(min(1e6, max(-1e6, f.rounded())))) }
     }
 
     // MARK: value parsing

@@ -1201,6 +1201,18 @@ final class AppState {
 
     /// Frames the timeline spans. A video's own frames, or the chosen
     /// duration × frame rate for a still.
+    /// A still's timeline limits, shared by Open Look and the CLI/MCP
+    /// settings. Look files are hand-editable; a huge duration overflows
+    /// `timelineTotalFrames`.
+    static let timelineDurationRange = 0.1...600.0
+    static let timelineFPSRange = 1...120
+    static func clampedTimelineDuration(_ d: Double) -> Double {
+        min(timelineDurationRange.upperBound, max(timelineDurationRange.lowerBound, d))
+    }
+    static func clampedTimelineFPS(_ f: Int) -> Int {
+        min(timelineFPSRange.upperBound, max(timelineFPSRange.lowerBound, f))
+    }
+
     var timelineTotalFrames: Int {
         if let vs = videoSource { return max(1, vs.totalFrames) }
         return max(1, Int((timelineDuration * Double(timelineFPS)).rounded()))
@@ -2240,7 +2252,7 @@ final class AppState {
         }
         if let d = dict["downscale"] as? [String: Any] {
             if let v = d["enabled"] as? Bool { downscaleEnabled = v }
-            if let v = d["width"] as? Int { downscaleWidth = v }
+            if let v = d["width"] as? Int { downscaleWidth = DownscaleSpec.clampedWidth(v) }
             if let v = d["preset"] as? String { downscalePreset = v } else { downscalePreset = "Custom" }
             // Old look files carried an explicit height; it is now derived
             // from the source aspect, so it is intentionally ignored.
@@ -2316,8 +2328,8 @@ final class AppState {
             if let b = v["compare"] as? Bool { compareEnabled = b }
         }
         if let t = dict["timeline"] as? [String: Any] {
-            if let d = t["duration"] as? Double { timelineDuration = d }
-            if let f = t["fps"] as? Int { timelineFPS = f }
+            if let d = t["duration"] as? Double { timelineDuration = Self.clampedTimelineDuration(d) }
+            if let f = t["fps"] as? Int { timelineFPS = Self.clampedTimelineFPS(f) }
             if let rawKeys = t["keys"] as? [[String: Any]] {
                 timelineKeys = rawKeys.compactMap { k in
                     guard let kt = k["t"] as? Double else { return nil }
