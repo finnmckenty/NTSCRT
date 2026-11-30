@@ -4,8 +4,6 @@
 
 **Run video and images through simulated video gear, on Mac and Windows.** NTSCRT passes your media through a digital camera and its compression (webcam, video call, MiniDV), the TV signal ([ntsc-rs](https://github.com/ntsc-rs/ntsc-rs): composite artifacts, chroma bleed, noise), a VHS tape in a VCR, a TV set for the dramatic glitches, and a CRT screen (the shaders RetroArch uses, via [librashader](https://github.com/SnowflakePowered/librashader): scanlines, phosphor masks, glow). Each piece is simulated, so the effects combine the way real gear's did.
 
-Full disclosure: the two hardest parts aren't mine. The signal emulation is ntsc-rs, and the CRT look is the RetroArch shader community's work. NTSCRT is the app built around them, native on Mac and on Windows: it joins them into one pipeline and adds its own pieces on top, including the Digital video, VCR and Glitch stages, Screen Loop video feedback, cropping, a keyframe timeline, video and GIF export, a command-line renderer, and an MCP server for AI apps.
-
 **Works with Claude and other AI apps (MCP).** NTSCRT includes a built-in [MCP](https://modelcontextprotocol.io) server, so Claude Desktop, Claude Code, Cursor and other MCP clients can make analog video looks for you. Describe "a moldy rental tape in a dirty VCR, played on an old TV", and the AI previews frames, adjusts the VHS, CRT and glitch settings, animates them if you ask, and renders the video on your computer. One click sets it up: **NTSCRT > Connect to Claude…** on the Mac, **Help > Connect to Claude…** on Windows. See [Using NTSCRT from Claude](#using-ntscrt-from-claude-mcp).
 
 ```
