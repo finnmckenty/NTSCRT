@@ -367,6 +367,31 @@ The librashader Metal runtime is **not thread-safe**. All chain calls must happe
 - **Phase 2**: SwiftUI app shell (sidebar with shader picker / params / downscale / export, MTKView preview). Needs full Xcode.
 - **Phase 3**: video. `AVAssetReader` for input, `AVAssetWriterInputPixelBufferAdaptor` for MP4 export, scrub-only preview.
 
+## Windows: which graphics adapter, and what happens when it fails
+
+From the bug reports of late November 2026 (issues #10 to #14: a black preview, a clip that closes the app, an app that won't start), investigated 2026-11-29 with 0.30.0 in the VM.
+
+**The engine's adapter** (`Engine::new`, `choose_adapter` in `port/engine/src/lib.rs`). The engine has its own wgpu 28 device (the window's is eframe's, wgpu 30). It used to take whatever `request_adapter` gave for high performance, which looks only at the device's type (discrete, integrated, unknown, virtual, CPU), not at what it can do.
+
+- wgpu refuses a DirectX 12 device of Resource Binding Tier 1 (`wgpu-hal dx12/adapter.rs`: Intel Haswell and Broadwell), and Intel has no Vulkan on Windows for those, so such a PC's adapters are its OpenGL driver (integrated) and Windows' software DirectX 12 (CPU): wgpu picks OpenGL.
+- An OpenGL driver older than 4.3 has no compute shaders, and every stage here is one. Chosen anyway, the first `create_compute_pipeline` failed validation ("Downlevel flags DownlevelFlags(COMPUTE_SHADERS) are required but not supported on the device"), wgpu's default handler panicked, and the render thread died before it had sent the adapter's name: a black preview under "GPU: starting…" (#10's screenshot). Reproduced by building wgpu-hal with `supports_compute = false` in the VM: every launch.
+- Now the adapters are listed and the first in wgpu's own order **that can run the engine** is taken (compute shaders, five storage buffers and a storage texture a stage: `AdapterTraits::unusable`). On a PC where all can, the choice is what it was. Where only software DirectX 12 can, it is used and the status line says so ("software rendering, slow": in the VM about 5 s a frame for a still; a real PC is faster, not fast). Where nothing can, the status line says what was found.
+
+**Shader chains on OpenGL** (`port/librashader-wgpu-push-constants.patch`, second hunk). librashader builds a chain's passes on a rayon pool; wgpu's OpenGL backend has one context behind a lock that panics after a second's wait (`wgpu-hal gles/wgl.rs`: "Could not lock adapter context. This is most-likely a deadlock."), and a pass's pipeline can hold it longer than that while it compiles. With crt-royale on OpenGL a cold start killed the render thread (reproduced with the released 0.30.0 in the VM, `NTSCRT_BACKEND=gl`; every time with 0.4 s added to each pipeline's compile). The engine now passes the adapter in the chain's options and the patch builds on one thread when it is OpenGL. The default look did not fail in the VM even with 1.1 s added, so this is not shown to be what #14 (Intel HD 6000, default looks) sees.
+
+**When something fails anyway** (`port/app/src/crash.rs`, `worker.rs`). The Windows build has no console, and nothing caught a panic: the render thread's left a black preview and a window that carried on; the window's own closed the app; a window that couldn't start was nothing at all.
+
+- A panic hook appends every panic to `%LOCALAPPDATA%\NTSCRT\crash.log` with the version, Windows build and adapter.
+- The render thread's work runs under `catch_unwind`: the window is told (`Event::Failed`), sends the picture and the last request again, and the thread starts over with a new engine, twice; after that the preview says it has stopped, why, and where the log is.
+- A panic on the window's thread, or `eframe::run_native` failing, shows a message box with the reason and the log's path.
+- An export whose thread panics reports "Export failed" (it said "Exporting…" forever).
+- A clip or picture that can't be opened says so in the empty preview (the error was drawn only over a picture).
+- `media/src/mf.rs` `pixels()` checks a 2D buffer holds the rows it is about to read.
+
+**Not found:** why opening a clip closes the app for #12. Some 60 launches in the VM (fourteen kinds of clip, playing, the window and the engine each on OpenGL and on software DirectX 12, under load) never exited. The VM has no hardware DirectX 12 or Vulkan and CI renders in software, so the path most PCs take is not exercised by anything here. The crash log is what will say.
+
+**To reproduce the old failures** (the VM's own copies, put back afterwards): `build/win-vm/patch.ps1 <delay ms> <compute on|off> <pool par|single>` edits wgpu-hal in the VM's cargo registry and the vendored librashader and rebuilds; `exp.ps1 gl:default auto:royale …` runs the cases with stderr captured. (`build/` is not in git: the scripts are a few lines each.)
+
 ## CRT render size (the preview and exports)
 
 CRT shaders draw scanlines and masks in output pixels, so the size the chain renders at is part of the look. It renders at one size for a picture, and the preview and every export are that render scaled (2026-11-25; Finn: "Export and preview should look exactly the same").

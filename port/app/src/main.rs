@@ -19,6 +19,7 @@ mod claude;
 mod cli;
 mod clip_frames;
 mod connect_ui;
+mod crash;
 mod digital_panel;
 mod export;
 mod frame_cache;
@@ -1481,7 +1482,14 @@ impl App {
 
     fn preview(&mut self, ui: &mut egui::Ui) {
         let Some((_, w, h)) = self.source else {
-            ui.centered_and_justified(|ui| ui.label("Open an image (or drop one here) to start."));
+            // Nothing open — or it couldn't be opened: say why here, where
+            // the picture would have been (a clip Windows can't decode used
+            // to leave this as if nothing had been tried).
+            let error = self.error.clone();
+            ui.centered_and_justified(|ui| match error {
+                Some(e) => ui.label(egui::RichText::new(e).color(egui::Color32::LIGHT_RED)),
+                None => ui.label("Open an image (or drop one here) to start."),
+            });
             return;
         };
         let ctx = ui.ctx().clone();
@@ -1691,6 +1699,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // NTSCRT_TEST_PANIC=main: the window's own thread failing, once a
+        // picture is up (for checking the message and the log).
+        if self.shown_seq != 0 && std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "main") {
+            panic!("NTSCRT_TEST_PANIC: the window's thread failing on purpose");
+        }
         if let Some(p) = &mut self.profile {
             p.painted();
         }
@@ -1709,6 +1722,24 @@ impl eframe::App for App {
             let (seq, result, millis) = match e {
                 Event::Adapter(a) => {
                     self.adapter = a;
+                    continue;
+                }
+                Event::Failed { message, fatal: true } => {
+                    // It has failed over and over: no preview, and say why.
+                    self.error = Some(format!("The preview has stopped: {message}\nPlease send {} with a bug report.", crash::log_path().display()));
+                    self.status = "The preview has stopped".into();
+                    continue;
+                }
+                Event::Failed { message, fatal: false } => {
+                    // The render thread has started again with a new engine,
+                    // which has no picture yet: send it, and ask again.
+                    self.status = format!("The preview restarted after an error: {message}");
+                    if let Some(img) = &self.still {
+                        let _ = self.requests.send(Request::Still(img.clone()));
+                    } else if let (Some(_), Some(path)) = (&self.source, &self.source_path) {
+                        let _ = self.requests.send(Request::Video(path.clone()));
+                    }
+                    self.sent = None;
                     continue;
                 }
                 Event::Cached(n) => {
@@ -1839,7 +1870,16 @@ impl eframe::App for App {
         }
 
         if let Some((_, rx)) = &self.export_job {
-            if let Ok(r) = rx.try_recv() {
+            // (Disconnected: the export's thread panicked — in the graphics
+            // driver's hands, as a rule. It used to say "Exporting…" forever.)
+            let done = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(format!("{} (details in {})", crash::take_last().unwrap_or_else(|| "it stopped unexpectedly".into()), crash::log_path().display())))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(r) = done {
                 self.export_status = match r {
                     Ok(m) => m,
                     Err(e) => format!("Export failed: {e}"),
@@ -2000,11 +2040,41 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
+    // From here on a failure leaves a log, and says so (crash.rs).
+    crash::note("os", os_version());
+    crash::install();
     let result = eframe::run_native("NTSCRT", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    if let Err(e) = &result {
+        crash::startup_failed(&e.to_string());
+    }
     if let Some(failures) = selftest_failures {
         std::process::exit(if failures == 0 && result.is_ok() { 0 } else { 1 });
     }
     result
+}
+
+/// Which Windows this is, for the crash log: its build number from the
+/// registry (22000 and up is Windows 11; `GetVersionEx` answers 8 to a
+/// program without a manifest).
+fn os_version() -> String {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+        let read = |name: windows::core::PCWSTR| -> Option<String> {
+            let mut buffer = [0u16; 128];
+            let mut bytes = (buffer.len() * 2) as u32;
+            let ok = unsafe {
+                RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), name, RRF_RT_REG_SZ, None, Some(buffer.as_mut_ptr() as _), Some(&mut bytes))
+            };
+            ok.is_ok().then(|| String::from_utf16_lossy(&buffer[..(bytes as usize / 2).min(buffer.len())]).trim_end_matches('\0').to_string())
+        };
+        if let Some(build) = read(w!("CurrentBuildNumber")) {
+            let name = if build.parse::<u32>().is_ok_and(|b| b >= 22000) { "Windows 11" } else { "Windows 10 or older" };
+            return format!("{name}, build {build} {}", read(w!("DisplayVersion")).unwrap_or_default()).trim().to_string();
+        }
+    }
+    std::env::consts::OS.to_string()
 }
 
 /// Show a file in Explorer (Finder on the Mac).

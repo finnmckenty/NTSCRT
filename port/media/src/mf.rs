@@ -189,6 +189,16 @@ impl Reader {
                     buffer.Unlock2D()?;
                     bail!("bad video frame pitch ({pitch} for {w} px)");
                 }
+                // The rows read below are the media type's, not this buffer's
+                // own count: a buffer with fewer (the picture's size changing
+                // part way through a clip) was read past its end. Its
+                // contents without padding are at least width × rows.
+                if let Ok(have) = buffer.GetContiguousLength() {
+                    if (have as usize) < wu * 4 * hu {
+                        buffer.Unlock2D()?;
+                        bail!("short video frame ({have} bytes for {w} × {h})");
+                    }
+                }
                 for y in 0..hu {
                     let row = top.offset(y as isize * pitch as isize);
                     put(std::slice::from_raw_parts(row, wu * 4));

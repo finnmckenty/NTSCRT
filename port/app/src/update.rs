@@ -55,8 +55,13 @@ pub enum Outcome {
 
 /// Ask the feed for the latest release and compare it with `current`.
 pub fn check(current: &str) -> Outcome {
-    match fetch().and_then(|v| release_from(&v)) {
-        Ok(r) => compare(current, r),
+    match fetch() {
+        // A release without a Windows download isn't one to offer here.
+        Ok(v) if !has_download(&v) => Outcome::UpToDate { latest: current.to_owned() },
+        Ok(v) => match release_from(&v) {
+            Ok(r) => compare(current, r),
+            Err(e) => Outcome::Failed(format!("{e:#}")),
+        },
         Err(e) => Outcome::Failed(format!("{e:#}")),
     }
 }
@@ -90,6 +95,16 @@ fn fetch() -> Result<Value> {
         })?
         .into_string()?;
     Ok(serde_json::from_str(&body)?)
+}
+
+/// Whether a release has the Windows package. One made for the Mac alone
+/// (0.29.0) was offered here with nothing to download. An answer without a
+/// list of files (a test feed) counts as having it.
+fn has_download(v: &Value) -> bool {
+    match v["assets"].as_array() {
+        Some(assets) => assets.iter().any(|a| a["name"].as_str().is_some_and(|n| n.ends_with("-windows-x64.zip"))),
+        None => true,
+    }
 }
 
 fn release_from(v: &Value) -> Result<Release> {
@@ -366,6 +381,16 @@ mod tests {
         let r = release_from(&v).unwrap();
         assert_eq!(r.version, "0.23.0");
         assert_eq!(r.notes, "Windows preview\n\n• Smoother playback. Uses ntscrt.exe.\n  • nested");
+    }
+
+    /// A release is offered only when it has the Windows package.
+    #[test]
+    fn a_release_without_the_windows_package_is_not_offered() {
+        let mac_only = serde_json::json!({"tag_name": "v9.0.0", "assets": [{"name": "NTSCRT-9.0.0.dmg"}, {"name": "ntscrt-mcp-9.0.0.mcpb"}]});
+        let both = serde_json::json!({"tag_name": "v9.0.0", "assets": [{"name": "NTSCRT-9.0.0.dmg"}, {"name": "NTSCRT-9.0.0-windows-x64.zip"}]});
+        let no_list = serde_json::json!({"tag_name": "v9.0.0"});
+        assert!(!has_download(&mac_only));
+        assert!(has_download(&both) && has_download(&no_list));
     }
 
     #[test]

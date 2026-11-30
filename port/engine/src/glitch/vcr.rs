@@ -317,7 +317,7 @@ pub struct VcrGpu {
 /// Each kernel and the bindings it uses (only those: WebGPU allows 8
 /// storage buffers per stage). 13 and 14 are the input and output
 /// pictures.
-const KERNELS: [(&str, &[u32]); 9] = [
+pub(crate) const KERNELS: [(&str, &[u32]); 9] = [
     ("vcr_record", &[0, 2, 13, 15]),
     ("vcr_tape", &[0, 1, 3]),
     ("vcr_magnet", &[0, 1, 2, 3, 4, 15]),

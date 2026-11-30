@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use librashader::presets::{get_parameter_meta, ShaderFeatures, ShaderPreset};
-use librashader::runtime::wgpu::{FilterChain, WgpuOutputView};
+use librashader::runtime::wgpu::{FilterChain, FilterChainOptions, WgpuOutputView};
 use librashader::runtime::{FilterChainParameters, Size, Viewport};
 use ntsc_rs::settings::standard::NtscEffectFullSettings;
 use ntsc_rs::settings::SettingsList;
@@ -389,15 +389,95 @@ fn texture(device: &wgpu::Device, (w, h): (u32, u32), usage: wgpu::TextureUsages
     })
 }
 
+/// What the engine needs to know of a graphics adapter to choose one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdapterTraits {
+    pub device_type: wgpu::DeviceType,
+    /// Compute shaders (every stage here runs as one).
+    pub compute: bool,
+    pub storage_buffers_per_stage: u32,
+    pub storage_textures_per_stage: u32,
+}
+
+impl AdapterTraits {
+    fn of(adapter: &wgpu::Adapter) -> Self {
+        let limits = adapter.limits();
+        Self {
+            device_type: adapter.get_info().device_type,
+            compute: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+            storage_buffers_per_stage: limits.max_storage_buffers_per_shader_stage,
+            storage_textures_per_stage: limits.max_storage_textures_per_shader_stage,
+        }
+    }
+
+    /// The most storage buffers one of the engine's pipelines binds (the
+    /// VCR's kernels, vcr.rs KERNELS), and its one storage texture.
+    const STORAGE_BUFFERS: u32 = 5;
+
+    /// Why the engine can't run on this adapter, if it can't.
+    pub fn unusable(&self) -> Option<&'static str> {
+        if !self.compute {
+            Some("no compute shaders (OpenGL older than 4.3)")
+        } else if self.storage_buffers_per_stage < Self::STORAGE_BUFFERS || self.storage_textures_per_stage < 1 {
+            Some("too few storage buffers")
+        } else {
+            None
+        }
+    }
+
+    /// wgpu's own order for a high-performance adapter: a discrete GPU,
+    /// an integrated one, an unknown one, a virtual one, the CPU.
+    fn rank(&self) -> u8 {
+        match self.device_type {
+            wgpu::DeviceType::DiscreteGpu => 1,
+            wgpu::DeviceType::IntegratedGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::VirtualGpu => 4,
+            wgpu::DeviceType::Cpu => 5,
+        }
+    }
+}
+
+/// Which of `adapters` (in the order wgpu lists them) the engine runs on:
+/// the one wgpu's `request_adapter` would pick for high performance, unless
+/// the engine can't run on it — then the next that it can.
+///
+/// wgpu doesn't look at what an adapter can do. On a PC whose only hardware
+/// path is an OpenGL driver without compute shaders it picked that driver
+/// ahead of Windows' software DirectX 12; the first compute pipeline then
+/// failed validation, wgpu panicked, and the preview's thread died before it
+/// had said anything: a black preview under "GPU: starting…" (issue #10).
+pub fn choose_adapter(adapters: &[AdapterTraits]) -> Option<usize> {
+    let mut order: Vec<usize> = (0..adapters.len()).collect();
+    order.sort_by_key(|&i| adapters[i].rank());
+    order.into_iter().find(|&i| adapters[i].unusable().is_none())
+}
+
+/// The adapter in use, for the shader chains (they are built one pass at a
+/// time on OpenGL: see port/librashader-wgpu-push-constants.patch).
+static ADAPTER_IN_USE: std::sync::Mutex<Option<wgpu::AdapterInfo>> = std::sync::Mutex::new(None);
+
 impl Engine {
     pub fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(), ..Default::default() });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))?;
+        let mut adapters = pollster::block_on(instance.enumerate_adapters(backends()));
+        let traits: Vec<AdapterTraits> = adapters.iter().map(AdapterTraits::of).collect();
+        let Some(chosen) = choose_adapter(&traits) else {
+            let found: Vec<String> = adapters
+                .iter()
+                .zip(&traits)
+                .map(|(a, t)| format!("{} ({:?}): {}", a.get_info().name, a.get_info().backend, t.unusable().unwrap_or("usable")))
+                .collect();
+            return Err(anyhow!(
+                "no graphics adapter here can run the effects (they need compute shaders: DirectX 12, Vulkan or OpenGL 4.3). Found: {}",
+                if found.is_empty() { "none".to_string() } else { found.join("; ") }
+            ));
+        };
+        let adapter = adapters.swap_remove(chosen);
         let info = adapter.get_info();
+        if let Ok(mut in_use) = ADAPTER_IN_USE.lock() {
+            *in_use = Some(info.clone());
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ntscrt-engine"),
             required_features: wgpu::Features::empty(),
@@ -547,6 +627,12 @@ impl Engine {
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    /// The effects run on the CPU (Windows' software DirectX 12): the PC's
+    /// own graphics driver can't run them. It works, slowly.
+    pub fn software(&self) -> bool {
+        self.info.device_type == wgpu::DeviceType::Cpu
     }
 
     pub fn set_source(&mut self, image: Image) {
@@ -1071,7 +1157,10 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
         *slot = None;
         let initial = preset_parameters(&shader.preset)?.into_iter().map(|p| (p.name, p.initial)).collect();
         let preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
-        let chain = FilterChain::load_from_preset(preset, device, queue, None).map_err(|e| anyhow!("shader {}: {e}", shader.preset.display()))?;
+        // The adapter, so the chain builds its passes one at a time on
+        // OpenGL; the pipeline cache stays off, as it was.
+        let options = FilterChainOptions { force_no_mipmaps: false, enable_cache: false, adapter_info: ADAPTER_IN_USE.lock().ok().and_then(|a| a.clone()) };
+        let chain = FilterChain::load_from_preset(preset, device, queue, Some(&options)).map_err(|e| anyhow!("shader {}: {e}", shader.preset.display()))?;
         *slot = Some(Chain { preset: shader.preset.clone(), chain, initial });
     }
     let c = slot.as_mut().expect("loaded");
@@ -1085,4 +1174,53 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
     // (CRT Sim's BloomPower into Glow, issue #7), and looks saved with one
     // can too. The command line checks the names people type itself.
     Ok(())
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use wgpu::DeviceType::*;
+
+    fn a(device_type: wgpu::DeviceType, compute: bool) -> AdapterTraits {
+        AdapterTraits { device_type, compute, storage_buffers_per_stage: 8, storage_textures_per_stage: 8 }
+    }
+
+    /// Where every adapter can run the engine, the choice is wgpu's own:
+    /// discrete before integrated before unknown before the CPU, and the
+    /// first listed among equals (wgpu lists Vulkan, then DirectX 12, then
+    /// OpenGL).
+    #[test]
+    fn picks_what_wgpu_would_when_all_can_run_it() {
+        assert_eq!(choose_adapter(&[a(IntegratedGpu, true), a(DiscreteGpu, true), a(Cpu, true)]), Some(1));
+        assert_eq!(choose_adapter(&[a(IntegratedGpu, true), a(IntegratedGpu, true), a(Cpu, true)]), Some(0));
+        assert_eq!(choose_adapter(&[a(Cpu, true), a(Other, true)]), Some(1));
+        assert_eq!(choose_adapter(&[a(Cpu, true)]), Some(0));
+    }
+
+    /// An OpenGL driver without compute shaders is passed over for Windows'
+    /// software DirectX 12 (issue #10: wgpu picked the driver, and the
+    /// engine's first compute pipeline panicked).
+    #[test]
+    fn passes_over_an_adapter_without_compute_shaders() {
+        // (Software DirectX 12, then the integrated GPU's old OpenGL driver:
+        // the order wgpu lists them in.)
+        let old_intel = [a(Cpu, true), a(IntegratedGpu, false)];
+        assert_eq!(choose_adapter(&old_intel), Some(0));
+        assert_eq!(old_intel[1].unusable(), Some("no compute shaders (OpenGL older than 4.3)"));
+        // A newer driver on the same PC is still preferred to the CPU.
+        assert_eq!(choose_adapter(&[a(Cpu, true), a(IntegratedGpu, true)]), Some(1));
+        // Nothing that can run it: none, not a panic later.
+        assert_eq!(choose_adapter(&[a(IntegratedGpu, false)]), None);
+        assert_eq!(choose_adapter(&[]), None);
+    }
+
+    /// The VCR's kernels bind five storage buffers and a storage texture.
+    #[test]
+    fn needs_room_for_the_vcrs_buffers() {
+        let few = AdapterTraits { device_type: DiscreteGpu, compute: true, storage_buffers_per_stage: 4, storage_textures_per_stage: 4 };
+        assert!(few.unusable().is_some());
+        assert_eq!(choose_adapter(&[few, a(Cpu, true)]), Some(1));
+        let most = crate::glitch::vcr::KERNELS.iter().map(|(_, binds)| binds.iter().filter(|b| ![0, 13, 14].contains(*b)).count()).max().unwrap();
+        assert_eq!(most as u32, AdapterTraits::STORAGE_BUFFERS, "vcr.rs KERNELS: the most storage buffers one kernel binds");
+    }
 }

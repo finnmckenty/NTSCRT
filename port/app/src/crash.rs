@@ -1,0 +1,170 @@
+//! What happens when something in the app fails where nobody is looking.
+//!
+//! The Windows build has no console (`windows_subsystem = "windows"`), so a
+//! panic used to leave no trace: on the preview's thread it left a black
+//! preview and a window that carried on as if nothing had happened; on the
+//! window's thread the app closed without a word; a window that couldn't
+//! start was a click on the icon and nothing (issues #10 to #14, 0.30.0).
+//!
+//! Now every panic is written to a log the user can send
+//! (`%LOCALAPPDATA%\NTSCRT\crash.log`), the thread that failed can say why
+//! (`last`), and a failure of the window's own thread, or of the window to
+//! start at all, shows a message first.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The last panic's one-line description, for the thread that caught it.
+static LAST: Mutex<Option<String>> = Mutex::new(None);
+/// What the log says of this run: the version, and the graphics adapter once
+/// it is known.
+static CONTEXT: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+
+/// Where the log is kept.
+pub fn log_path() -> PathBuf {
+    let dir = std::env::var_os("NTSCRT_CRASH_DIR")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("NTSCRT");
+    dir.join("crash.log")
+}
+
+/// Note something worth knowing about this run in any later log entry.
+pub fn note(key: &'static str, value: impl Into<String>) {
+    if let Ok(mut c) = CONTEXT.lock() {
+        let value = value.into();
+        match c.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = value,
+            None => c.push((key, value)),
+        }
+    }
+}
+
+/// The last panic's description (and forget it).
+pub fn take_last() -> Option<String> {
+    LAST.lock().ok().and_then(|mut l| l.take())
+}
+
+/// Append an entry to the log. Never fails loudly: this runs while things
+/// are already going wrong.
+pub fn log(what: &str) {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // (Kept short: start over past a megabyte.)
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let context = CONTEXT.lock().map(|c| c.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    let _ = writeln!(f, "[unix {when}] NTSCRT {} ({}); {context}\n{what}\n", crate::update::current_version(), std::env::consts::OS);
+}
+
+/// A panic's payload as text.
+fn payload(info: &std::panic::PanicHookInfo) -> String {
+    let p = info.payload();
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into())
+}
+
+/// The first line of a panic's message, without the long path to a crate's
+/// source: what a status line has room for.
+fn brief(message: &str, location: &str) -> String {
+    let first = message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(no message)");
+    // wgpu's validation errors say what failed on the lines after "Caused by:".
+    let cause: Vec<&str> = message.lines().map(str::trim).skip_while(|l| *l != "Caused by:").skip(1).take(2).filter(|l| !l.is_empty()).collect();
+    let place = location.rsplit(['\\', '/']).next().unwrap_or(location);
+    if cause.is_empty() {
+        format!("{first} ({place})")
+    } else {
+        format!("{first}: {} ({place})", cause.join(" "))
+    }
+}
+
+/// Log every panic, remember it for whoever catches it, and when it is the
+/// window's own thread (the app is about to close) say so first.
+pub fn install() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed").to_string();
+        let location = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "unknown place".into());
+        let message = payload(info);
+        log(&format!("panic on the {name} thread at {location}:\n{message}"));
+        if let Ok(mut last) = LAST.lock() {
+            *last = Some(brief(&message, &location));
+        }
+        before(info);
+        if name == "main" {
+            alert(&format!(
+                "NTSCRT ran into a problem and has to close.\n\n{}\n\nThe details are in:\n{}\n\nPlease send that file with a bug report: github.com/finnmckenty/NTSCRT/issues",
+                brief(&message, &location),
+                log_path().display()
+            ));
+        }
+    }));
+}
+
+/// The window couldn't start (no graphics adapter it can draw with, most
+/// likely): log it and say so, where there used to be nothing at all.
+pub fn startup_failed(error: &str) {
+    log(&format!("the window couldn't start: {error}"));
+    alert(&format!(
+        "NTSCRT couldn't open its window.\n\n{error}\n\nThis usually means the graphics driver is too old or missing: NTSCRT needs DirectX 12, Vulkan or OpenGL 3.3 to draw its window. Updating the graphics driver may fix it.\n\nThe details are in:\n{}",
+        log_path().display()
+    ));
+}
+
+/// A message box (Windows); elsewhere, and under the scripted hooks, stderr.
+pub fn alert(text: &str) {
+    eprintln!("{text}");
+    if std::env::var_os("NTSCRT_NO_ALERTS").is_some() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("NTSCRT"), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A status line gets the message's first line and where it came from,
+    /// and for a wgpu validation error what failed.
+    #[test]
+    fn a_panic_is_described_in_a_line() {
+        assert_eq!(
+            brief("Could not lock adapter context. This is most-likely a deadlock.", r"C:\Users\x\.cargo\registry\src\index\wgpu-hal-28.0.1\src\gles\device.rs:542"),
+            "Could not lock adapter context. This is most-likely a deadlock. (device.rs:542)"
+        );
+        let wgpu = "wgpu error: Validation Error\n\nCaused by:\n  In Device::create_compute_pipeline, label = 'downscale_nearest'\n    Downlevel flags DownlevelFlags(COMPUTE_SHADERS) are required but not supported on the device.\nThis is not an invalid use";
+        assert_eq!(
+            brief(wgpu, "wgpu_core.rs:1537"),
+            "wgpu error: Validation Error: In Device::create_compute_pipeline, label = 'downscale_nearest' Downlevel flags DownlevelFlags(COMPUTE_SHADERS) are required but not supported on the device. (wgpu_core.rs:1537)"
+        );
+        assert_eq!(brief("", "a.rs:1"), "(no message) (a.rs:1)");
+    }
+
+    /// The log is written where it is asked for, and carries the run's notes.
+    #[test]
+    fn the_log_is_written_with_its_notes() {
+        let dir = std::env::temp_dir().join(format!("ntscrt-crash-test-{}", std::process::id()));
+        std::env::set_var("NTSCRT_CRASH_DIR", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        note("gpu", "Test adapter (Gl)");
+        log("something failed");
+        let text = std::fs::read_to_string(log_path()).unwrap();
+        assert!(text.contains("something failed") && text.contains("gpu: Test adapter (Gl)") && text.contains("NTSCRT "), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::remove_var("NTSCRT_CRASH_DIR");
+    }
+}

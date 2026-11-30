@@ -43,6 +43,11 @@ pub enum Request {
 
 pub enum Event {
     Adapter(String),
+    /// The render thread failed (a panic, in the graphics driver's hands as
+    /// a rule). Not `fatal`: it has started again with a new engine, and
+    /// wants the picture and the last request sent again. `fatal`: it has
+    /// stopped for good.
+    Failed { message: String, fatal: bool },
     Opened(Result<VideoInfo, String>),
     /// `frame`: while a clip plays, the clip frame this picture is.
     Rendered { seq: u64, result: Result<Image, String>, millis: u128, source: Option<Image>, frame: Option<usize> },
@@ -65,20 +70,62 @@ enum Media {
     Video(Arc<Prefetch>),
 }
 
+/// How many times the render thread starts over after failing, before it
+/// gives up (a failure that repeats is not going to stop).
+const RESTARTS: usize = 2;
+
+/// The render thread. A panic in it — until 0.30.0 that was the end of the
+/// preview, with the window none the wiser: black, and no word why — is
+/// caught: it is logged (crash.rs), the window is told, and the thread
+/// starts again with a new engine, a few times.
 pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Context) {
     let send = |e: Event| {
         let _ = events.send(e);
         ctx.request_repaint();
     };
+    let mut failures = 0;
+    loop {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&requests, &send)));
+        if outcome.is_ok() {
+            // The window closed, or there is no graphics device to use.
+            return;
+        }
+        failures += 1;
+        let message = crate::crash::take_last().unwrap_or_else(|| "an unknown error".into());
+        let fatal = failures > RESTARTS;
+        send(Event::Failed { message, fatal });
+        if fatal {
+            return;
+        }
+    }
+}
+
+fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
     let mut engine = match Engine::new() {
         Ok(e) => e,
         Err(e) => {
+            crate::crash::log(&format!("no graphics device: {e:#}"));
             send(Event::Adapter(format!("No graphics device: {e}")));
             return;
         }
     };
     let a = engine.adapter_info();
-    send(Event::Adapter(format!("{} ({:?})", a.name, a.backend)));
+    let adapter = if engine.software() {
+        // (Windows' software DirectX 12: the PC's own driver can't run the
+        // effects. Say so: it is slow, and the user should know why.)
+        format!("{} ({:?}) — software rendering, slow: this PC's graphics driver can't run the effects", a.name, a.backend)
+    } else {
+        format!("{} ({:?})", a.name, a.backend)
+    };
+    crate::crash::note("gpu", format!("{} ({:?}, {:?}, driver {} {})", a.name, a.backend, a.device_type, a.driver, a.driver_info));
+    send(Event::Adapter(adapter));
+    // NTSCRT_TEST_PANIC=worker: fail on the first render, as a graphics
+    // driver might (for checking that the window says so and carries on).
+    // ("worker": once; "worker-always": every time, so it gives up.)
+    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let always = std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "worker-always");
+    let once = std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "worker") && !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let test_panic = always || once;
     // Long exact re-runs (a VCR or Digital knob turned on a paused clip, a
     // far scrub) go to threads of their own; the preview shows a quick
     // version meanwhile and is rendered again when they land.
@@ -236,6 +283,9 @@ pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Contex
             }
         }
         let Some(Request::Render { seq, mut settings, plan, full, frame, crop, want_source, playing }) = render else { continue };
+        if test_panic {
+            panic!("NTSCRT_TEST_PANIC: the render thread failing on purpose");
+        }
         last_render = Some((seq, settings.clone(), plan, full, frame, crop, want_source, playing));
         if !playing {
             if let Some(p) = producer.take() {
