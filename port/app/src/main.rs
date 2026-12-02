@@ -28,6 +28,7 @@ mod vcr_panel;
 mod ntsc_panel;
 mod prefetch;
 mod producer;
+mod recover;
 mod screen_loop;
 mod shader_panel;
 mod timeline_ui;
@@ -253,6 +254,13 @@ struct App {
     /// smoothed, and the value the sound is held back by (moved only when
     /// the smoothed one has left it by 50 ms, so it doesn't creep).
     audio_latency: Option<(f64, f64)>,
+    /// Said in the status bar for the rest of the run (a restart after a
+    /// graphics failure: recover.rs).
+    notice: Option<String>,
+    test_lost: bool,
+    /// What a restart would be given, and when it was last brought up to date.
+    remembered: Option<recover::Snapshot>,
+    remembered_at: Instant,
 }
 
 impl App {
@@ -263,7 +271,24 @@ impl App {
         std::thread::spawn(move || worker::run(req_rx, ev_tx, ctx));
         let scripted = ["NTSCRT_UI_SNAPSHOT", "NTSCRT_EXPORT", "NTSCRT_SCREEN_LOOP_RENDER", "NTSCRT_CONNECT_SELFTEST"].iter().any(|k| std::env::var_os(k).is_some());
         let mut app = Self::base(req_tx, ev_rx, &cc.egui_ctx, scripted);
+        if let Some(state) = &cc.wgpu_render_state {
+            recover::watch_window(state);
+        }
+        if let Some(memory) = recover::video_memory() {
+            crash::note("video memory", memory);
+        }
         app.apply_launch_hooks();
+        // Started again after the window's graphics device was lost: the
+        // picture and the look the last run had, and a word about it.
+        if let Some((snapshot, notice)) = recover::take_over() {
+            if let Some(p) = snapshot.source.filter(|p| p.exists()) {
+                app.open(&p);
+            }
+            if let Ok(look) = Look::parse(&snapshot.look) {
+                app.apply_look(look, snapshot.look_name);
+            }
+            app.notice = Some(notice);
+        }
         app
     }
 
@@ -281,6 +306,10 @@ impl App {
             requests,
             events,
             adapter: "starting…".into(),
+            notice: None,
+            test_lost: false,
+            remembered: None,
+            remembered_at: Instant::now(),
             shaders: find_shaders(),
             source: None,
             downscale: true,
@@ -463,9 +492,15 @@ impl App {
         self.source_path = Some(path.to_path_buf());
         self.still = None;
         self.audio = None;
-        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
             // The worker opens it and reports its size (see Event::Opened).
+            // Until then the size is (0, 0), and nothing is laid out or
+            // asked for (see `preview`).
             self.source = Some((name, 0, 0));
+            self.texture = None;
+            // (What is open, for any later entry in the crash log: its kind
+            // and size, never its name.)
+            crash::note("picture", format!("a .{ext} video, opening"));
             self.original_size = None;
             self.video = None;
             self.playing = None;
@@ -486,6 +521,7 @@ impl App {
                 self.original_size = Some((w, h));
                 self.video = None;
                 self.playing = None;
+                crash::note("picture", format!("a .{ext} still, {w} × {h}"));
                 let image = Image::new(w, h, rgba);
                 self.still = Some(image.clone());
                 let _ = self.requests.send(Request::Still(image));
@@ -573,13 +609,13 @@ impl App {
 
     /// Load a look (the Mac app's preset JSON), as the Mac's `loadLook` does.
     fn load_look(&mut self, path: &Path) {
-        let look = match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|j| Look::parse(&j)) {
-            Ok(l) => l,
-            Err(e) => {
-                self.error = Some(format!("Couldn't load {}: {e:#}", path.display()));
-                return;
-            }
-        };
+        match std::fs::read_to_string(path).map_err(anyhow::Error::from).and_then(|j| Look::parse(&j)) {
+            Ok(look) => self.apply_look(look, path.file_stem().map(|n| n.to_string_lossy().into_owned())),
+            Err(e) => self.error = Some(format!("Couldn't load {}: {e:#}", path.display())),
+        }
+    }
+
+    fn apply_look(&mut self, look: Look, name: Option<String>) {
         if let Some(c) = look.crop {
             self.crop = c;
             self.crop_enabled = true;
@@ -637,15 +673,24 @@ impl App {
             self.scrub(0.0);
         }
         self.look_notes = look.unported();
-        self.look_name = path.file_stem().map(|n| n.to_string_lossy().into_owned());
+        self.look_name = name;
         self.look_raw = Some(look.raw);
         self.error = None;
     }
 
     fn save_look(&mut self, path: &Path) {
+        let json = self.look_json();
+        match std::fs::write(path, json) {
+            Ok(()) => self.look_name = path.file_stem().map(|n| n.to_string_lossy().into_owned()),
+            Err(e) => self.error = Some(format!("Couldn't save {}: {e}", path.display())),
+        }
+    }
+
+    /// The look as Save writes it.
+    fn look_json(&mut self) -> String {
         self.ensure_shader();
         let empty = HashMap::new();
-        let json = write_look(
+        write_look(
             self.look_raw.as_ref(),
             &LookState {
                 downscale_enabled: self.downscale,
@@ -667,10 +712,36 @@ impl App {
                     keys: &self.keys,
                 }),
             },
-        );
-        match std::fs::write(path, json) {
-            Ok(()) => self.look_name = path.file_stem().map(|n| n.to_string_lossy().into_owned()),
-            Err(e) => self.error = Some(format!("Couldn't save {}: {e}", path.display())),
+        )
+    }
+
+    /// Keep what a restart after a graphics failure would need (recover.rs):
+    /// the picture and the look as they are now. Every couple of seconds is
+    /// plenty.
+    fn remember(&mut self) {
+        if self.remembered_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.remembered_at = Instant::now();
+        // (For any later entry in the crash log: the graphics memory in
+        // use, as of the last couple of seconds.)
+        if let Some(memory) = recover::video_memory() {
+            crash::note("video memory", memory);
+        }
+        let snapshot = recover::Snapshot { source: self.source_path.clone().filter(|_| self.source.is_some()), look: self.look_json(), look_name: self.look_name.clone() };
+        if self.remembered.as_ref() != Some(&snapshot) {
+            recover::remember(snapshot.clone());
+            self.remembered = Some(snapshot);
+            // The stages in use, for any later entry in the crash log.
+            let mut on: Vec<String> = Vec::new();
+            if self.crop_enabled { on.push("crop".into()) }
+            if self.downscale { on.push(format!("downscale {} {}", self.downscale_width, self.method.raw())) }
+            if self.digital_enabled { on.push("digital".into()) }
+            if self.ntsc { on.push("ntsc".into()) }
+            if self.glitch_values.vcr() { on.push("vcr".into()) }
+            if self.glitch_enabled { on.push("glitch".into()) }
+            if self.crt { on.push(format!("crt {}", CRT_SHADERS[self.shader].0)) }
+            crash::note("stages", on.join(", "));
         }
     }
 
@@ -1080,9 +1151,9 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("Open…").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Pictures and videos", &["png", "jpg", "jpeg", "heic", "heif", "mp4", "mov", "m4v"])
+                    .add_filter("Pictures and videos", &["png", "jpg", "jpeg", "heic", "heif", "mp4", "mov", "m4v", "avi", "wmv", "mkv", "webm"])
                     .add_filter("Pictures", &["png", "jpg", "jpeg", "heic", "heif", "bmp", "tif", "tiff", "webp"])
-                    .add_filter("Videos", &["mp4", "mov", "m4v"])
+                    .add_filter("Videos", VIDEO_EXTENSIONS)
                     .pick_file()
                 {
                     self.open(&p);
@@ -1492,6 +1563,15 @@ impl App {
             });
             return;
         };
+        if w == 0 || h == 0 {
+            // A clip the render thread is still opening: its size isn't
+            // known yet, so there is nothing to lay out or to ask for.
+            // (Through 0.30.1 a request went out here all the same, for a
+            // picture 0 × 0: the Downscale made that 640 × 12,800, and the
+            // render thread's first job on a clip was that, at full cost.)
+            ui.centered_and_justified(|ui| ui.weak("Opening…"));
+            return;
+        }
         let ctx = ui.ctx().clone();
         let full = ui.available_rect_before_wrap();
         let palette_h = if self.video.is_some() { 80.0 } else { 40.0 };
@@ -1704,6 +1784,22 @@ impl eframe::App for App {
         if self.shown_seq != 0 && std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "main") {
             panic!("NTSCRT_TEST_PANIC: the window's thread failing on purpose");
         }
+        // NTSCRT_TEST_PANIC=window-lost: the window's graphics device lost
+        // once a picture is up, as a driver crash loses it — egui's next
+        // frame then fails as it did in the field (recover.rs).
+        // "window-lost-once": not in a run that is itself a restart.
+        if self.shown_seq != 0 && !self.test_lost {
+            let hook = std::env::var("NTSCRT_TEST_PANIC").unwrap_or_default();
+            if hook == "window-lost" || hook == "window-lost-once" && std::env::var_os("NTSCRT_RECOVERY").is_none() {
+                self.test_lost = true;
+                self.remembered_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.remembered_at);
+                self.remember();
+                if let Some(state) = _frame.wgpu_render_state() {
+                    state.device.destroy();
+                }
+            }
+        }
+        self.remember();
         if let Some(p) = &mut self.profile {
             p.painted();
         }
@@ -1740,6 +1836,9 @@ impl eframe::App for App {
                         let _ = self.requests.send(Request::Video(path.clone()));
                     }
                     self.sent = None;
+                    // What was asked of the old engine won't be answered
+                    // (playback waits for answers before asking again).
+                    self.shown_seq = self.seq;
                     continue;
                 }
                 Event::Cached(n) => {
@@ -1747,6 +1846,7 @@ impl eframe::App for App {
                     continue;
                 }
                 Event::Opened(Ok(info)) => {
+                    crash::note("picture", format!("a video, {} × {}, {} frames at {:.2} fps", info.width, info.height, info.total_frames, info.fps));
                     self.video = Some(info);
                     self.original_size = Some((info.width, info.height));
                     if let Some(src) = &mut self.source {
@@ -1762,7 +1862,11 @@ impl eframe::App for App {
                     continue;
                 }
                 Event::Opened(Err(e)) => {
-                    self.error = Some(format!("Couldn't open the video: {e}"));
+                    // MP4 and MOV (H.264, HEVC) are what Windows decodes on
+                    // its own; the other kinds depend on what is installed.
+                    let ext = self.source_path.as_deref().and_then(Path::extension).map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let hint = if matches!(ext.as_str(), "mp4" | "mov" | "m4v") { "" } else { " Windows may not have a decoder for this kind of video: try converting it to MP4 (H.264)." };
+                    self.error = Some(format!("Couldn't open the video: {e}.{hint}"));
                     self.source = None;
                     continue;
                 }
@@ -1940,6 +2044,9 @@ impl eframe::App for App {
                         format!("Not in the Windows version yet: {}", self.look_notes.join(", ")),
                     );
                 }
+                if let Some(notice) = &self.notice {
+                    ui.colored_label(egui::Color32::from_rgb(230, 150, 40), notice).on_hover_text(format!("The details are in {}", crash::log_path().display()));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("Help", |ui| {
                         if ui.button("About NTSCRT").clicked() {
@@ -2010,9 +2117,25 @@ fn main() -> eframe::Result {
     // `ntscrt render|describe|looks|mcp|help`: the command line, without a
     // window (cli/). Anything else opens the app.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    // graphics.txt beside the crash log: which of Windows' graphics
+    // interfaces to try first (written by hand, or by the app after its
+    // graphics device was lost twice running: recover.rs).
+    let preferred = recover::preferred_backend();
+    ntscrt_engine::prefer_backend(preferred.and_then(ntscrt_engine::backend_named));
     if let Some(command) = args.first().filter(|c| cli::COMMANDS.contains(&c.as_str())) {
         cli::start(command, &args[1..]);
     }
+    // From here on a failure leaves a log, and says so (crash.rs): first
+    // thing, so nothing the app does on its way to a window can fail
+    // unseen (remember_location below ran before it in 0.30.1).
+    crash::note("os", os_version());
+    if let Some(b) = preferred {
+        crash::note("graphics.txt", b);
+    }
+    if let Some(bytes) = frame_cache::physical_memory() {
+        crash::note("memory", format!("{} MB", bytes >> 20));
+    }
+    crash::install();
     // NTSCRT_CONNECT_SELFTEST=<png> NTSCRT_CLAUDE_HOME=<scratch folder>: the
     // Connect to Claude checks, then a snapshot of its window.
     let selftest_failures = std::env::var_os("NTSCRT_CONNECT_SELFTEST").map(|_| claude::self_test());
@@ -2036,13 +2159,41 @@ fn main() -> eframe::Result {
         let (width, height) = icon.dimensions();
         viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData { rgba: icon.into_raw(), width, height }));
     }
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
-    // From here on a failure leaves a log, and says so (crash.rs).
-    crash::note("os", os_version());
-    crash::install();
+    // Without a graphics.txt the window's adapter is egui's own choice, as
+    // it always was. With one: that backend's adapters first.
+    if let Some(preferred) = preferred {
+        use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
+        let mut setup = WgpuSetupCreateNew::without_display_handle();
+        setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgpu::Surface<'_>>| {
+            let kinds: Vec<(&'static str, u8)> = adapters
+                .iter()
+                .map(|a| {
+                    let info = a.get_info();
+                    let backend = match info.backend {
+                        eframe::wgpu::Backend::Vulkan => "vulkan",
+                        eframe::wgpu::Backend::Dx12 => "dx12",
+                        eframe::wgpu::Backend::Gl => "gl",
+                        _ => "other",
+                    };
+                    let rank = match info.device_type {
+                        eframe::wgpu::DeviceType::DiscreteGpu => 1,
+                        eframe::wgpu::DeviceType::IntegratedGpu => 2,
+                        eframe::wgpu::DeviceType::Other => 3,
+                        eframe::wgpu::DeviceType::VirtualGpu => 4,
+                        eframe::wgpu::DeviceType::Cpu => 5,
+                    };
+                    (backend, rank)
+                })
+                .collect();
+            let usable: Vec<bool> = adapters.iter().map(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
+            recover::window_adapter(&kinds, &usable, preferred).map(|i| adapters[i].clone()).ok_or_else(|| "no graphics adapter can draw the window".to_string())
+        }));
+        options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+    }
     let result = eframe::run_native("NTSCRT", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     if let Err(e) = &result {
         crash::startup_failed(&e.to_string());
@@ -2129,6 +2280,12 @@ impl Profile {
 /// a clean deck): Finn's "new defaults" look (2026-11-17), an EP third copy
 /// with some flaws and scratches — values exact, as saved (a version 2 look,
 /// so they're read as 0.27.0 did). Mac: AppState.startingVcr.
+/// What is opened as a video (by Windows' Media Foundation; anything else
+/// goes to the picture decoders). MP4 and MOV are the ones every PC plays;
+/// the rest open where Windows has a decoder for them, and say so where it
+/// hasn't.
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "avi", "wmv", "mkv", "webm", "mpg", "mpeg", "ts", "mts", "m2ts", "3gp", "asf"];
+
 fn starting_vcr() -> ntscrt_engine::glitch::GlitchSettings {
     use ntscrt_engine::glitch::GlitchSettings;
     let saved: std::collections::BTreeMap<String, f64> = [

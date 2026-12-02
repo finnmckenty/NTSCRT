@@ -381,16 +381,83 @@ From the bug reports of late November 2026 (issues #10 to #14: a black preview, 
 
 **When something fails anyway** (`port/app/src/crash.rs`, `worker.rs`). The Windows build has no console, and nothing caught a panic: the render thread's left a black preview and a window that carried on; the window's own closed the app; a window that couldn't start was nothing at all.
 
+- The C runtime is built into the Windows programs (`port/.cargo/config.toml`: `+crt-static` for every Windows MSVC target), so they don't need the Visual C++ Redistributable (`vcruntime140.dll`); a PC without it couldn't start the app at all, with nothing of ours running yet (a candidate for #16, not confirmed). `dumpbin /dependents ntscrt.exe` lists no `VCRUNTIME140.dll` or `api-ms-win-crt-*`.
+- The panic hook is installed first thing after the command line's branch, before anything else on the way to the window.
 - A panic hook appends every panic to `%LOCALAPPDATA%\NTSCRT\crash.log` with the version, Windows build and adapter.
-- The render thread's work runs under `catch_unwind`: the window is told (`Event::Failed`), sends the picture and the last request again, and the thread starts over with a new engine, twice; after that the preview says it has stopped, why, and where the log is.
+- The render thread's work runs under `catch_unwind`: the window is told (`Event::Failed`), sends the picture and the last request again, and the thread starts over with a new engine, twice (since 2026-12-01: counted over two minutes, by adapter; the next section); after that the preview says it has stopped, why, and where the log is.
 - A panic on the window's thread, or `eframe::run_native` failing, shows a message box with the reason and the log's path.
 - An export whose thread panics reports "Export failed" (it said "Exporting…" forever).
 - A clip or picture that can't be opened says so in the empty preview (the error was drawn only over a picture).
 - `media/src/mf.rs` `pixels()` checks a 2D buffer holds the rows it is about to read.
 
-**Not found:** why opening a clip closes the app for #12. Some 60 launches in the VM (fourteen kinds of clip, playing, the window and the engine each on OpenGL and on software DirectX 12, under load) never exited. The VM has no hardware DirectX 12 or Vulkan and CI renders in software, so the path most PCs take is not exercised by anything here. The crash log is what will say.
+**Not found:** why opening a clip closes the app for #12. Some 60 launches in the VM (fourteen kinds of clip, playing, the window and the engine each on OpenGL and on software DirectX 12, under load) never exited. The VM has no hardware DirectX 12 or Vulkan and CI renders in software, so the path most PCs take is not exercised by anything here. The crash log is what will say. (It did, 2026-12-01: the next section.)
 
 **To reproduce the old failures** (the VM's own copies, put back afterwards): `build/win-vm/patch.ps1 <delay ms> <compute on|off> <pool par|single>` edits wgpu-hal in the VM's cargo registry and the vendored librashader and rebuilds; `exp.ps1 gl:default auto:royale …` runs the cases with stderr captured. (`build/` is not in git: the scripts are a few lines each.)
+
+## Windows: stability pass of 2026-12-01 (0.30.2, Windows only)
+
+Finn, after the fifth report in a week: "i think there are stability issues on windows - do a thorough analysis and implement what you can (given that we can't currently test on a real windows machine)". Everything here was tried in the VM (OpenGL, and Windows' software DirectX 12) with **staged** failures. None of it has run on a PC with hardware DirectX 12 or Vulkan, which is where the reports come from.
+
+**What the reports say.** An RTX 2050 laptop on 0.30.1 (Windows 11 25H2, NVIDIA driver 610.91) closes every time a video is the first thing opened, and not when a JPG is opened first. Its `crash.log`, twelve launches:
+
+- Every entry is the window's thread at `egui-wgpu-0.37.0/src/renderer.rs:1033`, "Failed to create staging buffer for index data", with ordinary sizes (16–22 thousand indices into a 132 KB buffer). wgpu returns `None` from `write_buffer_with` without calling the error handler only when the device is lost (`handle_error_inner`: `ErrorType::DeviceLost => return`), and egui panics on the `None`. So that line means **the window's device was lost**; it is not a bug in the draw.
+- One launch also has the render thread, five seconds later (the message box was still up): wgpu 28, "Error in Device::poll … Parent device is lost". In that launch **both** devices went. (The log has no session marks: that the other eleven were the same is likely, not shown.)
+- The engine was on Vulkan (the log's `gpu:` note). The window's backend is **not in a 0.30.1 log**. It is inferred: wgpu 30 lists Vulkan's adapters before DirectX 12's and sorts by kind of device, so the RTX 2050 through Vulkan comes first if it can draw to the window. 0.30.2 records it (`window gpu:`).
+- Why the device was lost is not known. Two candidates, neither shown:
+  - **Memory.** The first frame of a clip opened first asked for about 1.5 GB of graphics memory at once (the next paragraph), on a 4 GB card that also holds the window's device and whatever else is running. A card that can't give it may drop the device rather than refuse.
+  - **The driver.** NVIDIA acknowledged a Windows Vulkan bug in these driver branches where a compute pipeline's mere existence makes another's dispatch lose the device (their bug 6822663, forum thread of 2026-09-21, fix "in a future driver"); its stated trigger is a 32 KB private array, which none of our shaders has, so it is a pointer to the neighborhood and not a diagnosis.
+- Why a JPG first avoids it is not known either (the same first frame is asked for then).
+
+**What a clip opened first did, and no longer does.** `App::open` sets the picture's size to 0 × 0 until the render thread has opened the clip; `preview` laid out and asked for a render all the same. `DownscaleSpec::for_width(640, (0, 0))` is 640 × 12,800 (the aspect clamps at 0.05), so the engine's first job on a clip was the default look at 12,800 lines, 36 times the picture a 16:9 clip should be: 180 ms against 28 ms here (Metal), and **about 1.5 GB of graphics memory in one frame**. The VCR, on in the default look, works on the tape's signal at 1820 samples a line in eight forms: 98 KB a line (`glitch::vcr::work_bytes`), 35 MB at 360 lines, 1.26 GB at 12,800, made new every frame; five of those buffers are 186 MB each. With them, three half-float textures of 65 MB and three of 33 MB. (My first count missed the VCR's buffers and called this "waste, not obviously a crash". On this Mac it is; on a 4 GB card it may not be.) Measured in the VM with the engine on software DirectX 12 (its graphics memory is then the process's own and can be counted), peak private memory in the 35 s after start: the released 0.30.1 359 MB with nothing open and **2,497 MB with a clip opened first**; 0.30.2 369 MB and 847 MB (`build/win-vm/peak-run.ps1`). It is the one thing a clip-first open did that nothing else does, on the path the report is about, and #12's "pressing Presets fixed it" fits: most looks have a narrower Downscale (256 wide is 0.5 GB) or the VCR off.
+
+- `preview` shows "Opening…" and asks for nothing until the size is known; `for_width` takes a picture without a size as 4:3.
+- The VCR refuses a frame whose working buffers would pass 1 GiB (`VCR_WORK_LIMIT`, about 10,900 lines: a real picture seventeen times taller than wide at the default width), in words: "the VCR can't play a picture 12800 lines tall: it would need 1200 MB of graphics memory…". The limit is a choice.
+- Not known: whether this cures the RTX 2050. **A test that needs no new build:** on 0.30.1, untick Downscale before opening the clip (the first frame is then the clip at its own size: 106 MB of VCR buffers at 1080 lines). If that opens, the 12,800-line frame is the trigger, and it is also a way to work until a release. If it does not cure it, the rest of this section is what happens next.
+
+**Errors the device reports are no longer panics** (`DeviceWatch`, `Engine::begin`, `finish_reads` in `port/engine/src/lib.rs`). wgpu's answer to an error nobody listens for is a panic on the calling thread.
+
+- The engine installs `on_uncaptured_error` and `set_device_lost_callback`. A render whose device reported an error comes back `Err` with wgpu's reason in a line (`brief_error`), and the next render is tried as usual. The render thread writes each new error to the log once.
+- Known cases are said in plain words before the device is asked: a picture larger than the device's texture limit ("this picture is 2 × 40000 px; this PC's graphics device takes at most 16384 px on a side"), a Downscale that can't be made.
+- `finish_reads` waits 60 s for a frame (600 s on the software adapter), not for ever; a device that doesn't answer is marked `hung`, never waited on again, and not released (`Drop` leaks it: releasing waits for the work).
+- wgpu panics inside `poll` when the device is lost under it (the RTX 2050's render-thread entry). That is caught there and becomes a lost device.
+- Look files: Downscale width 16–4096, timeline 0.1–600 s and 1–120 fps, as the Mac clamps them (024eace).
+
+**The engine's adapter is tried, not trusted** (`Engine::new`, `adapter_order`, `self_test`).
+
+- Every usable adapter in order, the first that builds its pipelines **and** passes a self-test is taken: a flat color through the Downscale and back (within 4 of itself), then through the VCR and the TV (within 30; it measures within 4 on Metal and on the VM's OpenGL). A driver that panics on the way is that adapter's answer.
+- This is for the black previews (#14: HD 6000, default look) and drivers that fail on first use: the engine moves to the next adapter, in the end Windows' software one, and `passed_over()` says which were skipped and why (in the log).
+- A choice, not a measurement: the 30. A black or scrambled picture is nowhere near; a driver that is subtly wrong passes.
+- `avoid_adapter`: one whose device was lost twice inside two minutes goes to the back of the order, behind the CPU. `prefer_backend`: that backend's adapters first within a kind of device (never the CPU ahead of a graphics card).
+
+**The render thread** (`port/app/src/worker.rs`). A lost device is `Outcome::Restart`: a new engine, the window told (`Event::Failed`), the picture and request sent again. Failures count over two minutes (they counted over the whole session): two on one adapter set it aside for the next, five in all is the end, and the preview says why. Staged with `engine-lost-always`: OpenGL twice, software DirectX 12 twice, OpenGL once more, stopped.
+
+**The window** (`port/app/src/recover.rs`). egui's renderer has no way back from a lost device, so the app starts itself again.
+
+- The window's device gets the same two listeners. Its errors go to the log (the first five) instead of a panic; a loss is logged with the driver's reason.
+- Compare's original is fitted to 8192 px before it goes to the window (egui makes its device with that texture limit; a 9000 px picture with Compare on was a validation panic).
+- `App::remember` keeps the picture's path and the look (as Save writes it) every two seconds. On a panic on the window's thread that is a lost device (the callback said so, or the panic is in egui-wgpu or wgpu), the hook calls `recover::relaunch` and exits; the new run opens the picture, applies the look and says "NTSCRT started again after its graphics device was lost" in the top bar.
+- A second loss within five minutes starts again on the other of Vulkan and DirectX 12, for the window and the engine, and writes that to `graphics.txt` beside the log, which every later start reads. A third is the old message box; a `graphics.txt` the app wrote itself is removed.
+- `graphics.txt` can be written by hand: first line `dx12`, `vulkan` or `gl`. Without the file the window's adapter is egui's own choice, exactly as before.
+- Off under the scripted hooks and `NTSCRT_NO_ALERTS` unless `NTSCRT_RELAUNCH=1`.
+- Staged with `NTSCRT_TEST_PANIC=window-lost` (`device.destroy()` once a picture is up): the next frame panics at renderer.rs:1033 with the report's message, word for word. Checked in the VM: the restart with a clip and CRT Royale restored; the three steps with the window on software DirectX 12 (`WGPU_BACKEND=dx12`), `graphics.txt` written at the second and removed at the third.
+- Not checked: a real loss (wgpu's `lose()` calls the callback; `destroy()` in wgpu 30 does not), and whether DirectX 12 holds where Vulkan didn't.
+
+**The log says more.** Each entry now carries both adapters (`window gpu:`, `gpu:`), what is open (kind and size, never the name), the stages in use, a `graphics.txt` if there is one, adapters passed over, the PC's memory, and each graphics card's memory as Windows counts it (`video memory: … this app 412 of 3500 MB allowed`: DXGI's budget and this process's use, whichever API it draws with; as of the last two seconds). And what wgpu and egui themselves said at warning level since the last entry (`crash::listen`: they speak through `log`, which nothing was listening to), which is where a backend's own reason for an error or a lost device would be.
+
+**Looked at and left** (from two outside reviews of the log, 2026-12-01):
+
+- "Two threads on one device": there are two devices, one per thread. "Frames queued without bound": the engine waits for each frame before the next.
+- "A video-only shader, or hardware decoding": there is neither. Media Foundation decodes in software (no D3D manager is given to the reader) and converts to RGB itself.
+- wgpu's memory blocks. Each device starts with wgpu's `MemoryHints::Performance` blocks (128–256 MB a heap). Measured on software DirectX 12 with nothing open: 264 MB committed for the window, 343 MB for the engine, 618 MB for both, against 16 MB on OpenGL (working set about 100 MB either way). Smaller blocks would cut that, and make a 4K preview's upload and a heavy frame's buffers separate allocations every frame, which nothing here can time on real hardware. Left as it is.
+- #14's "1.23 GB when started" (8 GB PC): most likely the clip cache at its 1 GiB limit, as designed (a 120-frame 1080p clip here: 370 MB). The limit is now the Mac's rule (1 GiB, or a quarter of the PC's memory if less), which changes nothing at 8 GB. A smaller cache on small PCs is Finn's call.
+
+**To ask the reporter** (issue #17), in this order: (1) the Downscale test above; (2) `dx12.bat` below; (3) Windows' Event Viewer, Windows Logs, System, around a crash: "Display driver nvlddmkm stopped responding and has successfully recovered" (event 4101) is a GPU that hung for two seconds, anything else from nvlddmkm at that time is worth having.
+
+**Also.** Files ending .avi, .wmv, .mkv, .webm, .mpg, .ts, .mts, .m2ts, .3gp and .asf go to the video reader (they went to the picture decoders, which said something unhelpful); the VM's Windows 11 opens H.264 in MKV, MPEG-4 in AVI and WMV, and not VP9 in WebM, which says to convert to MP4.
+
+**To ask a user on 0.30.1** whose log shows `(Vulkan`: a file `dx12.bat` beside `ntscrt.exe` with `set WGPU_BACKEND=dx12`, `set NTSCRT_BACKEND=dx12`, `start "" "%~dp0ntscrt.exe"`. Both variables are read by 0.30.1 (the first by egui, the second by the engine); the status line should then end "(Dx12)". If that cures it, DirectX 12 first on Windows is worth considering as the default (Firefox and Chrome run WebGPU on Direct3D there, not Vulkan). Not done: nothing here can run hardware DirectX 12, and wgpu compiles its shaders with FXC, which is slow on large ones.
+
+**Tests.** `port/engine/tests/failures.rs` (an error is an `Err` and the next frame renders; oversize pictures; a lost device; the self-test; the VCR's memory limit), `adapter_tests` in `lib.rs` (the order), `recover.rs` (the three steps, `graphics.txt`, the window's adapter). VM scenarios: `build/win-vm/stab.ps1 "name|file|ENV=value,…"` (not in git).
 
 ## CRT render size (the preview and exports)
 

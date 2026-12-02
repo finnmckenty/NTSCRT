@@ -20,6 +20,7 @@ pub use ntscrt_codec as codec;
 pub use howl::feedback::HowlRender;
 pub use howl::HowlSettings;
 pub use serde_json;
+pub use wgpu::{AdapterInfo, Backend};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -127,9 +128,21 @@ impl DownscaleSpec {
     /// The Mac app's rule: the height follows the picture's shape, even, at
     /// least 16 (`AppState.downscaleHeight`).
     pub fn for_width(width: u32, source: (u32, u32), method: DownscaleMethod) -> Self {
-        let aspect = (source.0 as f64 / source.1.max(1) as f64).max(0.05);
+        let width = Self::clamped_width(width);
+        // A picture with no size (a clip not opened yet) is taken as 4:3,
+        // not as infinitely tall: 0 × 0 used to come out 640 × 12,800.
+        let aspect = if source.0 == 0 || source.1 == 0 { 4.0 / 3.0 } else { (source.0 as f64 / source.1 as f64).max(0.05) };
         let height = (2.0 * (width as f64 / aspect / 2.0).round()).max(16.0) as u32;
         Self { width, height, method, line_height: 1 }
+    }
+
+    /// Widths the Downscale accepts: its panel's range (the Mac's
+    /// `DownscaleSpec.widthRange`). Look files can be edited by hand, and a
+    /// width of 0 or a million can't make a texture.
+    pub const WIDTHS: std::ops::RangeInclusive<u32> = 16..=4096;
+
+    pub fn clamped_width(width: u32) -> u32 {
+        width.clamp(*Self::WIDTHS.start(), *Self::WIDTHS.end())
     }
 
     /// One field (the Digital video stage's "fields" control): half the
@@ -329,10 +342,147 @@ fn continues(later: &DigitalFrame, earlier: &DigitalFrame) -> bool {
         && later.history == earlier.history
 }
 
+/// What the graphics device has said went wrong since it was last asked.
+///
+/// wgpu's own answer to an error nobody is listening for is a panic — on
+/// whatever thread made the call, a shader chain's builders included. The
+/// engine listens instead: the errors are kept here, and the render they
+/// belong to comes back as an `Err` saying what failed (`Engine::settle`).
+/// A device the driver or Windows has taken away (a driver crash or update,
+/// a GPU that stopped answering) is remembered too: every render after it
+/// fails, and whoever owns the engine makes a new one (`Engine::lost`).
+#[derive(Default)]
+struct DeviceWatch {
+    errors: std::sync::Mutex<Vec<String>>,
+    lost: std::sync::Mutex<Option<String>>,
+}
+
+impl DeviceWatch {
+    fn listen(self: &Arc<Self>, device: &wgpu::Device) {
+        let watch = self.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut errors) = watch.errors.lock() {
+                // (The first few say it all; a broken pipeline repeats itself.)
+                if errors.len() < 8 {
+                    errors.push(e.to_string());
+                }
+            }
+        }));
+        let watch = self.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            // (Also said when the engine itself lets the device go, at its
+            // end: nobody is asking by then.)
+            if let Ok(mut lost) = watch.lost.lock() {
+                let message = message.trim();
+                lost.get_or_insert(if message.is_empty() { format!("{reason:?}") } else { format!("{reason:?}: {message}") });
+            }
+        });
+    }
+
+    fn clear(&self) {
+        if let Ok(mut errors) = self.errors.lock() {
+            errors.clear();
+        }
+    }
+
+    /// The first error since `clear`, in a line, and forget them all.
+    fn take_error(&self) -> Option<String> {
+        let mut errors = self.errors.lock().ok()?;
+        let first = errors.first().map(|e| brief_error(e));
+        errors.clear();
+        first
+    }
+
+    fn lost(&self) -> Option<String> {
+        self.lost.lock().ok().and_then(|l| l.clone())
+    }
+}
+
+/// A wgpu error in a line: its kind, and for a validation error what failed
+/// (the lines after "Caused by:").
+fn brief_error(message: &str) -> String {
+    let first = message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
+    let cause: Vec<&str> = message.lines().map(str::trim).skip_while(|l| *l != "Caused by:").skip(1).filter(|l| !l.is_empty()).take(3).collect();
+    if cause.is_empty() {
+        first.to_string()
+    } else {
+        format!("{first}: {}", cause.join(" "))
+    }
+}
+
+/// Adapters not to use while another will do: ones whose device has been
+/// lost more than once in this run (see `avoid_adapter`).
+static AVOIDED: std::sync::Mutex<Vec<(String, wgpu::Backend)>> = std::sync::Mutex::new(Vec::new());
+/// The backend to try first (see `prefer_backend`).
+static PREFERRED: std::sync::Mutex<Option<wgpu::Backend>> = std::sync::Mutex::new(None);
+
+/// From now on, engines are made on another adapter where there is one that
+/// works: this one keeps losing its device. (The same graphics card through
+/// another of Windows' graphics interfaces counts as another.)
+pub fn avoid_adapter(info: &wgpu::AdapterInfo) {
+    if let Ok(mut avoided) = AVOIDED.lock() {
+        let key = (info.name.clone(), info.backend);
+        if !avoided.contains(&key) {
+            avoided.push(key);
+        }
+    }
+}
+
+/// Try this backend's adapters first (the others stay as fallbacks).
+pub fn prefer_backend(backend: Option<wgpu::Backend>) {
+    if let Ok(mut preferred) = PREFERRED.lock() {
+        *preferred = backend;
+    }
+}
+
+/// "dx12", "vulkan", "gl", "metal": the names `NTSCRT_BACKEND` and the app's
+/// graphics.txt use.
+pub fn backend_named(name: &str) -> Option<wgpu::Backend> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "dx12" | "directx" | "directx12" | "d3d12" => Some(wgpu::Backend::Dx12),
+        "vulkan" | "vk" => Some(wgpu::Backend::Vulkan),
+        "gl" | "opengl" => Some(wgpu::Backend::Gl),
+        "metal" => Some(wgpu::Backend::Metal),
+        _ => None,
+    }
+}
+
+pub fn backend_name(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::Metal => "metal",
+        _ => "other",
+    }
+}
+
+/// The most graphics memory the VCR's working buffers may ask for in one
+/// frame (`glitch::vcr::work_bytes`): 1 GiB, about 10,900 lines. A choice,
+/// not a measurement: a 4K picture with the Downscale off is 212 MB, an
+/// 8192-line one 805 MB; past this the picture is seventeen times taller
+/// than wide at the default width.
+const VCR_WORK_LIMIT: u64 = 1 << 30;
+
+/// How long the graphics device gets to finish one frame before the engine
+/// stops waiting (it used to wait for ever: a driver that never answered was
+/// a preview that never changed, or an export at "Exporting…" for good).
+const DEVICE_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+/// (Software rendering is slow in earnest: minutes for a large frame.)
+const SOFTWARE_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub struct Engine {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     info: wgpu::AdapterInfo,
+    watch: Arc<DeviceWatch>,
+    /// The device stopped answering (see `finish_reads`): it must not be
+    /// waited on again, at the end least of all.
+    hung: bool,
+    /// The largest texture side the device takes.
+    max_side: u32,
+    /// Adapters tried before this one, and why each was passed over.
+    passed_over: Vec<String>,
     nearest: wgpu::ComputePipeline,
     area: wgpu::ComputePipeline,
     separable: wgpu::ComputePipeline,
@@ -448,42 +598,80 @@ impl AdapterTraits {
 /// failed validation, wgpu panicked, and the preview's thread died before it
 /// had said anything: a black preview under "GPU: starting…" (issue #10).
 pub fn choose_adapter(adapters: &[AdapterTraits]) -> Option<usize> {
-    let mut order: Vec<usize> = (0..adapters.len()).collect();
-    order.sort_by_key(|&i| adapters[i].rank());
-    order.into_iter().find(|&i| adapters[i].unusable().is_none())
+    adapter_order(adapters, &[], None, &[]).into_iter().next()
 }
 
-/// The adapter in use, for the shader chains (they are built one pass at a
-/// time on OpenGL: see port/librashader-wgpu-push-constants.patch).
-static ADAPTER_IN_USE: std::sync::Mutex<Option<wgpu::AdapterInfo>> = std::sync::Mutex::new(None);
+/// Every adapter the engine can run on, in the order to try them:
+/// `choose_adapter`'s order — except that a `preferred` backend's adapters
+/// come first within each kind of device (so a preference for DirectX 12
+/// never puts the CPU ahead of a graphics card), and `avoided` ones (their
+/// device keeps being lost) go last, after even the CPU.
+///
+/// The engine takes the first that also passes its self-test
+/// (`Engine::self_test`): being *able* to run the effects on paper is not
+/// the same as running them, on a driver that is old or broken.
+pub fn adapter_order(adapters: &[AdapterTraits], backends: &[wgpu::Backend], preferred: Option<wgpu::Backend>, avoided: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..adapters.len()).filter(|&i| adapters[i].unusable().is_none()).collect();
+    order.sort_by_key(|&i| (avoided.contains(&i), adapters[i].rank(), preferred.is_some() && backends.get(i).copied() != preferred));
+    order
+}
 
 impl Engine {
+    /// An engine on the first graphics adapter that can run the effects and
+    /// shows it by doing so (`adapter_order`, `self_test`).
     pub fn new() -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(), ..Default::default() });
-        let mut adapters = pollster::block_on(instance.enumerate_adapters(backends()));
+        let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
         let traits: Vec<AdapterTraits> = adapters.iter().map(AdapterTraits::of).collect();
-        let Some(chosen) = choose_adapter(&traits) else {
-            let found: Vec<String> = adapters
-                .iter()
-                .zip(&traits)
-                .map(|(a, t)| format!("{} ({:?}): {}", a.get_info().name, a.get_info().backend, t.unusable().unwrap_or("usable")))
-                .collect();
-            return Err(anyhow!(
-                "no graphics adapter here can run the effects (they need compute shaders: DirectX 12, Vulkan or OpenGL 4.3). Found: {}",
-                if found.is_empty() { "none".to_string() } else { found.join("; ") }
-            ));
+        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
+        let kinds: Vec<wgpu::Backend> = infos.iter().map(|i| i.backend).collect();
+        let avoided: Vec<usize> = {
+            let list = AVOIDED.lock().map(|a| a.clone()).unwrap_or_default();
+            (0..infos.len()).filter(|&i| list.iter().any(|(name, backend)| *name == infos[i].name && *backend == infos[i].backend)).collect()
         };
-        let adapter = adapters.swap_remove(chosen);
-        let info = adapter.get_info();
-        if let Ok(mut in_use) = ADAPTER_IN_USE.lock() {
-            *in_use = Some(info.clone());
+        let preferred = PREFERRED.lock().ok().and_then(|p| *p);
+        let mut passed_over: Vec<String> = infos
+            .iter()
+            .zip(&traits)
+            .filter_map(|(info, t)| t.unusable().map(|why| format!("{} ({:?}): {why}", info.name, info.backend)))
+            .collect();
+        let mut adapters: Vec<Option<wgpu::Adapter>> = adapters.into_iter().map(Some).collect();
+        for i in adapter_order(&traits, &kinds, preferred, &avoided) {
+            let adapter = adapters[i].take().expect("each adapter once");
+            // (A driver that fails here may do it by panicking, in wgpu or
+            // in its own code: that is this adapter's answer, not the end.)
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut engine = Self::on_adapter(adapter)?;
+                engine.self_test()?;
+                Ok::<Self, anyhow::Error>(engine)
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("its driver failed (a panic) while starting")));
+            match made {
+                Ok(mut engine) => {
+                    engine.passed_over = passed_over;
+                    return Ok(engine);
+                }
+                Err(e) => passed_over.push(format!("{} ({:?}): {e:#}", infos[i].name, infos[i].backend)),
+            }
         }
+        Err(anyhow!(
+            "no graphics adapter here can run the effects (they need compute shaders: DirectX 12, Vulkan or OpenGL 4.3). Found: {}",
+            if passed_over.is_empty() { "none".to_string() } else { passed_over.join("; ") }
+        ))
+    }
+
+    /// An engine on this adapter, not yet shown to work.
+    fn on_adapter(adapter: wgpu::Adapter) -> Result<Self> {
+        let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ntscrt-engine"),
             required_features: wgpu::Features::empty(),
             required_limits: adapter.limits(),
             ..Default::default()
         }))?;
+        let watch = Arc::new(DeviceWatch::default());
+        watch.listen(&device);
+        let max_side = device.limits().max_texture_dimension_2d;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("downscale"),
             source: wgpu::ShaderSource::Wgsl(include_str!("downscale.wgsl").into()),
@@ -501,10 +689,17 @@ impl Engine {
         let (nearest, area, separable) =
             (pipeline("downscale_nearest"), pipeline("downscale_area"), pipeline("downscale_separable"));
         let glitch_gpu = glitch::stage::Gpu::new(&device);
+        if let Some(e) = watch.take_error() {
+            return Err(anyhow!("its driver wouldn't build the effects: {e}"));
+        }
         Ok(Self {
             device: Arc::new(device),
             queue: Arc::new(queue),
             info,
+            watch,
+            hung: false,
+            max_side,
+            passed_over: Vec::new(),
             nearest,
             area,
             separable,
@@ -629,6 +824,125 @@ impl Engine {
         &self.info
     }
 
+    /// Adapters tried before this one, and why each was passed over (for the
+    /// status line and the crash log).
+    pub fn passed_over(&self) -> &[String] {
+        &self.passed_over
+    }
+
+    /// The graphics device is gone (the driver crashed or was updated, the
+    /// GPU stopped answering, Windows took it away) — and why, as far as
+    /// anyone said. Nothing more will render on this engine: make another.
+    pub fn lost(&self) -> Option<String> {
+        if self.hung {
+            return Some("it stopped answering".into());
+        }
+        self.watch.lost()
+    }
+
+    /// NTSCRT_TEST_PANIC=engine-lost: lose the device on purpose, as a
+    /// driver crash would (for checking what the app does next).
+    pub fn lose_device_for_testing(&self) {
+        self.device.destroy();
+    }
+
+    /// Before a render: forget the last one's errors, and say now what is
+    /// known not to work — a lost device, a picture larger than the device
+    /// can hold. (Without this each was a wgpu validation error further on.)
+    fn begin(&mut self, settings: &Settings) -> Result<()> {
+        self.watch.clear();
+        if let Some(why) = self.lost() {
+            return Err(anyhow!("the graphics device was lost ({why})"));
+        }
+        let max = self.max_side;
+        if let Some((_, source)) = &self.source {
+            if source.width == 0 || source.height == 0 {
+                return Err(anyhow!("the picture is empty"));
+            }
+            if source.width > max || source.height > max {
+                return Err(anyhow!(
+                    "this picture is {} × {} px; this PC's graphics device takes at most {max} px on a side. Make it smaller, or crop it, first",
+                    source.width,
+                    source.height
+                ));
+            }
+        }
+        if let Some(d) = settings.downscale {
+            if d.width == 0 || d.height == 0 || d.width > max || d.height > max {
+                return Err(anyhow!("the Downscale can't make a {} × {} picture (this PC's graphics device takes 1 to {max} px on a side)", d.width, d.height));
+            }
+        }
+        // The VCR works on the tape's signal, 98 KB of graphics memory for
+        // each line of the picture. A picture of thousands of lines asks for
+        // gigabytes at once (the 640 × 12,800 a clip-first open used to ask
+        // for: 1.26 GB, on what may be a 4 GB card), and a card that can't
+        // give them may answer by dropping the device rather than saying no.
+        if settings.glitch.as_ref().is_some_and(|g| g.settings.vcr()) {
+            let rows = settings.downscale.map(|d| d.height).or(self.source.as_ref().map(|(_, s)| s.height)).unwrap_or(0) as u64;
+            let needs = glitch::vcr::work_bytes(rows);
+            if needs > VCR_WORK_LIMIT {
+                return Err(anyhow!(
+                    "the VCR can't play a picture {rows} lines tall: it would need {} MB of graphics memory. Use a smaller Downscale width, crop the picture, or turn the VCR off",
+                    needs >> 20
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A small picture through the stages every look relies on, and what
+    /// comes back checked: compute shaders into a storage texture and the
+    /// pixels read back (the Downscale), then the VCR and the TV's receiver
+    /// (the Glitch stage's pipelines, on by default).
+    ///
+    /// An adapter can list everything the engine asks for and still not
+    /// deliver: issue #14's Intel HD 6000 showed a black preview with the
+    /// default look, and old drivers fail to compile a shader, or lose the
+    /// device on its first use. Caught here, the engine moves on to the
+    /// next adapter (in the end Windows' software one: slow, but a picture)
+    /// instead of starting on one that can't draw.
+    ///
+    /// Loose on purpose — "is there a picture, of about the right color" —
+    /// so that no working driver's rounding fails it.
+    fn self_test(&mut self) -> Result<()> {
+        const COLOR: [u8; 4] = [200, 120, 40, 255];
+        const SIZE: (u32, u32) = (64, 48);
+        let checked = (|| -> Result<()> {
+            self.set_source(Image::new(SIZE.0, SIZE.1, COLOR.repeat((SIZE.0 * SIZE.1) as usize)));
+            let plain = Settings {
+                ntsc: None,
+                downscale: Some(DownscaleSpec { width: 32, height: 24, method: DownscaleMethod::Area, line_height: 1 }),
+                shader: None,
+                frame: 0,
+                glitch: None,
+                digital: None,
+            };
+            let out = self.render(&plain, (32, 24))?;
+            let mean = mean_color(&out);
+            if (out.width, out.height) != (32, 24) || (0..3).any(|c| (mean[c] - COLOR[c] as f64).abs() > 4.0) {
+                return Err(anyhow!("its compute shaders gave the wrong picture (a flat color came back as {mean:.0?})"));
+            }
+            let mut tape = glitch::GlitchSettings::default();
+            tape.values.insert(glitch::VCR_ID.to_string(), 1.0);
+            let tv = Settings { glitch: Some(glitch::GlitchFrame { settings: tape, time: 0.0, history: None }), ..plain };
+            let out = self.render(&tv, (32, 24))?;
+            let mean = mean_color(&out);
+            // (A healthy tape and TV leave a flat color within 4 of itself
+            // on average, measured on Metal and on the VM's OpenGL, and it
+            // passes on software DirectX 12; a black or scrambled picture is
+            // nowhere near.)
+            if (0..3).any(|c| (mean[c] - COLOR[c] as f64).abs() > 30.0) {
+                return Err(anyhow!("its compute shaders gave the wrong picture (the VCR and TV stages came back as {mean:.0?})"));
+            }
+            Ok(())
+        })();
+        self.source = None;
+        self.prepared = None;
+        self.glitch = glitch::stage::Renderer::default();
+        self.watch.clear();
+        checked
+    }
+
     /// The effects run on the CPU (Windows' software DirectX 12): the PC's
     /// own graphics driver can't run them. It works, slowly.
     pub fn software(&self) -> bool {
@@ -663,6 +977,7 @@ impl Engine {
     /// screen (the viewport the chain draws into); without one, the result
     /// is the shader's input (the downscaled picture) at its own size.
     pub fn render(&mut self, settings: &Settings, output: (u32, u32)) -> Result<Image> {
+        self.begin(settings)?;
         let input = self.prepare(settings, None)?;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let chain_input = match settings.downscale {
@@ -701,6 +1016,7 @@ impl Engine {
     /// `full_render` (zoomed in: the Mac samples the full render, since the
     /// box filter averages scanlines flat at small display multiples).
     pub fn render_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
+        self.begin(settings)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -716,6 +1032,7 @@ impl Engine {
     /// video and NTSC baked in, downscaled): what a clip's frame cache keeps
     /// (the Mac's ChainInputCache).
     pub fn bake(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
+        self.begin(settings)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -730,6 +1047,7 @@ impl Engine {
     /// `bake` and the preview from it in one go: one trip to the GPU and
     /// back instead of two, and no re-upload.
     pub fn bake_and_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<(Image, Image)> {
+        self.begin(settings)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -766,6 +1084,7 @@ impl Engine {
 
     /// The preview from a baked chain input (see `bake`).
     pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, baked: &Image) -> Result<Image> {
+        self.begin(settings)?;
         let tex = texture(
             &self.device,
             (baked.width, baked.height),
@@ -838,6 +1157,7 @@ impl Engine {
     /// with hard edges to the next whole multiple and filtered down (the
     /// Mac's ShaderBypass).
     pub fn render_export(&mut self, settings: &Settings, out: (u32, u32), earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
+        self.begin(settings)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1024,10 +1344,10 @@ impl Engine {
     }
 
     fn load_chain(&mut self, shader: &ShaderSpec) -> Result<()> {
-        load_chain_into(&mut self.chain, &self.device, &self.queue, shader)
+        load_chain_into(&mut self.chain, &self.device, &self.queue, shader, &self.info)
     }
 
-    fn read_back(&self, mut enc: wgpu::CommandEncoder, tex: &wgpu::Texture) -> Result<Image> {
+    fn read_back(&mut self, mut enc: wgpu::CommandEncoder, tex: &wgpu::Texture) -> Result<Image> {
         let read = self.encode_read(&mut enc, tex);
         Ok(self.finish_reads(enc, vec![read])?.pop().expect("one"))
     }
@@ -1053,13 +1373,48 @@ impl Engine {
         PendingRead { buffer, size: (w, h), stride }
     }
 
-    /// Submit, wait once, and read every buffer back.
-    fn finish_reads(&self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
+    /// Submit, wait once, and read every buffer back — or say what the
+    /// device made of it: an error it reported, or that it is gone.
+    fn finish_reads(&mut self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
         self.queue.submit([enc.finish()]);
+        let mapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for r in &reads {
-            r.buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let mapped = mapped.clone();
+            r.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_ok() {
+                    mapped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
         }
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let within = if self.software() { SOFTWARE_ANSWERS_WITHIN } else { DEVICE_ANSWERS_WITHIN };
+        // (wgpu panics in `poll` when the device is lost under it — "Error
+        // in Device::poll: Validation Error … Parent device is lost", the
+        // render thread's entry in the RTX 2050 log of 2026-11-30. That is a
+        // lost device, to be said as one.)
+        let device = self.device.clone();
+        let polled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(within) }))) {
+            Ok(polled) => polled,
+            Err(_) => {
+                if let Ok(mut lost) = self.watch.lost.lock() {
+                    lost.get_or_insert("it was lost while it worked".to_string());
+                }
+                return Err(anyhow!("the graphics device was lost ({})", self.watch.lost().unwrap_or_default()));
+            }
+        };
+        if let Some(why) = self.watch.lost() {
+            return Err(anyhow!("the graphics device was lost ({why})"));
+        }
+        if let Some(e) = self.watch.take_error() {
+            return Err(anyhow!("the graphics device reported an error: {e}"));
+        }
+        if let Err(e) = polled {
+            // Not to be waited on again (dropping a device waits for it).
+            self.hung = true;
+            return Err(anyhow!("the graphics device didn't finish the frame in {} s ({e})", within.as_secs()));
+        }
+        if mapped.load(std::sync::atomic::Ordering::SeqCst) != reads.len() {
+            return Err(anyhow!("the picture couldn't be read back from the graphics device"));
+        }
         Ok(reads
             .into_iter()
             .map(|r| {
@@ -1079,6 +1434,29 @@ impl Engine {
             })
             .collect())
     }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // A device that stopped answering is left where it is: releasing it
+        // waits for the work it never finished.
+        if self.hung {
+            std::mem::forget(self.device.clone());
+            std::mem::forget(self.queue.clone());
+        }
+    }
+}
+
+/// The average color of a picture (R, G, B; 0–255).
+fn mean_color(image: &Image) -> [f64; 3] {
+    let mut sum = [0f64; 3];
+    for px in image.rgba.chunks_exact(4) {
+        for c in 0..3 {
+            sum[c] += px[c] as f64;
+        }
+    }
+    let n = (image.rgba.len() / 4).max(1) as f64;
+    [sum[0] / n, sum[1] / n, sum[2] / n]
 }
 
 struct PendingRead {
@@ -1152,14 +1530,14 @@ pub fn app_shader_defaults(id: &str) -> Vec<(String, f32)> {
 
 /// Load `shader`'s preset into `slot` (unless it's loaded already) and set
 /// its parameters: the given values over the preset's own.
-fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, shader: &ShaderSpec) -> Result<()> {
+fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>, shader: &ShaderSpec, adapter: &wgpu::AdapterInfo) -> Result<()> {
     if slot.as_ref().map(|c| &c.preset) != Some(&shader.preset) {
         *slot = None;
         let initial = preset_parameters(&shader.preset)?.into_iter().map(|p| (p.name, p.initial)).collect();
         let preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
         // The adapter, so the chain builds its passes one at a time on
         // OpenGL; the pipeline cache stays off, as it was.
-        let options = FilterChainOptions { force_no_mipmaps: false, enable_cache: false, adapter_info: ADAPTER_IN_USE.lock().ok().and_then(|a| a.clone()) };
+        let options = FilterChainOptions { force_no_mipmaps: false, enable_cache: false, adapter_info: Some(adapter.clone()) };
         let chain = FilterChain::load_from_preset(preset, device, queue, Some(&options)).map_err(|e| anyhow!("shader {}: {e}", shader.preset.display()))?;
         *slot = Some(Chain { preset: shader.preset.clone(), chain, initial });
     }
@@ -1215,6 +1593,36 @@ mod adapter_tests {
     }
 
     /// The VCR's kernels bind five storage buffers and a storage texture.
+    /// A preferred backend goes first among adapters of a kind, never ahead
+    /// of a better kind; an adapter that keeps losing its device goes last.
+    #[test]
+    fn a_preference_orders_within_a_kind_and_the_avoided_go_last() {
+        use wgpu::Backend::*;
+        let adapters = [a(DiscreteGpu, true), a(DiscreteGpu, true), a(IntegratedGpu, true), a(Cpu, true), a(Other, false)];
+        let backends = [Vulkan, Dx12, Dx12, Dx12, Gl];
+        assert_eq!(adapter_order(&adapters, &backends, None, &[]), vec![0, 1, 2, 3]);
+        assert_eq!(adapter_order(&adapters, &backends, Some(Dx12), &[]), vec![1, 0, 2, 3]);
+        assert_eq!(adapter_order(&adapters, &backends, Some(Vulkan), &[]), vec![0, 1, 2, 3]);
+        assert_eq!(adapter_order(&adapters, &backends, None, &[0]), vec![1, 2, 3, 0]);
+        assert_eq!(adapter_order(&adapters, &backends, Some(Vulkan), &[0, 1]), vec![2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn a_wgpu_error_is_told_in_a_line() {
+        let e = "Validation Error\n\nCaused by:\n  In Device::create_texture, label = 'source'\n    Dimension X value 20000 exceeds the limit of 16384\n";
+        assert_eq!(brief_error(e), "Validation Error: In Device::create_texture, label = 'source' Dimension X value 20000 exceeds the limit of 16384");
+        assert_eq!(brief_error("Out of Memory"), "Out of Memory");
+    }
+
+    #[test]
+    fn a_picture_without_a_size_downscales_as_4_to_3() {
+        let d = DownscaleSpec::for_width(640, (0, 0), DownscaleMethod::Area);
+        assert_eq!((d.width, d.height), (640, 480));
+        assert_eq!(DownscaleSpec::for_width(640, (1920, 1080), DownscaleMethod::Area).height, 360);
+        assert_eq!(DownscaleSpec::for_width(0, (1920, 1080), DownscaleMethod::Area).width, 16);
+        assert_eq!(DownscaleSpec::for_width(1_000_000, (1920, 1080), DownscaleMethod::Area).width, 4096);
+    }
+
     #[test]
     fn needs_room_for_the_vcrs_buffers() {
         let few = AdapterTraits { device_type: DiscreteGpu, compute: true, storage_buffers_per_stage: 4, storage_textures_per_stage: 4 };

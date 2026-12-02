@@ -20,6 +20,15 @@ pub fn sample_rate() -> f64 {
 pub const SAMPLES_PER_LINE: u32 = 1820;
 pub const SEGMENT: u32 = 16;
 pub const SEGMENTS: u32 = SAMPLES_PER_LINE.div_ceil(SEGMENT);
+
+/// The graphics memory one frame's working buffers take for a picture of
+/// `rows` lines (`VcrGpu::encode`'s `Work`: the tape's signal at 1820
+/// samples a line, in eight forms): 98 KB a line — 35 MB at 360 lines, 106
+/// MB at 1080, 1.26 GB at 12,800.
+pub fn work_bytes(rows: u64) -> u64 {
+    let samples = rows * SAMPLES_PER_LINE as u64;
+    samples * (4 + 8 + 8 + 8 + 4 + 8 + 4 + 8) + rows * SEGMENTS as u64 * 32 + rows * (8 + 16)
+}
 pub const SYNC_TIP_MHZ: f64 = 3.4;
 /// Color-under: 40 × the line rate.
 pub fn color_under_mhz() -> f64 {

@@ -182,7 +182,7 @@ impl Engine {
         }
         let mut chain = None;
         if let Some(s) = shader {
-            crate::load_chain_into(&mut chain, &self.device, &self.queue, s)?;
+            crate::load_chain_into(&mut chain, &self.device, &self.queue, s, &self.info)?;
         }
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("screen loop"),
@@ -387,7 +387,7 @@ impl Engine {
         match (&mut h.chain, &settings.shader) {
             (Some(_), Some(shader)) => {
                 // Keyframed values reach the loop's copy too.
-                crate::load_chain_into(&mut h.chain, &self.device, &self.queue, shader)?;
+                crate::load_chain_into(&mut h.chain, &self.device, &self.queue, shader, &self.info)?;
                 let chain = &mut h.chain.as_mut().expect("loaded").chain;
                 let view = target.create_view(&Default::default());
                 let sz = Size::new(size.0, size.1);

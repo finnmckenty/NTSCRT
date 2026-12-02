@@ -17,8 +17,30 @@ use std::sync::Arc;
 use ntscrt_engine::crop::Crop;
 use ntscrt_engine::{Image, Settings};
 
-/// At most 1 GiB.
-const CAPACITY: usize = 1 << 30;
+/// The budget: 1 GiB, or a quarter of the PC's memory where that is less
+/// (the Mac's `ChainInputCache.defaultByteLimit`).
+pub fn capacity_for(physical_memory: Option<u64>) -> usize {
+    const MOST: u64 = 1 << 30;
+    physical_memory.map_or(MOST, |p| (p / 4).min(MOST)) as usize
+}
+
+fn capacity() -> usize {
+    static CAPACITY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAPACITY.get_or_init(|| capacity_for(physical_memory()))
+}
+
+/// The PC's memory, in bytes.
+pub fn physical_memory() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+            return Some(status.ullTotalPhys);
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 pub struct FrameCache {
@@ -60,7 +82,7 @@ impl FrameCache {
     pub fn insert(&mut self, frame: usize, stamp: u64, image: Image) -> bool {
         let n = image.rgba.len();
         let old = self.entries.get(&frame).map_or(0, |e| e.1.rgba.len());
-        if self.bytes - old + n > CAPACITY {
+        if self.bytes - old + n > capacity() {
             // Make room from entries baked with other settings.
             let stale: Vec<usize> = self.entries.iter().filter(|(_, e)| e.0 != stamp).map(|(f, _)| *f).collect();
             for f in stale {
@@ -69,7 +91,7 @@ impl FrameCache {
                 }
             }
             let old = self.entries.get(&frame).map_or(0, |e| e.1.rgba.len());
-            if self.bytes - old + n > CAPACITY {
+            if self.bytes - old + n > capacity() {
                 return false;
             }
         }
@@ -101,5 +123,14 @@ mod tests {
         assert_eq!(c.bytes, 16, "replacing a frame doesn't double count");
         c.clear();
         assert_eq!(c.bytes, 0);
+    }
+
+    #[test]
+    fn the_budget_is_a_gigabyte_or_a_quarter_of_a_small_pcs_memory() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(capacity_for(Some(16 * GB)), 1 << 30);
+        assert_eq!(capacity_for(Some(8 * GB)), 1 << 30);
+        assert_eq!(capacity_for(Some(2 * GB)), 1 << 29);
+        assert_eq!(capacity_for(None), 1 << 30);
     }
 }

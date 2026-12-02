@@ -65,7 +65,10 @@ impl Look {
         let mut look = Look { version: raw.get("version").and_then(Value::as_i64).unwrap_or(1), ..Default::default() };
         if let Some(d) = raw.get("downscale").and_then(Value::as_object) {
             look.downscale_enabled = d.get("enabled").and_then(Value::as_bool);
-            look.downscale_width = d.get("width").and_then(Value::as_u64).map(|w| w as u32);
+            // (Look files can be edited by hand: the panel's range, as on
+            // the Mac. A width of 0, or of millions, can't make a texture;
+            // a negative one isn't a u64 and is left to the default.)
+            look.downscale_width = d.get("width").and_then(Value::as_u64).map(|w| crate::DownscaleSpec::clamped_width(w.min(u32::MAX as u64) as u32));
             look.downscale_preset = Some(d.get("preset").and_then(Value::as_str).unwrap_or("Custom").to_string());
             look.downscale_method = d.get("method").and_then(Value::as_str).and_then(DownscaleMethod::from_raw);
         }
@@ -112,8 +115,10 @@ impl Look {
         }
         if let Some(t) = raw.get("timeline").and_then(Value::as_object) {
             look.timeline_enabled = t.get("enabled").and_then(Value::as_bool);
-            look.timeline_duration = t.get("duration").and_then(Value::as_f64);
-            look.timeline_fps = t.get("fps").and_then(Value::as_u64).map(|f| f as u32);
+            // (The Mac's limits: 0.1–600 s, 1–120 fps. A huge duration is
+            // a huge count of frames to keep.)
+            look.timeline_duration = t.get("duration").and_then(Value::as_f64).filter(|d| d.is_finite()).map(|d| d.clamp(0.1, 600.0));
+            look.timeline_fps = t.get("fps").and_then(Value::as_u64).map(|f| f.clamp(1, 120) as u32);
         }
         if let Some(keys) = raw.get("timeline").and_then(|t| t.get("keys")).and_then(Value::as_array) {
             look.keys = keys

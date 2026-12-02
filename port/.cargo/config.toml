@@ -1,0 +1,9 @@
+# The C runtime built into the Windows programs (/MT), so they don't need
+# Microsoft's Visual C++ Redistributable (vcruntime140.dll), which a fresh
+# Windows doesn't always have. Without it ntscrt.exe can't start at all,
+# before any of its own code runs (issue #16: "opening and then immediately
+# closing before window pops up"; not confirmed as its cause). The cc crate
+# reads this flag and builds the C/C++ dependencies (SPIRV-Cross) the same way.
+# (Every Windows MSVC target: CI builds x64; the Parallels VM builds arm64.)
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

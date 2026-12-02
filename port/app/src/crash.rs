@@ -21,6 +21,57 @@ static LAST: Mutex<Option<String>> = Mutex::new(None);
 /// it is known.
 static CONTEXT: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
+/// What the graphics libraries (wgpu, its backends, egui's renderer) said
+/// at warning level or above lately, each with how many times in a row.
+/// They say it through `log`, which nothing was listening to: the driver's
+/// own reason for an error or a lost device ended there, unheard. The next
+/// entry in the crash log carries them.
+static RECENT: Mutex<std::collections::VecDeque<(String, u32)>> = Mutex::new(std::collections::VecDeque::new());
+/// How many are kept.
+const RECENT_KEPT: usize = 24;
+
+struct Recent;
+
+impl log::Log for Recent {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut line = format!("{} {}: {}", record.level(), record.target(), record.args()).replace('\n', " ");
+        if line.len() > 400 {
+            let cut = (0..=400).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
+            line.truncate(cut);
+            line.push('…');
+        }
+        if let Ok(mut recent) = RECENT.lock() {
+            match recent.back_mut() {
+                Some((last, times)) if *last == line => *times += 1,
+                _ => {
+                    if recent.len() == RECENT_KEPT {
+                        recent.pop_front();
+                    }
+                    recent.push_back((line, 1));
+                }
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static RECENT_LOGGER: Recent = Recent;
+
+/// Listen to what the graphics libraries say (see `RECENT`).
+pub fn listen() {
+    if log::set_logger(&RECENT_LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+}
+
 /// Where the log is kept.
 pub fn log_path() -> PathBuf {
     let dir = std::env::var_os("NTSCRT_CRASH_DIR")
@@ -42,6 +93,13 @@ pub fn note(key: &'static str, value: impl Into<String>) {
     }
 }
 
+/// `note`, and whether that changed what was noted.
+pub fn note_changed(key: &'static str, value: &str) -> bool {
+    let same = CONTEXT.lock().is_ok_and(|c| c.iter().any(|(k, v)| *k == key && v == value));
+    note(key, value);
+    !same
+}
+
 /// The last panic's description (and forget it).
 pub fn take_last() -> Option<String> {
     LAST.lock().ok().and_then(|mut l| l.take())
@@ -61,7 +119,13 @@ pub fn log(what: &str) {
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let context = CONTEXT.lock().map(|c| c.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-    let _ = writeln!(f, "[unix {when}] NTSCRT {} ({}); {context}\n{what}\n", crate::update::current_version(), std::env::consts::OS);
+    // What the graphics libraries said since the last entry.
+    let said: Vec<String> = RECENT
+        .lock()
+        .map(|mut r| r.drain(..).map(|(line, times)| if times > 1 { format!("  {line} (×{times})") } else { format!("  {line}") }).collect())
+        .unwrap_or_default();
+    let said = if said.is_empty() { String::new() } else { format!("\nthe graphics libraries said, before this:\n{}", said.join("\n")) };
+    let _ = writeln!(f, "[unix {when}] NTSCRT {} ({}); {context}\n{what}{said}\n", crate::update::current_version(), std::env::consts::OS);
 }
 
 /// A panic's payload as text.
@@ -87,6 +151,7 @@ fn brief(message: &str, location: &str) -> String {
 /// Log every panic, remember it for whoever catches it, and when it is the
 /// window's own thread (the app is about to close) say so first.
 pub fn install() {
+    listen();
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
@@ -98,6 +163,13 @@ pub fn install() {
             *last = Some(brief(&message, &location));
         }
         before(info);
+        // The window's graphics device gone (said by the device itself, or
+        // by where the failure is: egui's renderer and wgpu have no way back
+        // from it): start again with the picture and the look, where that
+        // is on (recover.rs), rather than only say so and close.
+        if name == "main" && (crate::recover::window_lost().is_some() || location.contains("egui-wgpu") || location.contains("wgpu-")) && crate::recover::relaunch() {
+            std::process::exit(1);
+        }
         if name == "main" {
             alert(&format!(
                 "NTSCRT ran into a problem and has to close.\n\n{}\n\nThe details are in:\n{}\n\nPlease send that file with a bug report: github.com/finnmckenty/NTSCRT/issues",
@@ -161,9 +233,20 @@ mod tests {
         std::env::set_var("NTSCRT_CRASH_DIR", &dir);
         let _ = std::fs::remove_dir_all(&dir);
         note("gpu", "Test adapter (Gl)");
+        // What a graphics library says at warning level is in the next
+        // entry (once, with a count when it repeats); what it says below
+        // that is not.
+        listen();
+        log::warn!(target: "wgpu_hal::vulkan", "the device said no");
+        log::warn!(target: "wgpu_hal::vulkan", "the device said no");
+        log::info!(target: "wgpu_hal::vulkan", "nothing to see");
         log("something failed");
         let text = std::fs::read_to_string(log_path()).unwrap();
         assert!(text.contains("something failed") && text.contains("gpu: Test adapter (Gl)") && text.contains("NTSCRT "), "{text}");
+        assert!(text.contains("WARN wgpu_hal::vulkan: the device said no (×2)") && !text.contains("nothing to see"), "{text}");
+        log("something else failed");
+        let text = std::fs::read_to_string(log_path()).unwrap();
+        assert_eq!(text.matches("the device said no").count(), 1, "said once: {text}");
         let _ = std::fs::remove_dir_all(&dir);
         std::env::remove_var("NTSCRT_CRASH_DIR");
     }

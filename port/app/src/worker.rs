@@ -70,29 +70,86 @@ enum Media {
     Video(Arc<Prefetch>),
 }
 
-/// How many times the render thread starts over after failing, before it
-/// gives up (a failure that repeats is not going to stop).
-const RESTARTS: usize = 2;
+/// The render thread's failures are counted over this long: three in a row
+/// are a fault that won't go away, three spread over an afternoon's work
+/// are not (0.30.1 counted over the whole session).
+const FAILURE_WINDOW: Duration = Duration::from_secs(120);
+/// An adapter that fails this many times in the window is set aside for
+/// another, where there is one (`ntscrt_engine::avoid_adapter`).
+const ADAPTER_FAILURES: usize = 2;
+/// However many adapters there are to fall back on, this many failures in
+/// the window is the end.
+const MOST_FAILURES: usize = 5;
 
-/// The render thread. A panic in it — until 0.30.0 that was the end of the
-/// preview, with the window none the wiser: black, and no word why — is
-/// caught: it is logged (crash.rs), the window is told, and the thread
-/// starts again with a new engine, a few times.
+/// How `serve` ended.
+enum Outcome {
+    /// The window closed, or there is no graphics device to use.
+    Done,
+    /// The graphics device is gone: start again with a new engine.
+    Restart(String),
+}
+
+/// The window's device takes textures up to this on a side (egui's own
+/// limit when it makes the device).
+const WINDOW_MAX_SIDE: u32 = 8192;
+
+/// Compare's original, small enough for the window to hold. (A picture
+/// 10,000 px wide rendered, and its original for Compare closed the app:
+/// the window's device takes 8192.)
+fn fit_for_window(img: Image) -> Image {
+    if img.width <= WINDOW_MAX_SIDE && img.height <= WINDOW_MAX_SIDE {
+        return img;
+    }
+    let k = WINDOW_MAX_SIDE as f64 / img.width.max(img.height) as f64;
+    let (w, h) = (((img.width as f64 * k) as u32).clamp(1, WINDOW_MAX_SIDE), ((img.height as f64 * k) as u32).clamp(1, WINDOW_MAX_SIDE));
+    match image::RgbaImage::from_raw(img.width, img.height, img.rgba) {
+        Some(buf) => Image::new(w, h, image::imageops::thumbnail(&buf, w, h).into_raw()),
+        None => Image::new(1, 1, vec![0, 0, 0, 255]),
+    }
+}
+
+/// The render thread. A failure in it — until 0.30.0 that was the end of
+/// the preview, with the window none the wiser: black, and no word why — is
+/// caught, whether a panic (in the graphics driver's hands, as a rule) or a
+/// graphics device that has gone: it is logged (crash.rs), the window is
+/// told, and the thread starts again with a new engine. An adapter that
+/// keeps failing is set aside for the next one that works; a failure that
+/// keeps coming back whatever the adapter is the end, and says so.
 pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Context) {
     let send = |e: Event| {
         let _ = events.send(e);
         ctx.request_repaint();
     };
-    let mut failures = 0;
+    // When each failure was, and on which adapter (once it was known).
+    let mut failures: Vec<(Instant, Option<(String, ntscrt_engine::Backend)>)> = Vec::new();
+    let adapter: std::sync::Mutex<Option<ntscrt_engine::AdapterInfo>> = std::sync::Mutex::new(None);
     loop {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&requests, &send)));
-        if outcome.is_ok() {
-            // The window closed, or there is no graphics device to use.
-            return;
+        if let Ok(mut a) = adapter.lock() {
+            *a = None;
         }
-        failures += 1;
-        let message = crate::crash::take_last().unwrap_or_else(|| "an unknown error".into());
-        let fatal = failures > RESTARTS;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&requests, &send, &adapter)));
+        let message = match outcome {
+            Ok(Outcome::Done) => return,
+            Ok(Outcome::Restart(why)) => {
+                crate::crash::log(&format!("the render thread starts over: {why}"));
+                why
+            }
+            Err(_) => crate::crash::take_last().unwrap_or_else(|| "an unknown error".into()),
+        };
+        let on = adapter.lock().ok().and_then(|a| a.clone());
+        let key = on.as_ref().map(|a| (a.name.clone(), a.backend));
+        let now = Instant::now();
+        failures.retain(|(at, _)| now.duration_since(*at) < FAILURE_WINDOW);
+        let already_avoided = key.is_some() && failures.iter().filter(|(_, k)| *k == key).count() >= ADAPTER_FAILURES;
+        failures.push((now, key.clone()));
+        if let Some(a) = &on {
+            if failures.iter().filter(|(_, k)| *k == key).count() >= ADAPTER_FAILURES {
+                crate::crash::log(&format!("{} ({:?}) keeps failing: another graphics adapter is used from here on, if one works", a.name, a.backend));
+                ntscrt_engine::avoid_adapter(a);
+            }
+        }
+        // Set aside already and failing still: there was nothing better.
+        let fatal = already_avoided || failures.len() >= MOST_FAILURES;
         send(Event::Failed { message, fatal });
         if fatal {
             return;
@@ -100,15 +157,27 @@ pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Contex
     }
 }
 
-fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
+fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::sync::Mutex<Option<ntscrt_engine::AdapterInfo>>) -> Outcome {
     let mut engine = match Engine::new() {
         Ok(e) => e,
         Err(e) => {
             crate::crash::log(&format!("no graphics device: {e:#}"));
             send(Event::Adapter(format!("No graphics device: {e}")));
-            return;
+            return Outcome::Done;
         }
     };
+    if let Ok(mut a) = running_on.lock() {
+        *a = Some(engine.adapter_info().clone());
+    }
+    // Adapters that were tried first and couldn't do it: worth knowing in
+    // any report from this PC (said once a run).
+    if !engine.passed_over().is_empty() {
+        let list = engine.passed_over().join("; ");
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if crate::crash::note_changed("adapters passed over", &list) || !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::crash::log(&format!("graphics adapters passed over: {list}"));
+        }
+    }
     let a = engine.adapter_info();
     let adapter = if engine.software() {
         // (Windows' software DirectX 12: the PC's own driver can't run the
@@ -123,9 +192,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
     // driver might (for checking that the window says so and carries on).
     // ("worker": once; "worker-always": every time, so it gives up.)
     static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let always = std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "worker-always");
-    let once = std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "worker") && !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed);
-    let test_panic = always || once;
+    // ("engine-lost" / "engine-lost-always": the graphics device lost on
+    // the first render instead, as a driver crash or update loses it.)
+    let hook = std::env::var("NTSCRT_TEST_PANIC").unwrap_or_default();
+    let first = |name: &str| hook == name && !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let test_panic = hook == "worker-always" || first("worker");
+    let test_lost = hook == "engine-lost-always" || first("engine-lost");
+    // The last render error written to the log (each is written once).
+    let mut logged_error: Option<String> = None;
     // Long exact re-runs (a VCR or Digital knob turned on a paused clip, a
     // far scrub) go to threads of their own; the preview shows a quick
     // version meanwhile and is rendered again when they land.
@@ -256,6 +330,10 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
                 Err(_) => break,
             }
         };
+        // Lost while baking ahead, say: nothing more will render on it.
+        if let Some(why) = engine.lost() {
+            return restart(engine, requests, why);
+        }
         // New pictures and clips in order; only the latest render.
         let mut render = None;
         for r in std::iter::once(first).chain(requests.try_iter()) {
@@ -285,6 +363,9 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
         let Some(Request::Render { seq, mut settings, plan, full, frame, crop, want_source, playing }) = render else { continue };
         if test_panic {
             panic!("NTSCRT_TEST_PANIC: the render thread failing on purpose");
+        }
+        if test_lost {
+            engine.lose_device_for_testing();
         }
         last_render = Some((seq, settings.clone(), plan, full, frame, crop, want_source, playing));
         if !playing {
@@ -438,11 +519,32 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event)) {
         if matches!(media, Some(Media::Video(_))) {
             send(Event::Cached(cache.count(crate::frame_cache::stamp(clip_id, crop, &settings))));
         }
+        // The device gone: this frame's failure is that, and the window
+        // hears it as the restart (it asks again once there is an engine).
+        if let Some(why) = engine.lost() {
+            return restart(engine, requests, why);
+        }
+        if let Err(e) = &result {
+            if logged_error.as_ref() != Some(e) {
+                crate::crash::log(&format!("a frame couldn't be rendered: {e}"));
+                logged_error = Some(e.clone());
+            }
+        }
         let key = picture_key.map(|(f, c)| (f, c, picture_fit));
-        let source = (want_source && sent_key != key).then(|| picture.clone()).flatten();
+        let source = (want_source && sent_key != key).then(|| picture.clone()).flatten().map(fit_for_window);
         if source.is_some() {
             sent_key = key;
         }
         send(Event::Rendered { seq, result, millis: t.elapsed().as_millis(), source, frame: playing.then_some(shown_frame) });
     }
+    Outcome::Done
+}
+
+/// The graphics device is gone: a new engine is needed. (Requests already
+/// waiting are for the old one's picture; the window sends its picture and
+/// its request again when it hears.)
+fn restart(engine: Engine, requests: &Receiver<Request>, why: String) -> Outcome {
+    for _ in requests.try_iter() {}
+    drop(engine);
+    Outcome::Restart(format!("the graphics device was lost ({why})"))
 }

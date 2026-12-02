@@ -2735,6 +2735,7 @@ dependencies = [
  "gif",
  "image",
  "libc",
+ "log",
  "native-tls",
  "ntscrt-engine",
  "ntscrt-media",
