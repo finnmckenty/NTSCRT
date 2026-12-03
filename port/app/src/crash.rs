@@ -167,12 +167,20 @@ pub fn install() {
         // by where the failure is: egui's renderer and wgpu have no way back
         // from it): start again with the picture and the look, where that
         // is on (recover.rs), rather than only say so and close.
-        if name == "main" && (crate::recover::window_lost().is_some() || location.contains("egui-wgpu") || location.contains("wgpu-")) && crate::recover::relaunch() {
+        // A watched start that hasn't got as far as a window: the watcher
+        // starts it again another way (startup.rs); nothing to say yet.
+        if name == "main" && crate::startup::starting() {
+            std::process::exit(101);
+        }
+        let graphics = name == "main" && (crate::recover::window_lost().is_some() || location.contains("egui-wgpu") || location.contains("wgpu-"));
+        if graphics && crate::recover::relaunch() {
             std::process::exit(1);
         }
         if name == "main" {
+            // (A graphics device that keeps going: there is a setting to try.)
+            let hint = if graphics { "\n\nIf this keeps happening, open NTSCRT again and try another setting in Help > Graphics…" } else { "" };
             alert(&format!(
-                "NTSCRT ran into a problem and has to close.\n\n{}\n\nThe details are in:\n{}\n\nPlease send that file with a bug report: github.com/finnmckenty/NTSCRT/issues",
+                "NTSCRT ran into a problem and has to close.\n\n{}{hint}\n\nThe details are in:\n{}\n\nPlease send that file with a bug report: github.com/finnmckenty/NTSCRT/issues",
                 brief(&message, &location),
                 log_path().display()
             ));

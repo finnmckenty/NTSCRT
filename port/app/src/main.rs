@@ -24,12 +24,14 @@ mod digital_panel;
 mod export;
 mod frame_cache;
 mod glitch_panel;
+mod graphics_ui;
 mod vcr_panel;
 mod ntsc_panel;
 mod prefetch;
 mod producer;
 mod recover;
 mod screen_loop;
+mod startup;
 mod shader_panel;
 mod timeline_ui;
 mod update;
@@ -237,6 +239,7 @@ struct App {
     connect: connect_ui::ConnectWindow,
     /// Help > About NTSCRT (about.rs).
     about: about::AboutWindow,
+    graphics: graphics_ui::GraphicsWindow,
     /// The open clip's sound (None: it isn't a clip, or this build has no
     /// sound). It plays whenever the clip plays, following the frames as
     /// they are shown; no controls.
@@ -258,9 +261,14 @@ struct App {
     /// graphics failure: recover.rs).
     notice: Option<String>,
     test_lost: bool,
+    graphics_tested: bool,
     /// What a restart would be given, and when it was last brought up to date.
     remembered: Option<recover::Snapshot>,
     remembered_at: Instant,
+    memory_noted_at: Option<Instant>,
+    /// The clip's frame to come back to when the render thread opens it
+    /// again after starting over (it was the playhead; it isn't a new clip).
+    resume_frame: Option<usize>,
 }
 
 impl App {
@@ -273,6 +281,9 @@ impl App {
         let mut app = Self::base(req_tx, ev_rx, &cc.egui_ctx, scripted);
         if let Some(state) = &cc.wgpu_render_state {
             recover::watch_window(state);
+            // (What this PC has is known only when all were looked at.)
+            let looked_at_all = startup::mode().is_none() && std::env::var_os("WGPU_BACKEND").is_none();
+            app.graphics = graphics_ui::GraphicsWindow::new(looked_at_all.then(|| recover::hardware_backends(state)));
         }
         if let Some(memory) = recover::video_memory() {
             crash::note("video memory", memory);
@@ -287,8 +298,10 @@ impl App {
             if let Ok(look) = Look::parse(&snapshot.look) {
                 app.apply_look(look, snapshot.look_name);
             }
-            app.notice = Some(notice);
+            app.notice = notice;
         }
+        // What a restart would open, from the first moment.
+        app.remember_now();
         app
     }
 
@@ -308,8 +321,11 @@ impl App {
             adapter: "starting…".into(),
             notice: None,
             test_lost: false,
+            graphics_tested: false,
             remembered: None,
             remembered_at: Instant::now(),
+            memory_noted_at: None,
+            resume_frame: None,
             shaders: find_shaders(),
             source: None,
             downscale: true,
@@ -395,6 +411,7 @@ impl App {
             updates: update::Updates::new(ctx, scripted),
             connect: connect_ui::ConnectWindow::from_env(),
             about: about::AboutWindow::from_env(),
+            graphics: graphics_ui::GraphicsWindow::new(None),
             audio: None,
             audio_playing: None,
             audio_logged: Instant::now(),
@@ -492,6 +509,7 @@ impl App {
         self.source_path = Some(path.to_path_buf());
         self.still = None;
         self.audio = None;
+        self.resume_frame = None;
         if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
             // The worker opens it and reports its size (see Event::Opened).
             // Until then the size is (0, 0), and nothing is laid out or
@@ -501,6 +519,7 @@ impl App {
             // (What is open, for any later entry in the crash log: its kind
             // and size, never its name.)
             crash::note("picture", format!("a .{ext} video, opening"));
+            self.remember_now();
             self.original_size = None;
             self.video = None;
             self.playing = None;
@@ -525,6 +544,7 @@ impl App {
                 let image = Image::new(w, h, rgba);
                 self.still = Some(image.clone());
                 let _ = self.requests.send(Request::Still(image));
+                self.remember_now();
             }
             Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
         }
@@ -546,6 +566,7 @@ impl App {
         self.error = None;
         self.cached_frames = 0;
         self.close_screen_loop();
+        self.remember_now();
     }
 
     /// The picture the chain sees: the opened size, cropped.
@@ -676,6 +697,7 @@ impl App {
         self.look_name = name;
         self.look_raw = Some(look.raw);
         self.error = None;
+        self.remember_now();
     }
 
     fn save_look(&mut self, path: &Path) {
@@ -719,15 +741,26 @@ impl App {
     /// the picture and the look as they are now. Every couple of seconds is
     /// plenty.
     fn remember(&mut self) {
-        if self.remembered_at.elapsed() < Duration::from_secs(2) {
-            return;
-        }
-        self.remembered_at = Instant::now();
         // (For any later entry in the crash log: the graphics memory in
-        // use, as of the last couple of seconds.)
-        if let Some(memory) = recover::video_memory() {
-            crash::note("video memory", memory);
+        // use, now and then. Not with the snapshot: asking Windows is not
+        // free, and the adapters are looked up once: recover::video_memory.)
+        if self.memory_noted_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
+            self.memory_noted_at = Some(Instant::now());
+            if let Some(memory) = recover::video_memory() {
+                crash::note("video memory", memory);
+            }
         }
+        if self.remembered_at.elapsed() >= Duration::from_secs(2) {
+            self.remember_now();
+        }
+    }
+
+    /// The snapshot, at once: when a picture is opened or closed or a look
+    /// loaded. A device lost by what was just opened is lost within the
+    /// second, and the restart must open that, not what was there two
+    /// seconds before (through 0.30.2 it could come back with nothing).
+    fn remember_now(&mut self) {
+        self.remembered_at = Instant::now();
         let snapshot = recover::Snapshot { source: self.source_path.clone().filter(|_| self.source.is_some()), look: self.look_json(), look_name: self.look_name.clone() };
         if self.remembered.as_ref() != Some(&snapshot) {
             recover::remember(snapshot.clone());
@@ -1592,7 +1625,8 @@ impl App {
         let aspect = input.0 as f32 / input.1 as f32;
         let mut fit = avail.size();
         if fit.x / fit.y > aspect { fit.x = fit.y * aspect } else { fit.y = fit.x / aspect }
-        let drawable = (((fit.x * ppp).floor() as u32).max(16), ((fit.y * ppp).floor() as u32).max(16));
+        // (No wider or taller than the window's device can hold as a texture.)
+        let drawable = (((fit.x * ppp).floor() as u32).clamp(16, 8192), ((fit.y * ppp).floor() as u32).clamp(16, 8192));
         let plan = preview::plan(input, drawable, self.integer_scale);
         // The picture's rect: the display size in pixels, centered, on whole pixels.
         let center_px = avail.center().to_vec2() * ppp;
@@ -1781,6 +1815,14 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         // NTSCRT_TEST_PANIC=main: the window's own thread failing, once a
         // picture is up (for checking the message and the log).
+        // The window is drawing and the engine is made (it has said which
+        // adapter it is on): this start has worked. A watched one says so,
+        // and a start that had to fall back says what it fell back to.
+        if startup::starting() && self.adapter != "starting…" {
+            if let Some(notice) = startup::up() {
+                self.notice = Some(notice);
+            }
+        }
         if self.shown_seq != 0 && std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "main") {
             panic!("NTSCRT_TEST_PANIC: the window's thread failing on purpose");
         }
@@ -1792,8 +1834,10 @@ impl eframe::App for App {
             let hook = std::env::var("NTSCRT_TEST_PANIC").unwrap_or_default();
             if hook == "window-lost" || hook == "window-lost-once" && std::env::var_os("NTSCRT_RECOVERY").is_none() {
                 self.test_lost = true;
-                self.remembered_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.remembered_at);
-                self.remember();
+                // (Nothing is done for the snapshot here: what a restart
+                // opens must be what the app itself kept. This hook used to
+                // bring it up to date first, which hid that a device lost
+                // within two seconds of opening a file lost the file too.)
                 if let Some(state) = _frame.wgpu_render_state() {
                     state.device.destroy();
                 }
@@ -1833,6 +1877,8 @@ impl eframe::App for App {
                     if let Some(img) = &self.still {
                         let _ = self.requests.send(Request::Still(img.clone()));
                     } else if let (Some(_), Some(path)) = (&self.source, &self.source_path) {
+                        // (Opened again, it would start at its first frame.)
+                        self.resume_frame = self.video.is_some().then_some(self.video_frame);
                         let _ = self.requests.send(Request::Video(path.clone()));
                     }
                     self.sent = None;
@@ -1852,11 +1898,19 @@ impl eframe::App for App {
                     if let Some(src) = &mut self.source {
                         (src.1, src.2) = (info.width, info.height);
                     }
-                    self.video_frame = 0;
+                    // A new clip starts at its first frame; one opened again
+                    // by the render thread starting over stays where it was.
+                    let resumed = self.resume_frame.take().filter(|f| *f < info.total_frames.max(1));
+                    // (NTSCRT_VIDEO_FRAME=n: a clip opens at that frame, for checks.)
+                    let hook = std::env::var("NTSCRT_VIDEO_FRAME").ok().and_then(|v| v.parse::<usize>().ok()).filter(|f| *f < info.total_frames.max(1));
+                    self.video_frame = resumed.or(hook).unwrap_or(0);
+                    if resumed.or(hook).is_some() {
+                        self.sync_playhead_to_frame();
+                    }
                     // Its sound, if it has any (opened and decoded on a
                     // thread of its own; nothing waits for it here).
                     self.audio = self.source_path.as_deref().and_then(ntscrt_media::VideoAudio::open);
-                    if let Some(wait) = self.autoplay {
+                    if let (Some(wait), None) = (self.autoplay, resumed) {
                         self.autoplay_at = Some(Instant::now() + Duration::from_secs_f64(wait));
                     }
                     continue;
@@ -2005,6 +2059,30 @@ impl eframe::App for App {
         self.updates.show(&ctx);
         self.connect.show(&ctx);
         self.about.show(&ctx);
+        // Help > Graphics…: "Restart now" starts the app again as it is
+        // (the picture, the look) and closes this one.
+        // NTSCRT_GRAPHICS_TEST=<dx12|vulkan|gl|auto>: choose that and restart,
+        // once a picture is up (not in the run that restart starts).
+        let mut restart = self.graphics.show(&ctx, &self.adapter, self.export_job.is_some().then_some("once the export has finished"));
+        if self.shown_seq != 0 && !self.graphics_tested && std::env::var_os("NTSCRT_RESTART").is_none() {
+            self.graphics_tested = true;
+            if let Ok(to) = std::env::var("NTSCRT_GRAPHICS_CHOOSE") {
+                self.graphics.choose(recover::parse_preference(&to));
+            }
+            if let Ok(to) = std::env::var("NTSCRT_GRAPHICS_TEST") {
+                self.graphics.choose(recover::parse_preference(&to));
+                restart = true;
+            }
+        }
+        if restart {
+            self.remembered_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or(self.remembered_at);
+            self.remember();
+            if recover::restart_now() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.error = Some("NTSCRT couldn't start itself again: close it and open it again to use the new graphics setting.".into());
+            }
+        }
         if self.auto_screen_loop && self.original_size.is_some() && self.shown_seq != 0 {
             self.auto_screen_loop = false;
             // For the UI snapshot: the window inside the main one, where the
@@ -2055,6 +2133,10 @@ impl eframe::App for App {
                         }
                         if ui.button("Connect to Claude…").on_hover_text("Let Claude Desktop or Claude Code use NTSCRT (its MCP server).").clicked() {
                             self.connect.open();
+                            ui.close();
+                        }
+                        if self.graphics.has_a_choice() && ui.button("Graphics…").on_hover_text("DirectX 12, Vulkan or OpenGL: for a black preview, or an app that closes or restarts by itself.").clicked() {
+                            self.graphics.open();
                             ui.close();
                         }
                         ui.separator();
@@ -2117,11 +2199,12 @@ fn main() -> eframe::Result {
     // `ntscrt render|describe|looks|mcp|help`: the command line, without a
     // window (cli/). Anything else opens the app.
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-    // graphics.txt beside the crash log: which of Windows' graphics
-    // interfaces to try first (written by hand, or by the app after its
-    // graphics device was lost twice running: recover.rs).
-    let preferred = recover::preferred_backend();
-    ntscrt_engine::prefer_backend(preferred.and_then(ntscrt_engine::backend_named));
+    // The one graphics system this run is held to, if it is: graphics.txt
+    // beside the crash log (Help > Graphics…; or written by the app after a
+    // start that failed or a device lost twice running), or the word of the
+    // watcher that started this process (startup.rs).
+    let mode = startup::mode();
+    ntscrt_engine::only_backend(mode.and_then(ntscrt_engine::backend_named));
     if let Some(command) = args.first().filter(|c| cli::COMMANDS.contains(&c.as_str())) {
         cli::start(command, &args[1..]);
     }
@@ -2129,8 +2212,8 @@ fn main() -> eframe::Result {
     // thing, so nothing the app does on its way to a window can fail
     // unseen (remember_location below ran before it in 0.30.1).
     crash::note("os", os_version());
-    if let Some(b) = preferred {
-        crash::note("graphics.txt", b);
+    if let Some(m) = mode {
+        crash::note("held to", m);
     }
     if let Some(bytes) = frame_cache::physical_memory() {
         crash::note("memory", format!("{} MB", bytes >> 20));
@@ -2149,6 +2232,13 @@ fn main() -> eframe::Result {
         println!("version {current}: {:?}", update::check(&current));
         return Ok(());
     }
+    // From here this process is the app's window — unless it is the one
+    // the user opened, which only starts the app and watches it get up
+    // (startup.rs: a graphics driver that ends the process on the way).
+    if let Some(code) = startup::watch() {
+        std::process::exit(code);
+    }
+    startup::begin();
     if selftest_failures.is_none() {
         claude::remember_location();
     }
@@ -2163,39 +2253,28 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    // Without a graphics.txt the window's adapter is egui's own choice, as
-    // it always was. With one: that backend's adapters first.
-    if let Some(preferred) = preferred {
+    // Automatic: the window's adapter is egui's own choice among all of
+    // Windows' graphics systems, as it always was. Held to one (Help >
+    // Graphics…, or a start that failed: startup.rs): only that one is
+    // loaded. (WGPU_BACKEND, egui's own variable, still has the last word.)
+    if let (Some(mode), None) = (mode, std::env::var_os("WGPU_BACKEND")) {
         use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
         let mut setup = WgpuSetupCreateNew::without_display_handle();
-        setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgpu::Surface<'_>>| {
-            let kinds: Vec<(&'static str, u8)> = adapters
-                .iter()
-                .map(|a| {
-                    let info = a.get_info();
-                    let backend = match info.backend {
-                        eframe::wgpu::Backend::Vulkan => "vulkan",
-                        eframe::wgpu::Backend::Dx12 => "dx12",
-                        eframe::wgpu::Backend::Gl => "gl",
-                        _ => "other",
-                    };
-                    let rank = match info.device_type {
-                        eframe::wgpu::DeviceType::DiscreteGpu => 1,
-                        eframe::wgpu::DeviceType::IntegratedGpu => 2,
-                        eframe::wgpu::DeviceType::Other => 3,
-                        eframe::wgpu::DeviceType::VirtualGpu => 4,
-                        eframe::wgpu::DeviceType::Cpu => 5,
-                    };
-                    (backend, rank)
-                })
-                .collect();
-            let usable: Vec<bool> = adapters.iter().map(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
-            recover::window_adapter(&kinds, &usable, preferred).map(|i| adapters[i].clone()).ok_or_else(|| "no graphics adapter can draw the window".to_string())
-        }));
+        setup.instance_descriptor.backends = match mode {
+            "dx12" => eframe::wgpu::Backends::DX12,
+            "vulkan" => eframe::wgpu::Backends::VULKAN,
+            _ => eframe::wgpu::Backends::GL,
+        };
         options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
     }
+    startup::test_abort("window");
     let result = eframe::run_native("NTSCRT", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     if let Err(e) = &result {
+        // Watched, and not up yet: the watcher starts it another way.
+        if startup::starting() {
+            crash::log(&format!("the window couldn't start: {e}"));
+            std::process::exit(2);
+        }
         crash::startup_failed(&e.to_string());
     }
     if let Some(failures) = selftest_failures {

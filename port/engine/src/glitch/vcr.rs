@@ -25,6 +25,20 @@ pub const SEGMENTS: u32 = SAMPLES_PER_LINE.div_ceil(SEGMENT);
 /// `rows` lines (`VcrGpu::encode`'s `Work`: the tape's signal at 1820
 /// samples a line, in eight forms): 98 KB a line — 35 MB at 360 lines, 106
 /// MB at 1080, 1.26 GB at 12,800.
+/// The largest single buffer among them (the device has a limit on one
+/// buffer and on one binding, apart from memory).
+pub fn largest_buffer(rows: u64) -> u64 {
+    rows * SAMPLES_PER_LINE as u64 * 8
+}
+
+/// All the graphics memory the stage holds for a `width` × `rows` picture
+/// played from a tape `generations` copies down: the working buffers, and
+/// its half-float pictures (the one it hands on, and up to two it copies
+/// between: 8 bytes a pixel each).
+pub fn stage_bytes(width: u64, rows: u64, generations: u64) -> u64 {
+    work_bytes(rows) + (1 + generations.min(2)) * width * rows * 8
+}
+
 pub fn work_bytes(rows: u64) -> u64 {
     let samples = rows * SAMPLES_PER_LINE as u64;
     samples * (4 + 8 + 8 + 8 + 4 + 8 + 4 + 8) + rows * SEGMENTS as u64 * 32 + rows * (8 + 16)
@@ -321,6 +335,9 @@ pub struct VcrGpu {
     bank: std::sync::Mutex<Vec<([f32; 2], wgpu::Buffer)>>,
     /// Intermediate pictures between dubbing generations.
     pass_textures: std::sync::Mutex<Vec<wgpu::Texture>>,
+    /// The working buffers, kept from frame to frame while the picture has
+    /// the same number of lines (as the Mac's VcrStage keeps its own).
+    work: std::sync::Mutex<Option<(u64, Work)>>,
 }
 
 /// Each kernel and the bindings it uses (only those: WebGPU allows 8
@@ -340,6 +357,7 @@ pub(crate) const KERNELS: [(&str, &[u32]); 9] = [
 
 /// The working buffers one pass uses, shared by the passes of a copy (the
 /// GPU runs them in order).
+#[derive(Clone)]
 struct Work {
     rf: wgpu::Buffer,
     iq: wgpu::Buffer,
@@ -383,7 +401,7 @@ impl VcrGpu {
         });
         fm_taps.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&taps));
         fm_taps.unmap();
-        Self { pipes, fm_taps, bank: Default::default(), pass_textures: Default::default() }
+        Self { pipes, fm_taps, bank: Default::default(), pass_textures: Default::default(), work: Default::default() }
     }
 
     fn upload(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -405,6 +423,49 @@ impl VcrGpu {
         }
         cache.push((gaps, b.clone()));
         b
+    }
+
+    /// The working buffers for a picture of `rows` lines: last frame's when
+    /// it had as many, else new ones. Through 0.30.2 they were made new for
+    /// every frame — 35 MB of graphics memory asked for and given back
+    /// thirty times a second at the default size, 106 MB at 1080 lines —
+    /// which a graphics driver's allocator has no reason to enjoy. Every
+    /// kernel writes what the next reads, so last frame's contents don't
+    /// show (`engine/tests/failures.rs` holds it to that).
+    fn work(&self, device: &wgpu::Device, rows: u64) -> Work {
+        let mut kept = self.work.lock().expect("vcr work");
+        if let Some((n, work)) = kept.as_ref() {
+            if *n == rows {
+                return work.clone();
+            }
+        }
+        let samples = rows * SAMPLES_PER_LINE as u64;
+        let make = |size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16), usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        let work = Work {
+            rf: make(samples * 4),
+            iq: make(samples * 8),
+            combed: make(samples * 8),
+            seg: make(rows * SEGMENTS as u64 * 32),
+            mag: make(samples * 8),
+            pb: make(samples * 4),
+            z: make(samples * 8),
+            luma: make(samples * 4),
+            chroma: make(samples * 8),
+            burst: make(rows * 8),
+            color: make(rows * 16),
+        };
+        *kept = Some((rows, work.clone()));
+        work
+    }
+
+    /// The VCR is off: let go of what it kept for the next frame.
+    pub fn release(&self) {
+        if let Ok(mut work) = self.work.lock() {
+            *work = None;
+        }
+        if let Ok(mut list) = self.pass_textures.lock() {
+            list.clear();
+        }
     }
 
     fn pass_texture(&self, device: &wgpu::Device, i: usize, like: &wgpu::Texture) -> wgpu::Texture {
@@ -439,21 +500,7 @@ impl VcrGpu {
         if rows == 0 {
             return;
         }
-        let samples = rows * SAMPLES_PER_LINE as u64;
-        let make = |size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16), usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-        let work = Work {
-            rf: make(samples * 4),
-            iq: make(samples * 8),
-            combed: make(samples * 8),
-            seg: make(rows * SEGMENTS as u64 * 32),
-            mag: make(samples * 8),
-            pb: make(samples * 4),
-            z: make(samples * 8),
-            luma: make(samples * 4),
-            chroma: make(samples * 8),
-            burst: make(rows * 8),
-            color: make(rows * 16),
-        };
+        let work = self.work(device, rows);
         let mut source = input.clone();
         for (i, generation) in plan.earlier.iter().enumerate() {
             let tex = self.pass_texture(device, i % 2, input);

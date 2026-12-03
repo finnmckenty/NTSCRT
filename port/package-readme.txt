@@ -19,6 +19,10 @@ Command line: in a terminal, run ntscrt-cli.exe from this folder, e.g.
   ntscrt-cli render clip.mp4 -o out.mp4 --look "90s VHS bootleg"
 ntscrt-cli help lists the options; describe and looks list the controls.
 
+If the preview stays black, or NTSCRT closes or restarts by itself: Help >
+Graphics... switches between DirectX 12, Vulkan and OpenGL. If something
+goes wrong, the details are in %LOCALAPPDATA%\NTSCRT\crash.log.
+
 This is an early build of the Windows port: every feature of the Mac app
 except ProRes export. NTSCRT is MIT-licensed (LICENSE); the shaders and libraries
 it carries keep their own licenses (THIRD_PARTY_NOTICES.md, licenses\).

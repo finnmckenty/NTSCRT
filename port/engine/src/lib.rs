@@ -413,8 +413,8 @@ fn brief_error(message: &str) -> String {
 /// Adapters not to use while another will do: ones whose device has been
 /// lost more than once in this run (see `avoid_adapter`).
 static AVOIDED: std::sync::Mutex<Vec<(String, wgpu::Backend)>> = std::sync::Mutex::new(Vec::new());
-/// The backend to try first (see `prefer_backend`).
-static PREFERRED: std::sync::Mutex<Option<wgpu::Backend>> = std::sync::Mutex::new(None);
+/// The one graphics system to use (see `only_backend`).
+static ONLY: std::sync::Mutex<Option<wgpu::Backend>> = std::sync::Mutex::new(None);
 
 /// From now on, engines are made on another adapter where there is one that
 /// works: this one keeps losing its device. (The same graphics card through
@@ -428,10 +428,13 @@ pub fn avoid_adapter(info: &wgpu::AdapterInfo) {
     }
 }
 
-/// Try this backend's adapters first (the others stay as fallbacks).
-pub fn prefer_backend(backend: Option<wgpu::Backend>) {
-    if let Ok(mut preferred) = PREFERRED.lock() {
-        *preferred = backend;
+/// Hold engines to this graphics system (None: any). The others are not
+/// loaded at all — on some PCs loading one is what ends the process (the
+/// app's startup.rs) — except that Windows' software renderer, which is a
+/// DirectX 12 adapter, stays as the last resort whichever is chosen.
+pub fn only_backend(backend: Option<wgpu::Backend>) {
+    if let Ok(mut only) = ONLY.lock() {
+        *only = backend;
     }
 }
 
@@ -457,12 +460,12 @@ pub fn backend_name(backend: wgpu::Backend) -> &'static str {
     }
 }
 
-/// The most graphics memory the VCR's working buffers may ask for in one
-/// frame (`glitch::vcr::work_bytes`): 1 GiB, about 10,900 lines. A choice,
-/// not a measurement: a 4K picture with the Downscale off is 212 MB, an
-/// 8192-line one 805 MB; past this the picture is seventeen times taller
-/// than wide at the default width.
-const VCR_WORK_LIMIT: u64 = 1 << 30;
+/// The most graphics memory the VCR may hold for one frame
+/// (`glitch::vcr::stage_bytes`: its working buffers and half-float
+/// pictures): 1 GiB. A choice, not a measurement. At the default 640 wide
+/// that is about 9,600 lines; a 4K picture with the Downscale off is 0.4
+/// GB, a 4096 × 4096 one 0.8 GB, and an 8192 × 8192 one (2.3 GB) is refused.
+const VCR_LIMIT: u64 = 1 << 30;
 
 /// How long the graphics device gets to finish one frame before the engine
 /// stops waiting (it used to wait for ever: a driver that never answered was
@@ -522,7 +525,11 @@ fn backends() -> wgpu::Backends {
         Ok("dx12") => wgpu::Backends::DX12,
         Ok("vulkan") => wgpu::Backends::VULKAN,
         Ok("metal") => wgpu::Backends::METAL,
-        _ => wgpu::Backends::all(),
+        _ => match ONLY.lock().ok().and_then(|o| *o) {
+            // (DirectX 12 too, for the software adapter: see `only_backend`.)
+            Some(only) => wgpu::Backends::from(only) | wgpu::Backends::DX12,
+            None => wgpu::Backends::all(),
+        },
     }
 }
 
@@ -629,14 +636,18 @@ impl Engine {
             let list = AVOIDED.lock().map(|a| a.clone()).unwrap_or_default();
             (0..infos.len()).filter(|&i| list.iter().any(|(name, backend)| *name == infos[i].name && *backend == infos[i].backend)).collect()
         };
-        let preferred = PREFERRED.lock().ok().and_then(|p| *p);
+        let only = ONLY.lock().ok().and_then(|o| *o);
         let mut passed_over: Vec<String> = infos
             .iter()
             .zip(&traits)
             .filter_map(|(info, t)| t.unusable().map(|why| format!("{} ({:?}): {why}", info.name, info.backend)))
             .collect();
         let mut adapters: Vec<Option<wgpu::Adapter>> = adapters.into_iter().map(Some).collect();
-        for i in adapter_order(&traits, &kinds, preferred, &avoided) {
+        for i in adapter_order(&traits, &kinds, only, &avoided) {
+            // Held to one graphics system: its adapters, and the CPU's.
+            if only.is_some_and(|b| kinds[i] != b && traits[i].device_type != wgpu::DeviceType::Cpu) {
+                continue;
+            }
             let adapter = adapters[i].take().expect("each adapter once");
             // (A driver that fails here may do it by panicking, in wgpu or
             // in its own code: that is this adapter's answer, not the end.)
@@ -849,7 +860,9 @@ impl Engine {
     /// Before a render: forget the last one's errors, and say now what is
     /// known not to work — a lost device, a picture larger than the device
     /// can hold. (Without this each was a wgpu validation error further on.)
-    fn begin(&mut self, settings: &Settings) -> Result<()> {
+    /// `chain_input`: the size of the picture the stages get, when it isn't
+    /// the Downscale's or the source's (a baked frame).
+    fn begin(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>) -> Result<()> {
         self.watch.clear();
         if let Some(why) = self.lost() {
             return Err(anyhow!("the graphics device was lost ({why})"));
@@ -872,15 +885,19 @@ impl Engine {
                 return Err(anyhow!("the Downscale can't make a {} × {} picture (this PC's graphics device takes 1 to {max} px on a side)", d.width, d.height));
             }
         }
-        // The VCR works on the tape's signal, 98 KB of graphics memory for
-        // each line of the picture. A picture of thousands of lines asks for
-        // gigabytes at once (the 640 × 12,800 a clip-first open used to ask
-        // for: 1.26 GB, on what may be a 4 GB card), and a card that can't
+        // The VCR works on the tape's signal: 98 KB of graphics memory for
+        // each line of the picture, and three half-float pictures besides. A
+        // picture of thousands of lines asks for gigabytes at once (the
+        // 640 × 12,800 a clip-first open used to ask for: 1.26 GB of
+        // buffers alone, on what may be a 4 GB card), and a card that can't
         // give them may answer by dropping the device rather than saying no.
-        if settings.glitch.as_ref().is_some_and(|g| g.settings.vcr()) {
-            let rows = settings.downscale.map(|d| d.height).or(self.source.as_ref().map(|(_, s)| s.height)).unwrap_or(0) as u64;
-            let needs = glitch::vcr::work_bytes(rows);
-            if needs > VCR_WORK_LIMIT {
+        if let Some(tape) = settings.glitch.as_ref().filter(|g| g.settings.vcr()) {
+            let (width, rows) = chain_input.or(settings.downscale.map(|d| (d.width, d.height))).or(self.source.as_ref().map(|(_, s)| (s.width, s.height))).unwrap_or((0, 0));
+            let generations = tape.settings.get("tape_generation").round().clamp(0.0, 3.0) as u64;
+            let needs = glitch::vcr::stage_bytes(width as u64, rows as u64, generations);
+            let limits = self.device.limits();
+            let one = glitch::vcr::largest_buffer(rows as u64);
+            if needs > VCR_LIMIT || one > limits.max_buffer_size || one > limits.max_storage_buffer_binding_size as u64 {
                 return Err(anyhow!(
                     "the VCR can't play a picture {rows} lines tall: it would need {} MB of graphics memory. Use a smaller Downscale width, crop the picture, or turn the VCR off",
                     needs >> 20
@@ -977,7 +994,7 @@ impl Engine {
     /// screen (the viewport the chain draws into); without one, the result
     /// is the shader's input (the downscaled picture) at its own size.
     pub fn render(&mut self, settings: &Settings, output: (u32, u32)) -> Result<Image> {
-        self.begin(settings)?;
+        self.begin(settings, None)?;
         let input = self.prepare(settings, None)?;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let chain_input = match settings.downscale {
@@ -1016,7 +1033,7 @@ impl Engine {
     /// `full_render` (zoomed in: the Mac samples the full render, since the
     /// box filter averages scanlines flat at small display multiples).
     pub fn render_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
-        self.begin(settings)?;
+        self.begin(settings, None)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1032,7 +1049,7 @@ impl Engine {
     /// video and NTSC baked in, downscaled): what a clip's frame cache keeps
     /// (the Mac's ChainInputCache).
     pub fn bake(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
-        self.begin(settings)?;
+        self.begin(settings, None)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1047,7 +1064,7 @@ impl Engine {
     /// `bake` and the preview from it in one go: one trip to the GPU and
     /// back instead of two, and no re-upload.
     pub fn bake_and_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<(Image, Image)> {
-        self.begin(settings)?;
+        self.begin(settings, None)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1084,7 +1101,7 @@ impl Engine {
 
     /// The preview from a baked chain input (see `bake`).
     pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, baked: &Image) -> Result<Image> {
-        self.begin(settings)?;
+        self.begin(settings, Some((baked.width, baked.height)))?;
         let tex = texture(
             &self.device,
             (baked.width, baked.height),
@@ -1157,7 +1174,7 @@ impl Engine {
     /// with hard edges to the next whole multiple and filtered down (the
     /// Mac's ShaderBypass).
     pub fn render_export(&mut self, settings: &Settings, out: (u32, u32), earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
-        self.begin(settings)?;
+        self.begin(settings, None)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1170,13 +1187,30 @@ impl Engine {
         // A Screen Loop also draws this frame's TV picture for the camera.
         self.howl_feed(&mut enc, &chain_input, settings)?;
         let (iw, ih) = (chain_input.width(), chain_input.height());
+        let max = self.max_side;
+        let fits = |size: (u32, u32)| size.0 >= 1 && size.1 >= 1 && size.0 <= max && size.1 <= max;
+        if !fits(out) {
+            return Err(anyhow!("this PC's graphics device can't make a {} × {} picture (1 to {max} px on a side): export it smaller", out.0, out.1));
+        }
         let render_size = match &settings.shader {
             Some(_) => export::render_size((iw, ih), out),
             None => {
                 let k = out.1.div_ceil(ih).max(out.0.div_ceil(iw)).max(1);
-                if out.1 % ih == 0 && out.0 % iw == 0 { out } else { (iw * k, ih * k) }
+                let whole = if out.1 % ih == 0 && out.0 % iw == 0 { out } else { (iw * k, ih * k) };
+                // The one multiple is the taller side's: with One field, or
+                // a picture nearly the export's size, the other side
+                // overshoots (1920 × 540 to 4096 × 2304 is ×5: 9600 wide).
+                // Past what the device can hold, straight to the size asked.
+                if fits(whole) { whole } else { out }
             }
         };
+        if !fits(render_size) {
+            return Err(anyhow!(
+                "this PC's graphics device can't render the CRT at {} × {} for this export (at most {max} px on a side): use a smaller Downscale, or export it smaller",
+                render_size.0,
+                render_size.1
+            ));
+        }
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC

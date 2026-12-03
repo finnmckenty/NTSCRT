@@ -158,6 +158,7 @@ pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Contex
 }
 
 fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::sync::Mutex<Option<ntscrt_engine::AdapterInfo>>) -> Outcome {
+    crate::startup::test_abort("engine");
     let mut engine = match Engine::new() {
         Ok(e) => e,
         Err(e) => {
@@ -312,7 +313,17 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     f.next += 1;
                     f.looked += 1;
                     // Out of room, or the clip won't decode there: stop.
-                    let stored = baked.map(|img| cache.insert(n, stamp, img)).unwrap_or(false);
+                    let stored = match baked {
+                        Ok(img) => cache.insert(n, stamp, img),
+                        Err(e) => {
+                            let e = format!("{e:#}");
+                            if logged_error.as_ref() != Some(&e) {
+                                crate::crash::log(&format!("a frame couldn't be baked ahead: {e}"));
+                                logged_error = Some(e);
+                            }
+                            false
+                        }
+                    };
                     if stored {
                         let count = cache.count(stamp);
                         if count % 10 == 0 || f.looked >= total {
@@ -320,6 +331,11 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                         }
                     } else {
                         fill = None;
+                    }
+                    // The device lost while baking: start over now, not when
+                    // the next request happens to come.
+                    if let Some(why) = engine.lost() {
+                        return restart(engine, requests, why);
                     }
                     continue;
                 }

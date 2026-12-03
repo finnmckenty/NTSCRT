@@ -75,10 +75,63 @@ pub fn parse_preference(text: &str) -> Option<&'static str> {
     }
 }
 
-/// The backend to try first for the window and the effects, when
-/// graphics.txt names one (by hand, or by `relaunch`).
+/// The graphics system the window and the effects are held to, when
+/// graphics.txt names one (Help > Graphics…, by hand, or the app's own
+/// doing after a failed start or two lost devices).
 pub fn preferred_backend() -> Option<&'static str> {
     parse_preference(&std::fs::read_to_string(graphics_path()).ok()?)
+}
+
+/// Whether the graphics.txt there is one the app wrote itself, after two
+/// lost devices.
+pub fn preference_is_the_apps_own() -> bool {
+    std::fs::read_to_string(graphics_path()).is_ok_and(|t| t.contains(AUTOMATIC))
+}
+
+/// A start that failed with `from` (None: Automatic) got up with `now`
+/// (startup.rs): keep that, so the next start goes straight to it.
+pub fn keep_fallback(now: &str, from: Option<&str>) {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let text = format!(
+        "{now}\n{AUTOMATIC} (unix time {when}): NTSCRT couldn't start with {} on this PC, and could with {}.\n# Help > Graphics… changes it (or delete this file). The first line can be: dx12, vulkan or gl.\n",
+        from.map_or("its usual setting (Automatic)", name_of),
+        name_of(now)
+    );
+    let _ = std::fs::create_dir_all(dir());
+    let _ = std::fs::write(graphics_path(), text);
+}
+
+/// Write the choice made in Help > Graphics… (None: Automatic, no file).
+pub fn set_preference(backend: Option<&str>) -> std::io::Result<()> {
+    match backend {
+        None => match std::fs::remove_file(graphics_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+        Some(b) => {
+            std::fs::create_dir_all(dir())?;
+            std::fs::write(graphics_path(), format!("{b}\n# Chosen in Help > Graphics. The first line can be: dx12, vulkan or gl. Delete this file for Automatic.\n"))
+        }
+    }
+}
+
+/// The backends with a graphics card behind them on this PC (not only
+/// Windows' software one), from the adapters the window was offered.
+pub fn hardware_backends(state: &eframe::egui_wgpu::RenderState) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for adapter in &state.available_adapters {
+        let info = adapter.get_info();
+        let name = match info.backend {
+            eframe::wgpu::Backend::Dx12 => "dx12",
+            eframe::wgpu::Backend::Vulkan => "vulkan",
+            eframe::wgpu::Backend::Gl => "gl",
+            _ => continue,
+        };
+        if info.device_type != eframe::wgpu::DeviceType::Cpu && !found.contains(&name) {
+            found.push(name);
+        }
+    }
+    found
 }
 
 /// The window's device is up: note what it is, and listen to it.
@@ -114,7 +167,8 @@ pub fn watch_window(state: &eframe::egui_wgpu::RenderState) {
 /// what it has, and what this app holds of what Windows will let it hold
 /// (whichever of DirectX 12, Vulkan and OpenGL the app draws with: Windows
 /// counts them together). A card short of memory is one way to lose a
-/// device, and nothing in the log said how much there was.
+/// device, and nothing in the log said how much there was. Call it on one
+/// thread (the window's): it keeps the adapters it found there.
 pub fn video_memory() -> Option<String> {
     #[cfg(windows)]
     unsafe {
@@ -122,26 +176,45 @@ pub fn video_memory() -> Option<String> {
         use windows::Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
         };
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut cards = Vec::new();
-        let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
-            i += 1;
-            let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let name = String::from_utf16_lossy(&desc.Description);
-            let mut card = format!("{}: {} MB", name.trim_end_matches('\0').trim(), desc.DedicatedVideoMemory >> 20);
-            if let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() {
-                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).is_ok() {
-                    card.push_str(&format!(", this app {} of {} MB allowed", info.CurrentUsage >> 20, info.Budget >> 20));
-                }
-            }
-            cards.push(card);
+        // The cards are looked up once (on the window's thread, where this
+        // is called: making a DXGI factory and going through every adapter
+        // each time is not free, and on a laptop may wake a sleeping card);
+        // what each holds is asked each time.
+        thread_local! {
+            static CARDS: std::cell::RefCell<Option<Vec<(String, Option<IDXGIAdapter3>)>>> = const { std::cell::RefCell::new(None) };
         }
-        return (!cards.is_empty()).then(|| cards.join("; "));
+        return CARDS.with(|cards| {
+            let mut cards = cards.borrow_mut();
+            let cards = cards.get_or_insert_with(|| {
+                let mut found = Vec::new();
+                let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return found };
+                let mut i = 0;
+                while let Ok(adapter) = factory.EnumAdapters1(i) {
+                    i += 1;
+                    let Ok(desc) = adapter.GetDesc1() else { continue };
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                        continue;
+                    }
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    found.push((format!("{}: {} MB", name.trim_end_matches('\0').trim(), desc.DedicatedVideoMemory >> 20), adapter.cast::<IDXGIAdapter3>().ok()));
+                }
+                found
+            });
+            let said: Vec<String> = cards
+                .iter()
+                .map(|(card, adapter)| {
+                    let mut card = card.clone();
+                    if let Some(adapter) = adapter {
+                        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).is_ok() {
+                            card.push_str(&format!(", this app {} of {} MB allowed", info.CurrentUsage >> 20, info.Budget >> 20));
+                        }
+                    }
+                    card
+                })
+                .collect();
+            (!said.is_empty()).then(|| said.join("; "))
+        });
     }
     #[cfg(not(windows))]
     None
@@ -161,8 +234,14 @@ pub fn remember(snapshot: Snapshot) {
 /// What the last run left for this one, when this is a restart after a
 /// graphics failure: the picture and look to open, and what to tell the
 /// user.
-pub fn take_over() -> Option<(Snapshot, String)> {
-    let (count, _) = streak()?;
+pub fn take_over() -> Option<(Snapshot, Option<String>)> {
+    // A restart the user asked for (Help > Graphics…) says nothing.
+    let asked = std::env::var_os("NTSCRT_RESTART").is_some();
+    let count = match (streak(), asked) {
+        (Some((count, _)), _) => count,
+        (None, true) => 0,
+        (None, false) => return None,
+    };
     let text = std::fs::read_to_string(recovery_path()).ok();
     let _ = std::fs::remove_file(recovery_path());
     let snapshot = text
@@ -173,13 +252,45 @@ pub fn take_over() -> Option<(Snapshot, String)> {
             look_name: v.get("look_name").and_then(|s| s.as_str()).map(String::from),
         })
         .unwrap_or_default();
+    if count == 0 {
+        return Some((snapshot, None));
+    }
     let mut notice = "NTSCRT started again after its graphics device was lost.".to_string();
     if count >= 2 {
         if let Some(b) = preferred_backend() {
-            notice.push_str(&format!(" It happened twice, so it now tries {} first (graphics.txt, beside crash.log).", name_of(b)));
+            notice.push_str(&format!(" It happened twice, so it now uses {} (Help > Graphics… to change it).", name_of(b)));
         }
     }
-    Some((snapshot, notice))
+    Some((snapshot, Some(notice)))
+}
+
+/// Start the app again with the picture and the look it has (the user's
+/// own doing: Help > Graphics…, Restart now). The caller closes this one.
+pub fn restart_now() -> bool {
+    write_snapshot();
+    let Ok(exe) = std::env::current_exe() else { return false };
+    fresh(exe).env("NTSCRT_RESTART", "1").env_remove("NTSCRT_RECOVERY").spawn().is_ok()
+}
+
+/// The app started over as if by the user: none of this run's own start-up
+/// (it may be a watched child held to one graphics system: startup.rs), and
+/// what it opens comes from the snapshot, not from this run's hooks.
+fn fresh(exe: PathBuf) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    for key in ["NTSCRT_CHILD", "NTSCRT_STARTING", "NTSCRT_GRAPHICS_MODE", "NTSCRT_GRAPHICS_FELL_BACK", "NTSCRT_SOURCE", "NTSCRT_LOOK"] {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// What the next run opens: the snapshot, where `take_over` looks for it.
+fn write_snapshot() {
+    if let Some(s) = SNAPSHOT.lock().ok().and_then(|s| s.clone()) {
+        let look: serde_json::Value = serde_json::from_str(&s.look).unwrap_or(serde_json::Value::Null);
+        let v = serde_json::json!({ "source": s.source.as_ref().map(|p| p.to_string_lossy()), "look": look, "look_name": s.look_name });
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(recovery_path(), v.to_string());
+    }
 }
 
 fn name_of(backend: &str) -> &'static str {
@@ -253,7 +364,7 @@ pub fn relaunch() -> bool {
         }
         Step::Other(b) => {
             let text = format!(
-                "{b}\n{AUTOMATIC} (unix time {now}): the graphics device was lost twice in a row on {}, so NTSCRT\n# now tries {} first. Delete this file to go back. The first line can be: dx12, vulkan or gl.\n",
+                "{b}\n{AUTOMATIC} (unix time {now}): the graphics device was lost twice in a row on {}, so NTSCRT\n# now uses {}. Help > Graphics… changes it (or delete this file). The first line can be: dx12, vulkan or gl.\n",
                 backend.as_deref().map_or("the default", name_of),
                 name_of(b)
             );
@@ -265,44 +376,14 @@ pub fn relaunch() -> bool {
         }
         Step::Again => crate::crash::log("starting again after the window's graphics device was lost"),
     }
-    if let Some(s) = SNAPSHOT.lock().ok().and_then(|s| s.clone()) {
-        let look: serde_json::Value = serde_json::from_str(&s.look).unwrap_or(serde_json::Value::Null);
-        let v = serde_json::json!({ "source": s.source.as_ref().map(|p| p.to_string_lossy()), "look": look, "look_name": s.look_name });
-        let _ = std::fs::create_dir_all(dir());
-        let _ = std::fs::write(recovery_path(), v.to_string());
-    }
+    write_snapshot();
     let Ok(exe) = std::env::current_exe() else { return false };
-    // (What it opens comes from the snapshot, not from this run's hooks.)
-    std::process::Command::new(exe).env("NTSCRT_RECOVERY", format!("{count},{first}")).env_remove("NTSCRT_SOURCE").env_remove("NTSCRT_LOOK").spawn().is_ok()
-}
-
-/// Which adapter the window is drawn with when graphics.txt names a backend:
-/// wgpu's own order for high performance (a discrete GPU first, the CPU
-/// last), that backend's first within each kind, and only ones that can
-/// draw to the window. `kinds`: each adapter's backend and its kind's rank.
-pub fn window_adapter(kinds: &[(&str, u8)], usable: &[bool], preferred: &str) -> Option<usize> {
-    let mut order: Vec<usize> = (0..kinds.len()).filter(|&i| usable.get(i).copied().unwrap_or(false)).collect();
-    order.sort_by_key(|&i| (kinds[i].1, kinds[i].0 != preferred));
-    order.first().copied()
+    fresh(exe).env("NTSCRT_RECOVERY", format!("{count},{first}")).env_remove("NTSCRT_RESTART").spawn().is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_window_takes_the_named_backend_on_the_best_kind_of_adapter_that_can_draw() {
-        // Vulkan and DirectX 12 on the discrete GPU, DirectX 12 on the
-        // integrated one, the CPU.
-        let kinds = [("vulkan", 1), ("dx12", 1), ("dx12", 2), ("dx12", 5)];
-        assert_eq!(window_adapter(&kinds, &[true; 4], "dx12"), Some(1));
-        assert_eq!(window_adapter(&kinds, &[true; 4], "vulkan"), Some(0));
-        // A backend that isn't here: the usual choice.
-        assert_eq!(window_adapter(&kinds, &[true; 4], "gl"), Some(0));
-        // One that can't draw to the window is never chosen.
-        assert_eq!(window_adapter(&kinds, &[true, false, true, true], "dx12"), Some(0));
-        assert_eq!(window_adapter(&kinds, &[false; 4], "dx12"), None);
-    }
 
     #[test]
     fn the_first_loss_starts_again_the_second_changes_backend_the_third_stops() {

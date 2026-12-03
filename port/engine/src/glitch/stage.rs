@@ -416,6 +416,13 @@ impl Gpu {
         let ghost_delay = s.get("ghost_delay");
         let ghost_angle = -2.0 * PI * T::SUBCARRIER_MHZ * ghost_delay;
         let snap = |v: f32, target: f32| if (v - target).abs() < 1e-6 { target } else { v };
+        // The VCR off: nothing of its is kept for a frame that won't come.
+        if plan.vcr.is_none() {
+            if let Ok(mut slot) = self.vcr_output.lock() {
+                *slot = None;
+            }
+            self.vcr.release();
+        }
         // The VCR plays the picture from tape first; the TV receives that.
         let vcr_tex = plan.vcr.as_ref().map(|vp| {
             let mut slot = self.vcr_output.lock().expect("vcr texture");

@@ -117,3 +117,66 @@ fn the_vcr_refuses_a_picture_that_would_need_gigabytes() {
     // Without the VCR the same picture is only a tall one.
     assert!(engine.render(&plain(Some(tall)), (64, 48)).is_ok());
 }
+
+fn stripes(w: u32, h: u32, shift: u32) -> Image {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if (x + y + shift) / 5 % 2 == 0 { 230 } else { 30 };
+            rgba.extend_from_slice(&[v, ((x * 7 + shift * 40) % 256) as u8, ((y * 3) % 256) as u8, 255]);
+        }
+    }
+    Image::new(w, h, rgba)
+}
+
+/// The VCR's working buffers are kept from one frame to the next (they
+/// were made new for each through 0.30.2). Nothing of the frame before may
+/// show: a picture, then another, then the first again at the same moment
+/// of the tape comes out as it did the first time, to the pixel — on a
+/// third-generation tape, which uses every buffer three times over.
+#[test]
+fn the_vcrs_kept_buffers_carry_nothing_from_one_frame_to_the_next() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut engine) = Engine::new() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let mut tape = glitch::GlitchSettings::default();
+    for (k, v) in [(glitch::VCR_ID, 1.0), ("tape_generation", 3.0), ("tape_wear", 0.4), ("tape_dropouts", 0.5), ("head_switch", 6.0)] {
+        tape.values.insert(k.to_string(), v);
+    }
+    let spec = DownscaleSpec { width: 160, height: 120, method: DownscaleMethod::Area, line_height: 1 };
+    let s = Settings { glitch: Some(glitch::GlitchFrame { settings: tape, time: 0.0, history: None }), ..plain(Some(spec)) };
+    engine.set_source(stripes(320, 240, 0));
+    let first = engine.render(&s, (160, 120)).expect("first");
+    engine.set_source(stripes(320, 240, 3));
+    let other = engine.render(&s, (160, 120)).expect("another picture");
+    assert_ne!(first.rgba, other.rgba, "the two pictures differ");
+    engine.set_source(stripes(320, 240, 0));
+    let again = engine.render(&s, (160, 120)).expect("the first again");
+    assert_eq!(first.rgba, again.rgba, "the first picture again is the first picture");
+    // And as a new engine draws it.
+    drop(engine);
+    let mut fresh = Engine::new().expect("a new engine");
+    fresh.set_source(stripes(320, 240, 0));
+    assert_eq!(first.rgba, fresh.render(&s, (160, 120)).expect("fresh").rgba);
+}
+
+/// An export without the CRT enlarges the picture by one whole multiple
+/// before filtering it down. Where that overshoots what the device can hold
+/// it goes straight to the size asked; a size no device makes is said so.
+#[test]
+fn an_export_stays_within_what_the_device_can_make() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut engine) = Engine::new() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    engine.set_source(stripes(400, 40, 0));
+    // 4000 × 20 to 1024 × 576: the multiple is 29, 116,000 px wide.
+    let wide = plain(Some(DownscaleSpec { width: 4000, height: 20, method: DownscaleMethod::Area, line_height: 1 }));
+    let out = engine.render_export(&wide, (1024, 576), None).expect("an export");
+    assert_eq!((out.width, out.height), (1024, 576));
+    let said = engine.render_export(&wide, (100_000, 576), None).err().expect("an error").to_string();
+    assert!(said.contains("can't make a 100000 × 576 picture"), "{said}");
+}

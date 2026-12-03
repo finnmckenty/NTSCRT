@@ -31,12 +31,18 @@ pub struct Reader {
 }
 
 pub(crate) fn startup() -> Result<()> {
-    // Both are reference counted; once per thread that opens a clip is fine.
+    // COM, once for each thread that opens a clip (it is counted, and a
+    // second call is harmless). Media Foundation, once for the process:
+    // nothing here shuts it down, so a start for every clip opened only
+    // ran its count up.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_FULL).context("Media Foundation didn't start")?;
     }
-    Ok(())
+    static STARTED: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    match STARTED.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| e.to_string())) {
+        Ok(()) => Ok(()),
+        Err(e) => bail!("Media Foundation didn't start: {e}"),
+    }
 }
 
 fn split(v: u64) -> (u32, u32) {
@@ -108,9 +114,31 @@ impl Reader {
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
             }
+            // The decoder's picture changed size (some say so on their
+            // first frame, some clips change part way): the frames from
+            // here are the new size, so read them as that. (They were read
+            // as the size the clip opened with: a larger frame's corner, or
+            // "short video frame" for a smaller one.)
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                self.refresh_size();
+            }
             if let Some(sample) = sample {
                 return Ok(Some((stamp, sample)));
             }
+        }
+    }
+
+    /// The frame size and stride the reader gives now.
+    fn refresh_size(&mut self) {
+        unsafe {
+            let Ok(current) = self.reader.GetCurrentMediaType(STREAM) else { return };
+            let Ok(size) = current.GetUINT64(&MF_MT_FRAME_SIZE) else { return };
+            let (w, h) = split(size);
+            if w == 0 || h == 0 {
+                return;
+            }
+            let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).unwrap_or(w as i32 * 4);
+            self.stored = (w, h, stride);
         }
     }
 
