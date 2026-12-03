@@ -972,6 +972,13 @@ impl Engine {
         self.prepared = None;
     }
 
+    /// Nothing is open any more: let go of the picture and what was made
+    /// from it.
+    pub fn forget_source(&mut self) {
+        self.source = None;
+        self.prepared = None;
+    }
+
     /// The Digital video stage's codec state, for playback's producer to
     /// carry on from (and to give back with `put_digital` when it stops).
     pub fn take_digital(&mut self) -> codec::DigitalVideoRenderer {

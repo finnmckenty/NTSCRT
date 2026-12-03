@@ -265,6 +265,7 @@ struct App {
     /// What a restart would be given, and when it was last brought up to date.
     remembered: Option<recover::Snapshot>,
     remembered_at: Instant,
+    launched: Instant,
     memory_noted_at: Option<Instant>,
     /// The clip's frame to come back to when the render thread opens it
     /// again after starting over (it was the playhead; it isn't a new clip).
@@ -324,6 +325,7 @@ impl App {
             graphics_tested: false,
             remembered: None,
             remembered_at: Instant::now(),
+            launched: Instant::now(),
             memory_noted_at: None,
             resume_frame: None,
             shaders: find_shaders(),
@@ -566,6 +568,10 @@ impl App {
         self.error = None;
         self.cached_frames = 0;
         self.close_screen_loop();
+        // The render thread lets go of it too (the clip, its decoded
+        // frames, its cache).
+        let _ = self.requests.send(Request::Clear);
+        crash::note("picture", "none");
         self.remember_now();
     }
 
@@ -1822,6 +1828,11 @@ impl eframe::App for App {
             if let Some(notice) = startup::up() {
                 self.notice = Some(notice);
             }
+        }
+        // NTSCRT_CLEAR_AFTER=<seconds>: Clear, that long after launch (for
+        // measuring what closing a clip gives back).
+        if self.source.is_some() && std::env::var("NTSCRT_CLEAR_AFTER").ok().and_then(|v| v.parse::<f64>().ok()).is_some_and(|s| self.launched.elapsed().as_secs_f64() >= s) {
+            self.clear_source();
         }
         if self.shown_seq != 0 && std::env::var("NTSCRT_TEST_PANIC").is_ok_and(|v| v == "main") {
             panic!("NTSCRT_TEST_PANIC: the window's thread failing on purpose");

@@ -24,6 +24,11 @@ const FILL_AFTER: Duration = Duration::from_millis(250);
 pub enum Request {
     Still(Image),
     Video(PathBuf),
+    /// Nothing is open any more: let go of the picture or clip, and of
+    /// everything kept for it. (Clear told only the window: the render
+    /// thread kept the clip, its decoded frames and up to the whole cache,
+    /// and went on baking it.)
+    Clear,
     /// A look was loaded: the receiver starts over under it.
     NewLook,
     Render {
@@ -359,6 +364,22 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     media = Some(Media::Still(img));
                     (clip_path, clip, clip_crop) = (None, None, None);
                     (picture_key, sent_key) = (None, None);
+                    // (The clip before it has no more use for its cache.)
+                    cache.clear();
+                    fill = None;
+                }
+                Request::Clear => {
+                    producer = None;
+                    media = None;
+                    fill = None;
+                    (clip_path, clip, clip_crop) = (None, None, None);
+                    (picture_key, sent_key) = (None, None);
+                    picture = None;
+                    cache.clear();
+                    engine.forget_source();
+                    last_render = None;
+                    // (And what was asked for before it is void.)
+                    render = None;
                 }
                 Request::Video(path) => match Prefetch::open(&path) {
                     Ok(reader) => {
@@ -468,7 +489,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 return Ok(out);
             }
             // A fitted original won't do once paused (it may be zoomed into).
-            if picture_key != Some((frame, crop)) || want_source && picture_fit {
+            if picture_key != Some((frame, crop)) || want_source && (picture_fit || picture.is_none()) {
                 let pic = match media.as_mut() {
                     Some(Media::Still(img)) => img.clone(),
                     Some(Media::Video(reader)) => reader.frame(frame)?.as_ref().clone(),
@@ -478,8 +499,10 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     Some(c) => c.apply(&pic),
                     None => pic,
                 };
-                engine.set_source(pic.clone());
-                picture = Some(pic);
+                // (A copy for Compare only while Compare wants one: a large
+                // still was held here a second time for nothing.)
+                picture = want_source.then(|| pic.clone());
+                engine.set_source(pic);
                 picture_key = Some((frame, crop));
                 picture_fit = false;
             }

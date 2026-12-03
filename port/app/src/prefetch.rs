@@ -14,8 +14,19 @@ use anyhow::{anyhow, Result};
 use ntscrt_engine::Image;
 use ntscrt_media::{VideoInfo, VideoReader};
 
-/// Frames decoded past the one asked for.
+/// Frames decoded past the one asked for, at most.
 const AHEAD: usize = 12;
+/// What the decoded frames kept may come to (those ahead, and the few kept
+/// behind): twelve ahead is 133 MB of a 1080p clip, and was 530 MB of a 4K
+/// one.
+const KEPT_BYTES: usize = 256 << 20;
+
+/// How many frames to decode ahead of a clip this size: as many as fit the
+/// budget with the four kept besides, between 2 and `AHEAD`.
+pub fn ahead_for(width: u32, height: u32) -> usize {
+    let frame = (width as usize * height as usize * 4).max(1);
+    (KEPT_BYTES / frame).saturating_sub(4).clamp(2, AHEAD)
+}
 /// Further than this past what's decoded, seek rather than read on.
 const SEEK_PAST: usize = 24;
 
@@ -95,6 +106,7 @@ impl Drop for Prefetch {
 fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condvar)) {
     let (lock, cv) = shared;
     let last = info.total_frames.saturating_sub(1);
+    let ahead = ahead_for(info.width, info.height);
     // The next frame this thread will decode.
     let mut pos: Option<usize> = None;
     loop {
@@ -124,7 +136,7 @@ fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condva
                     pos = Some(want);
                 }
                 let p = pos.expect("set");
-                if p <= (want + AHEAD).min(last) && st.error.is_none() {
+                if p <= (want + ahead).min(last) && st.error.is_none() {
                     break p;
                 }
                 st = cv.wait(st).expect("prefetch");
@@ -144,5 +156,21 @@ fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condva
             }
         }
         cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_frames_are_read_less_far_ahead() {
+        assert_eq!(ahead_for(640, 480), 12);
+        assert_eq!(ahead_for(1920, 1080), 12);
+        assert_eq!(ahead_for(2560, 1440), 12);
+        // 4K: 33 MB a frame, seven in 256 MB, three of them ahead.
+        assert_eq!(ahead_for(3840, 2160), 4);
+        assert_eq!(ahead_for(7680, 4320), 2);
+        assert_eq!(ahead_for(0, 0), 12);
     }
 }

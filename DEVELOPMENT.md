@@ -450,7 +450,7 @@ Finn, after the fifth report in a week: "i think there are stability issues on w
 - "Two threads on one device": there are two devices, one per thread. "Frames queued without bound": the engine waits for each frame before the next.
 - "A video-only shader, or hardware decoding": there is neither. Media Foundation decodes in software (no D3D manager is given to the reader) and converts to RGB itself.
 - wgpu's memory blocks. Each device starts with wgpu's `MemoryHints::Performance` blocks (128–256 MB a heap). Measured on software DirectX 12 with nothing open: 264 MB committed for the window, 343 MB for the engine, 618 MB for both, against 16 MB on OpenGL (working set about 100 MB either way). Smaller blocks would cut that, and make a 4K preview's upload and a heavy frame's buffers separate allocations every frame, which nothing here can time on real hardware. Left as it is.
-- #14's "1.23 GB when started" (8 GB PC): most likely the clip cache at its 1 GiB limit, as designed (a 120-frame 1080p clip here: 370 MB). The limit is now the Mac's rule (1 GiB, or a quarter of the PC's memory if less), which changes nothing at 8 GB. A smaller cache on small PCs is Finn's call.
+- #14's "1.23 GB when started" (8 GB PC): most likely the clip cache at its 1 GiB limit, as designed (a 120-frame 1080p clip here: 370 MB). In 0.30.2 the limit became the Mac's rule (1 GiB, or a quarter of the PC's memory if less), which changes nothing at 8 GB; 0.30.3 makes it a sixteenth of the PC's memory (the next section).
 
 **To ask the reporter** (issue #17), in this order: (1) the Downscale test above; (2) `dx12.bat` below; (3) Windows' Event Viewer, Windows Logs, System, around a crash: "Display driver nvlddmkm stopped responding and has successfully recovered" (event 4101) is a GPU that hung for two seconds, anything else from nvlddmkm at that time is worth having.
 
@@ -494,7 +494,18 @@ What came back on 0.30.2, and a line-by-line review of it by another model (Finn
 - *One submission for a whole frame risks Windows' two-second limit on big pictures with the VCR* (plausible; not acted on). The 1 GiB limit refuses the frames this is about; splitting a frame into several submissions is the next step if a report points there.
 - *Textures and read-back buffers made new every frame* (true; left). They are small at the default size, and pooling them means deciding who still holds one.
 
-**Tests.** `engine/tests/failures.rs` (seven), `startup.rs` and `recover.rs` unit tests; `build/win-vm/stab.ps1` cases `wd-normal`, `wd-window`, `wd-engine`, `wd-allfail`, `fastloss`, `resume`.
+**Memory** (the review's second part, on #14's "1.23 GB when started" on an 8 GB laptop). Measured in the VM (8 GB), a 60 s 1080p clip open and left alone with the Downscale off, private memory: 0.30.2 1,437 MB within 15 s; 0.30.3 889 MB, and 68 MB after Clear.
+
+- *Clear told only the window* (true). The render thread kept the clip, its decoder thread and decoded frames, and the cache, and went on baking the clip. `Request::Clear` lets go of all of it (`Engine::forget_source` too).
+- *A still opened after a clip left the clip's cache in memory* (true). Cleared with the clip.
+- *The cache is 1 GiB whatever the PC* (true). `frame_cache::capacity_for`: a sixteenth of the PC's memory, between 128 MB and 1 GiB (512 MB at 8 GB). Past it the rest of a clip plays as it would without a cache. A choice: the Mac's stays as it is.
+- *Frames baked under earlier settings stayed until the whole budget was full* (true). They are kept for going back to (a control off and on again) up to a quarter of the budget; past that the oldest settings' go (`trim_stale`).
+- *The decoder read twelve frames ahead whatever their size* (true: 530 MB of a 4K clip). `prefetch::ahead_for`: as many as fit 256 MB with the four kept besides, between 2 and 12 (4K: 4).
+- *Several copies of a still at once* (true). One fewer: the render thread keeps its copy for Compare only while Compare is on. The rest (the window's for sending again, the render thread's, the engine's) would mean sharing one buffer through `Image`, which is every stage's type: left.
+- *Two devices, each with wgpu's large memory blocks and a million descriptors* (true, measured in the last section: 264 and 343 MB committed on DirectX 12, hardly touched). Left: smaller blocks make each frame's larger pictures separate allocations, which nothing here can time on hardware, and #14's PC most likely draws with OpenGL, where none of this applies. Trimming `max_non_sampler_bindings` would save about 32 MB a device on DirectX 12 and risks a shader chain running out.
+- *A new scratch buffer for NTSC every frame; `stamp` formats its settings every call* (true; left: neither holds memory).
+
+**Tests.** `engine/tests/failures.rs` (seven), `startup.rs`, `recover.rs`, `frame_cache.rs` and `prefetch.rs` unit tests; `build/win-vm/stab.ps1` cases `wd-normal`, `wd-window`, `wd-engine`, `wd-allfail`, `fastloss`, `resume`, `cmp-video`, `clear`; `mem2-run.ps1` for the memory figures (`NTSCRT_CLEAR_AFTER=<seconds>` clears for it).
 
 ## CRT render size (the preview and exports)
 
