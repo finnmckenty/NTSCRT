@@ -21,3 +21,8 @@ bytemuck = { version = "1", features = ["derive"] }
 # a newer wgpu (egui), so the engine keeps its own device and hands frames
 # over as pixels.
 wgpu = "28"
+
+# Why DirectX 12 took a device away, asked of the device itself for the
+# crash log (Engine::removed_reason).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Direct3D12"] }

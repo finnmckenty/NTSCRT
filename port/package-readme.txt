@@ -1,6 +1,11 @@
 NTSCRT for Windows (preview)
 ============================
 
+REQUIREMENTS: 64-bit Windows 10 or 11, and a graphics card with DirectX 12
+or Vulkan and a current driver (most PCs made since about 2015). 8 GB of
+memory or more recommended. Older graphics cards may show no preview or not
+start; NTSCRT says so when it can't run on a PC's graphics hardware.
+
 Unzip the folder anywhere and run ntscrt.exe. It isn't code-signed yet, so
 Windows may say it protected your PC: click More info, then Run anyway.
 Keep the folders next to it: shaders\ (the RetroArch CRT
