@@ -195,6 +195,9 @@ struct App {
     export_quality: usize,
     export_loops: usize,
     export_snap: bool,
+    /// Fast draft: the CRT renders at the file's size (no supersampling)
+    /// and video runs at half the frame rate — for weak or integrated GPUs.
+    export_draft: bool,
     gif_width: u32,
     gif_fps: u32,
     // The timeline (the Mac's Animate): keys, a still's length and rate,
@@ -386,6 +389,7 @@ impl App {
             export_quality: 1,
             export_loops: 1,
             export_snap: false,
+            export_draft: false,
             gif_width: 480,
             gif_fps: 12,
             timeline_open: false,
@@ -463,6 +467,9 @@ impl App {
             if let Some(q) = std::env::var("NTSCRT_EXPORT_QUALITY").ok().and_then(|v| v.parse::<usize>().ok()) {
                 app.export_quality = q.min(3);
             }
+            // NTSCRT_EXPORT_DRAFT=1: fast draft (the CRT at the file's size,
+            // video at half the frame rate) — the Export window's checkbox.
+            app.export_draft = std::env::var("NTSCRT_EXPORT_DRAFT").as_deref() == Ok("1");
         }
         // NTSCRT_ZOOM=factor[,pan x,pan y]: the preview zoomed (and panned,
         // in shares of the picture), for headless checks.
@@ -1407,6 +1414,12 @@ impl App {
             }
             ui.checkbox(&mut self.export_snap, "Snap size to scanline grid")
                 .on_hover_text("Pick a nearby size where every scanline lands evenly. Either way the export is the picture in the preview, scaled to the file's size.");
+            ui.checkbox(&mut self.export_draft, "Fast draft")
+                .on_hover_text(
+                    "Renders the CRT at the file's size instead of the preview's supersampled render, and writes video at half the frame rate \
+                     (same length, every other source frame): several times faster on a weak or integrated GPU. Scanlines can land a little \
+                     differently than in the preview — use it to check a look or post a quick cut, and uncheck it for the final render.",
+                );
             if let Some((w, h)) = self.export_size() {
                 let mut line = format!("{w} × {h}");
                 if self.export_format == Format::Gif {
@@ -1505,6 +1518,7 @@ impl App {
             gif_fps: self.gif_fps,
             howl: None,
             frame_limit: None,
+            draft: self.export_draft,
             sink: None,
         })
     }
