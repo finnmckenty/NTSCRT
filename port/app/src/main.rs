@@ -62,6 +62,10 @@ const COMPARE_GRAB: f32 = 12.0;
 /// The compare line's grip, a pill at mid-height.
 const COMPARE_GRIP: egui::Vec2 = egui::vec2(18.0, 30.0);
 
+/// How long after a control's last edit the preview keeps the cheap plan
+/// (`preview::plan_fast`) before the ordinary one follows.
+const ADJUST_HOLD: Duration = Duration::from_millis(200);
+
 /// The sidebar sections' open/closed state, starting as the Mac's do: Crop
 /// closed, Digital video closed until it's turned on, the rest open.
 struct Sections {
@@ -185,6 +189,12 @@ struct App {
     /// NTSCRT_PROFILE=1: frames shown, and where their time went, each second.
     profile: Option<Profile>,
     sent_at: Instant,
+    /// A control was edited this recently: while it lasts the preview
+    /// renders the cheap plan (`preview::plan_fast`), and the repaint it
+    /// asks for at the deadline sends the ordinary one after the edits
+    /// stop. Person-edits only (the panels report those), so animation,
+    /// playback and preset loads keep the full plan.
+    adjusting_until: Option<Instant>,
     status: String,
     error: Option<String>,
 
@@ -384,6 +394,7 @@ impl App {
             shown_seq: 0,
             profile: std::env::var_os("NTSCRT_PROFILE").map(|_| Profile::new()),
             sent_at: Instant::now(),
+            adjusting_until: None,
             status: String::new(),
             error: None,
             export_open: false,
@@ -1139,7 +1150,11 @@ impl App {
             });
         });
         if self.open.ntsc {
-            ui.add_enabled_ui(self.ntsc, |ui| ntsc_panel::controls(ui, &self.ntsc_settings, &mut self.ntsc_values));
+            ui.add_enabled_ui(self.ntsc, |ui| {
+                if ntsc_panel::controls(ui, &self.ntsc_settings, &mut self.ntsc_values) {
+                    self.adjusting_until = Some(Instant::now() + ADJUST_HOLD);
+                }
+            });
         }
         ui.separator();
 
@@ -1161,7 +1176,11 @@ impl App {
         });
         if self.open.vcr {
             let on = self.glitch_values.vcr();
-            ui.add_enabled_ui(on, |ui| vcr_panel::controls(ui, &mut self.glitch_values));
+            ui.add_enabled_ui(on, |ui| {
+                if vcr_panel::controls(ui, &mut self.glitch_values) {
+                    self.adjusting_until = Some(Instant::now() + ADJUST_HOLD);
+                }
+            });
         }
         ui.separator();
 
@@ -1178,7 +1197,11 @@ impl App {
             });
         });
         if self.open.glitch {
-            ui.add_enabled_ui(self.glitch_enabled, |ui| glitch_panel::controls(ui, &mut self.glitch_values));
+            ui.add_enabled_ui(self.glitch_enabled, |ui| {
+                if glitch_panel::controls(ui, &mut self.glitch_values) {
+                    self.adjusting_until = Some(Instant::now() + ADJUST_HOLD);
+                }
+            });
         }
         ui.separator();
 
@@ -1279,7 +1302,9 @@ impl App {
                     let (pre, sections) = shader_panel::sections(params);
                     ui.weak(format!("Parameters ({})", params.len()));
                     for p in pre {
-                        shader_panel::control(ui, id, p, values, input_height);
+                        if shader_panel::control(ui, id, p, values, input_height) {
+                            self.adjusting_until = Some(Instant::now() + ADJUST_HOLD);
+                        }
                     }
                     for section in sections {
                         egui::CollapsingHeader::new(egui::RichText::new(&section.title).strong())
@@ -1287,7 +1312,9 @@ impl App {
                             .default_open(true)
                             .show(ui, |ui| {
                                 for p in section.params {
-                                    shader_panel::control(ui, id, p, values, input_height);
+                                    if shader_panel::control(ui, id, p, values, input_height) {
+                                        self.adjusting_until = Some(Instant::now() + ADJUST_HOLD);
+                                    }
                                 }
                             });
                     }
@@ -1680,7 +1707,25 @@ impl App {
         if fit.x / fit.y > aspect { fit.x = fit.y * aspect } else { fit.y = fit.x / aspect }
         // (No wider or taller than the window's device can hold as a texture.)
         let drawable = (((fit.x * ppp).floor() as u32).clamp(16, 8192), ((fit.y * ppp).floor() as u32).clamp(16, 8192));
-        let plan = preview::plan(input, drawable, self.integer_scale);
+        // While a control is being edited, the chain renders at 2 rows a
+        // line — the multiple an export floors at — instead of the
+        // preview's (six rows a line at least, often many more): a few
+        // times less work on a weak or integrated GPU while the value
+        // moves. `adjusting_until` asks for a repaint at the deadline, and
+        // the dedup below then sends the ordinary plan; exports never see
+        // this one.
+        let adjust_until = if self.snapshot_due() {
+            None
+        } else {
+            self.adjusting_until.filter(|until| *until > Instant::now())
+        };
+        let plan = match adjust_until {
+            Some(_) => preview::plan_fast(input, drawable, self.integer_scale),
+            None => preview::plan(input, drawable, self.integer_scale),
+        };
+        if let Some(until) = adjust_until {
+            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+        }
         // The picture's rect: the display size in pixels, centered, on whole pixels.
         let center_px = avail.center().to_vec2() * ppp;
         let min_px = egui::vec2(

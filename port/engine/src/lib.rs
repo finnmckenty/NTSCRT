@@ -529,6 +529,10 @@ pub struct Engine {
     /// allocated per frame (`render_export`).
     export_rendered: Option<((u32, u32), wgpu::Texture)>,
     export_shown: Option<((u32, u32), wgpu::Texture)>,
+    /// The preview's render target and display-sized copy — kept between
+    /// frames rather than allocated per frame (`encode_preview`).
+    preview_rendered: Option<((u32, u32), wgpu::Texture)>,
+    preview_shown: Option<((u32, u32), wgpu::Texture)>,
     /// Fast draft exports: the CRT renders straight at the file's size,
     /// without the preview's supersampled render (`render_export`). Off by
     /// default; the Export window's "Fast draft" sets it.
@@ -767,6 +771,8 @@ impl Engine {
             read_pool: Vec::new(),
             export_rendered: None,
             export_shown: None,
+            preview_rendered: None,
+            preview_shown: None,
             fast_draft: false,
         })
     }
@@ -1235,9 +1241,43 @@ impl Engine {
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, size, usage, "preview render");
+        // One target while the size holds: a frame's was made and dropped
+        // every frame, and on a weak GPU the churn adds up while a control
+        // is being dragged. The kept target is cleared to the zeros a fresh
+        // texture had — the chain's last pass may blend with what it draws
+        // into, and every preview compared with an export has to start from
+        // the same picture a new texture gave.
+        let cached = self.preview_rendered.as_ref().filter(|(s, _)| *s == size).map(|(_, t)| t.clone());
+        let rendered = match cached {
+            Some(t) => t,
+            None => {
+                let t = texture(&self.device, size, usage, "preview render");
+                self.preview_rendered = Some((size, t.clone()));
+                t
+            }
+        };
         match &settings.shader {
             Some(shader) => {
+                {
+                    let view = rendered.create_view(&Default::default());
+                    let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("preview clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    drop(pass);
+                }
                 let chain_input = self.shader_input(enc, &chain_input);
                 self.load_chain(shader)?;
                 let chain = &mut self.chain.as_mut().expect("loaded").chain;
@@ -1261,12 +1301,23 @@ impl Engine {
         if full_render || !plan.needs_downsample() {
             return Ok(rendered);
         }
-        let shown = texture(
-            &self.device,
-            (plan.display_width.max(1), plan.display_height.max(1)),
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
-            "preview display",
-        );
+        // The display-sized copy: fully written by the area filter every
+        // time, so it needs no clearing — only a home between frames.
+        let shown_size = (plan.display_width.max(1), plan.display_height.max(1));
+        let cached = self.preview_shown.as_ref().filter(|(s, _)| *s == shown_size).map(|(_, t)| t.clone());
+        let shown = match cached {
+            Some(t) => t,
+            None => {
+                let t = texture(
+                    &self.device,
+                    shown_size,
+                    wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "preview display",
+                );
+                self.preview_shown = Some((shown_size, t.clone()));
+                t
+            }
+        };
         self.dispatch(enc, &self.area, &rendered, &shown, &[size.0, size.1, shown.width(), shown.height()], (shown.width(), shown.height()));
         Ok(shown)
     }
