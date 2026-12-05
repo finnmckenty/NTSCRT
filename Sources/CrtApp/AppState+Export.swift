@@ -54,16 +54,27 @@ extension AppState {
         return max(1, Int((timelineDuration * Double(gifFPS)).rounded()))
     }
 
-    /// Frames and frame rate the export will write.
+    /// Frames and frame rate the export will write. A fast draft writes
+    /// video at half the frame rate: every other source frame, one pass's
+    /// worth each (GIFs are untouched by it).
     var movieExportFrames: (frames: Int, fps: Double) {
+        let draft = exportFastDraft && movieRoute != .gif
         switch movieRoute {
         case .gif:
             return (gifFrameCount, Double(gifFPS))
         case .clip:
             let vs = videoSource!
-            return (vs.totalFrames * max(1, exportLoopCount), Double(max(1, vs.frameRate)))
+            let loops = max(1, exportLoopCount)
+            let fps = Double(max(1, vs.frameRate))
+            if draft { return ((vs.totalFrames + 1) / 2 * loops, fps / 2) }
+            return (vs.totalFrames * loops, fps)
         case .still:
-            return (timelineTotalFrames * max(1, exportLoopCount), Double(timelineFPS))
+            // The still's exporter takes the whole count (loops folded in)
+            // and writes every other frame of it, so the draft's count is
+            // half of that, rounded up.
+            let total = timelineTotalFrames * max(1, exportLoopCount)
+            if draft { return ((total + 1) / 2, Double(timelineFPS) / 2) }
+            return (total, Double(timelineFPS))
         }
     }
 
@@ -132,8 +143,12 @@ extension AppState {
                             glitch: ev.glitchSettings(at: t, base: glitchBase, receptionOn: receptionOn))
                 }
             }
+            // exportStill writes the frames itself (a fast draft takes every
+            // other one of these), so it gets the full count — `frames` above
+            // is what will be written, for the plan and the result.
+            let fullFrames = timelineTotalFrames * max(1, exportLoopCount)
             try await Mp4Exporter(context: context).exportStill(
-                source: source, totalFrames: frames, fps: timelineFPS,
+                source: source, totalFrames: fullFrames, fps: timelineFPS,
                 paramValues: params, settings: settings, ntscSettingsJSON: ntscJSON,
                 frameParams: frameParams, progress: progress)
         }

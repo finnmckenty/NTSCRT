@@ -44,6 +44,17 @@ jobs:
       - name: Build (engine, spike, app)
         working-directory: port
         run: cargo build --release
+      # The step's own log is on a results host some sandboxes can't reach;
+      # re-run the (incremental) build and carry its errors as annotations,
+      # which the API can read.
+      - name: Build errors as annotations
+        if: failure()
+        working-directory: port
+        shell: bash
+        run: |
+          cargo build --release > build-err.log 2>&1 || true
+          grep -E "^error(\[|:)" build-err.log | head -15 | sed 's/^/::error::/' || true
+          { echo '```'; grep -A8 -E "^error(\[|:)" build-err.log | head -120; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - name: Tests (Mac parity of defaults, panel rules)
         working-directory: port
         run: cargo test --release

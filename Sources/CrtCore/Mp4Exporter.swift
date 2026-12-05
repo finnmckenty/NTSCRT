@@ -61,6 +61,14 @@ public final class Mp4Exporter {
         /// A clip's frames are cropped to this as they're decoded. (A still
         /// arrives cropped already.)
         public var crop: SourceCrop?
+        /// Fast draft: the CRT renders straight at the file's size (no
+        /// supersampled render to scale down) and video writes every other
+        /// source frame at half the rate — several times faster on a weak
+        /// or integrated GPU, with scanlines that can land a little
+        /// differently than the preview's. Ignored under a howlaround (its
+        /// drafts are small and short already). The Export popover's
+        /// "Fast draft" checkbox.
+        public var fastDraft: Bool
         public init(outputURL: URL, outputWidth: Int, outputHeight: Int,
                     downscale: DownscaleSpec?, presetPath: String,
                     shaderEnabled: Bool,
@@ -69,10 +77,12 @@ public final class Mp4Exporter {
                     codec: Codec = .h264, averageBitrate: Int? = nil,
                     loopCount: Int = 1,
                     howlaround: HowlaroundRender? = nil,
-                    crop: SourceCrop? = nil) {
+                    crop: SourceCrop? = nil,
+                    fastDraft: Bool = false) {
             self.loopCount = max(1, loopCount)
             self.howlaround = howlaround
             self.crop = crop
+            self.fastDraft = fastDraft
             self.shaderEnabled = shaderEnabled
             self.glitch = glitch
             self.digital = digital
@@ -273,13 +283,18 @@ public final class Mp4Exporter {
         let loops = max(1, settings.loopCount)
         let clipDuration = CMTime(seconds: source.durationSeconds, preferredTimescale: 600)
         var frameIndex = 0
+        // Fast draft: every other source frame (the file keeps its length —
+        // the sound is untouched), rendered straight at the file's size.
+        // A howlaround keeps the preview's own pace and render.
+        let draft = settings.fastDraft && settings.howlaround == nil
+        let writtenPerPass = draft ? (totalFrames + 1) / 2 : totalFrames
 
         // Guard against scanline banding at small output sizes (ScanlineGrid).
         let chainInput = ScanlineGrid.chainInputSize(width: Int(source.pixelSize.width),
                                                     height: Int(source.pixelSize.height),
                                                     downscale: settings.downscale)
         // (Only the shader draws scanlines, so only it needs supersampling.)
-        let supersample = settings.shaderEnabled
+        let supersample = settings.shaderEnabled && !draft
             ? SupersampledPass.make(device: context.device,
                                     chainInput: chainInput,
                                     target: (settings.outputWidth, settings.outputHeight))
@@ -338,6 +353,15 @@ public final class Mp4Exporter {
                     }
                     videoInput.markAsFinished()
                     return
+                }
+                if draft, passFrame & 1 == 1 {
+                    // Fast draft: an odd source frame — the even frame's
+                    // presentation time keeps the file's length. `passFrame`
+                    // still counts source frames (the timeline, the Digital
+                    // stage and the noise seed follow the clip, not the
+                    // written frames).
+                    passFrame += 1
+                    continue
                 }
 
                 var frameGlitch = settings.glitch
@@ -436,7 +460,7 @@ public final class Mp4Exporter {
 
                     frameIndex += 1
                     passFrame += 1
-                    let planned = min(totalFrames * loops, settings.howlaround?.frameLimit ?? Int.max)
+                    let planned = min(writtenPerPass * loops, settings.howlaround?.frameLimit ?? Int.max)
                     let p = min(1.0, Double(frameIndex) / Double(max(1, planned)))
                     progress(p)
                 }
@@ -580,7 +604,11 @@ public final class Mp4Exporter {
                                             height: settings.outputHeight) else {
             throw Error.encodeFailed("makeRenderTarget")
         }
-        let supersample = settings.shaderEnabled
+        // Fast draft: every other frame (the file keeps its length), rendered
+        // straight at the file's size. A howlaround keeps the preview's own
+        // pace and render.
+        let draft = settings.fastDraft && settings.howlaround == nil
+        let supersample = settings.shaderEnabled && !draft
             ? SupersampledPass.make(device: context.device,
                                     chainInput: chainInput,
                                     target: (settings.outputWidth, settings.outputHeight))
@@ -619,7 +647,9 @@ public final class Mp4Exporter {
                                glitch: zip(glitchRenderer, g).map { GlitchFrame(renderer: $0.0, time: 0, settings: $0.1) },
                                downscale: settings.downscale)
             }
-            for frameIndex in 0..<totalFrames {
+            // Fast draft writes every other frame at its own time (0, 2, 4…
+            // of the fps), so the move spans the same seconds.
+            for frameIndex in stride(from: 0, to: totalFrames, by: draft ? 2 : 1) {
                 while !videoInput.isReadyForMoreMediaData {
                     Thread.sleep(forTimeInterval: 0.005)
                 }

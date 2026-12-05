@@ -27,6 +27,7 @@ enum CLIHelp {
       --time S[,S…]                PNG: the frame at these times (one file each)
       --zoom N  --zoom-at x,y      PNG: a close-up, as the preview zoomed in (1–12×)
       --quality standard|high|very-high|maximum   --loops N   --snap
+      --draft                       fast: CRT at the file's size, video at half rate
       --save-look <file.json>      also save the look
       --dry-run                    resolve the look and size, render nothing
 

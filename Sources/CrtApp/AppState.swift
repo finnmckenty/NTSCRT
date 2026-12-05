@@ -1719,6 +1719,12 @@ final class AppState {
     /// banding). Off = keep the exact size asked for; the exporters then
     /// supersample instead.
     var snapExportToScanlineGrid: Bool = false
+    /// Fast draft: the CRT renders straight at the file's size (no
+    /// supersampled render to scale down) and video writes every other
+    /// source frame at half the rate — several times faster on a weak or
+    /// integrated GPU. Scanlines can land a little differently than in the
+    /// preview; the Export popover's tooltip says so.
+    var exportFastDraft: Bool = false
     var exportQuality: ExportQuality = .high
     /// How many times an exported video plays through. 1 = once. Written as
     /// repeated passes so the file is genuinely longer — for places that
@@ -1757,7 +1763,8 @@ final class AppState {
             codec: codec,
             averageBitrate: bitrate,
             loopCount: route == .video ? max(1, exportLoopCount) : 1,
-            crop: activeCrop)
+            crop: activeCrop,
+            fastDraft: exportFastDraft)
     }
 
     func gifExportSettings(outputURL: URL,
@@ -1772,7 +1779,8 @@ final class AppState {
             shaderEnabled: shaderEnabled,
             glitch: glitchStageActive ? stageGlitchSettings : nil,
             digital: digitalExport,
-            crop: activeCrop)
+            crop: activeCrop,
+            fastDraft: exportFastDraft)
     }
 
     // MARK: - Export viewport (what the preview shows, at display pixels)
@@ -1856,8 +1864,9 @@ final class AppState {
                 spec = nil
             }
             // Same scanline-banding guard the video/GIF paths use (only the
-            // shader draws scanlines, so only it needs it).
-            let supersample = exportChain == nil ? nil
+            // shader draws scanlines, so only it needs it). A fast draft
+            // renders straight at the file's size instead.
+            let supersample = exportChain == nil || exportFastDraft ? nil
                 : SupersampledPass.make(device: device, chainInput: chainInputSize,
                                         target: (size.width, size.height))
             let glitchFrame = (glitchStageActive ? glitchRenderer : nil).map {
