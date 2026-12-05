@@ -53,8 +53,9 @@ jobs:
         shell: bash
         run: |
           cargo build --release > build-err.log 2>&1 || true
-          grep -E "^error(\[|:)" build-err.log | head -15 | sed 's/^/::error::/' || true
-          { echo '```'; grep -A8 -E "^error(\[|:)" build-err.log | head -120; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          tr -d '\r' < build-err.log > build-err.lf
+          grep -E "^error(\[|:)" build-err.lf | head -15 | sed 's/^/::error::/' || true
+          { echo '```'; grep -A8 -E "^error(\[|:)" build-err.lf | head -120; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - name: Tests (Mac parity of defaults, panel rules)
         working-directory: port
         run: cargo test --release
@@ -67,9 +68,11 @@ jobs:
         shell: bash
         run: |
           cargo test --release > test-err.log 2>&1 || true
-          grep -E "^error(\[|:)" test-err.log | head -10 | sed 's/^/::error::/' || true
-          sed -n '/^failures:$/,/^test result:/p' test-err.log | head -50 | sed 's/^/::error::/' || true
-          { echo '```'; tail -120 test-err.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          tr -d '\r' < test-err.log > test-err.lf
+          grep -E "^error(\[|:)" test-err.lf | head -10 | sed 's/^/::error::/' || true
+          sed -n '/^failures:$/,/^test result:/p' test-err.lf | head -50 | sed 's/^/::error::/' || true
+          if ! grep -q "test result:" test-err.lf; then tail -40 test-err.lf | sed 's/^/::error::/'; fi
+          { echo '```'; tail -120 test-err.lf; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - name: Update check against GitHub (Windows TLS)
         shell: bash
         # GitHub's unauthenticated API allows 60 requests an hour per address,
