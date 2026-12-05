@@ -58,6 +58,18 @@ jobs:
       - name: Tests (Mac parity of defaults, panel rules)
         working-directory: port
         run: cargo test --release
+      # Same as the build step: the failing step's log is out of reach for
+      # some sandboxes; re-run the tests and carry what they said as
+      # annotations.
+      - name: Test failures as annotations
+        if: failure()
+        working-directory: port
+        shell: bash
+        run: |
+          cargo test --release > test-err.log 2>&1 || true
+          grep -E "^error(\[|:)" test-err.log | head -10 | sed 's/^/::error::/' || true
+          sed -n '/^failures:$/,/^test result:/p' test-err.log | head -50 | sed 's/^/::error::/' || true
+          { echo '```'; tail -120 test-err.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - name: Update check against GitHub (Windows TLS)
         shell: bash
         # GitHub's unauthenticated API allows 60 requests an hour per address,

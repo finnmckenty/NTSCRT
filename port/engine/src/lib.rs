@@ -1274,6 +1274,8 @@ impl Engine {
                     let view = rendered.create_view(&Default::default());
                     // (wgpu 28: the pass ends when it drops; every field of
                     // the descriptors is named — they have no defaults.)
+                    // Zeros, alpha included: what a fresh texture held when
+                    // every frame made its own.
                     let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("export clear"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1281,7 +1283,7 @@ impl Engine {
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
