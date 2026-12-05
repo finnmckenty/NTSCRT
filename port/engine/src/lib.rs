@@ -1550,7 +1550,12 @@ impl Engine {
             .into_iter()
             .map(|r| {
                 let (w, h) = r.size;
-                let data = r.buffer.slice(..).get_mapped_range();
+                // Only this frame's bytes: a pooled buffer can be taller
+                // than the frame it carries (taken when it's the smallest
+                // one big enough), and reading past the frame would pad the
+                // picture with the last buffer's leftovers.
+                let bytes = r.stride as u64 * h as u64;
+                let data = r.buffer.slice(..bytes).get_mapped_range();
                 let row = (w * 4) as usize;
                 let mut rgba = Vec::with_capacity(row * h as usize);
                 if r.stride as usize == row {
