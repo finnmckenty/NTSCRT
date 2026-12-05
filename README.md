@@ -115,6 +115,7 @@ Click **Export** (⌘E). Exports use the same switches as the preview, and the s
 - **Loop** repeats the content inside the file (3 turns a 6-second clip into 18 seconds), for places that don't loop video.
 - **An export is the picture in the preview**: the CRT is drawn once, at a size set by the picture going into it, and scaled to the window or the file.
 - **Snap size to scanline grid** picks a nearby size where every scanline lands evenly.
+- **Fast draft** renders the CRT at the file's size instead of the preview's supersampled render and writes video at half the frame rate (same length, every other source frame): several times faster on a weak or integrated GPU, with scanlines that can land a little differently than in the preview. Use it to check a look or post a quick cut; uncheck it for the final render.
 
 ### Screen Loop
 

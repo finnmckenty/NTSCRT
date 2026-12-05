@@ -95,6 +95,21 @@ pub fn plan(input: (u32, u32), drawable: (u32, u32), integer_scale: bool) -> Pre
 }
 
 pub fn plan_with(input: (u32, u32), drawable: (u32, u32), integer_scale: bool, min_render: u32, max_long_edge: u32) -> PreviewPlan {
+    plan_within(input, drawable, integer_scale, min_render, max_long_edge, None)
+}
+
+/// The plan while a control is being adjusted: the picture at the same
+/// display size, the chain rendering at 2 rows a line — the multiple an
+/// export floors at — instead of the preview's (six rows a line at least,
+/// and for a small picture in a large window many more): a few times less
+/// shader work on a weak or integrated GPU while the value moves. The
+/// ordinary plan follows on the next render after the adjustments stop;
+/// exports and the settled preview never see this one.
+pub fn plan_fast(input: (u32, u32), drawable: (u32, u32), integer_scale: bool) -> PreviewPlan {
+    plan_within(input, drawable, integer_scale, MIN_RENDER_MULTIPLE, MAX_LONG_EDGE, Some(2))
+}
+
+fn plan_within(input: (u32, u32), drawable: (u32, u32), integer_scale: bool, min_render: u32, max_long_edge: u32, force_rk: Option<u32>) -> PreviewPlan {
     let (dw, dh) = (drawable.0.max(1), drawable.1.max(1));
     let (iw, ih) = input;
     let fill_at_drawable = || {
@@ -115,7 +130,11 @@ pub fn plan_with(input: (u32, u32), drawable: (u32, u32), integer_scale: bool, m
     // large to render), and the one render multiple for it, whatever the
     // window.
     let (iw, ih) = shader_input_within((iw, ih), max_long_edge);
-    let rk = render_multiple_within((iw, ih), min_render, max_long_edge);
+    // `force_rk` (the interactive plan) is 2, which `shader_input_within`
+    // has already made fit: a picture too large for twice its own size is
+    // scaled to within half `max_long_edge`, and 2 is even and the export
+    // floor either way.
+    let rk = force_rk.unwrap_or_else(|| render_multiple_within((iw, ih), min_render, max_long_edge));
     if !integer_scale {
         return PreviewPlan {
             render_width: iw * rk,
@@ -309,5 +328,39 @@ mod tests {
             assert_eq!(p.render_width, 320 * p.render_multiple);
             assert!(p.needs_downsample());
         }
+    }
+
+    #[test]
+    fn the_fast_plan_shows_the_same_picture_at_the_same_size() {
+        for i in INPUTS {
+            for d in DRAWABLES {
+                for integer in [true, false] {
+                    let full = plan(i, d, integer);
+                    let fast = plan_fast(i, d, integer);
+                    assert_eq!(
+                        (fast.display_width, fast.display_height),
+                        (full.display_width, full.display_height),
+                        "{i:?} at {d:?}, integer {integer}"
+                    );
+                    assert!(fast.render_width <= full.render_width, "{i:?} at {d:?}");
+                    assert!(fast.render_height <= full.render_height, "{i:?} at {d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fast_plan_renders_at_two_rows_a_line() {
+        for i in INPUTS {
+            for d in DRAWABLES {
+                let p = plan_fast(i, d, true);
+                assert_eq!(p.render_multiple, 2, "{i:?} at {d:?}");
+                let (sw, sh) = shader_input_within(i, MAX_LONG_EDGE);
+                assert_eq!((p.render_width, p.render_height), (sw * 2, sh * 2), "{i:?} at {d:?}");
+                assert!(p.render_width.max(p.render_height) <= MAX_LONG_EDGE, "{i:?} at {d:?}");
+            }
+        }
+        // Nothing to render: the plan fills the drawable either way.
+        assert_eq!(plan_fast((0, 0), (800, 600), true), plan((0, 0), (800, 600), true));
     }
 }

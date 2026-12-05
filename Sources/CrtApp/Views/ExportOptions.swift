@@ -62,6 +62,11 @@ struct ExportVideoOptions: View {
                 .font(.caption)
                 .tooltip("Round the output so every source line gets the same whole number of rows — the sizes where scanlines land perfectly even. Off, you keep your exact dimensions. Either way the export is the picture in the preview, scaled to the file's size.")
 
+            Toggle("Fast draft", isOn: $state.exportFastDraft)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .tooltip("Renders the CRT at the file's size instead of the preview's supersampled render, and writes video at half the frame rate (same length, every other source frame): several times faster on a weak or integrated GPU. Scanlines can land a little differently than in the preview — use it to check a look or post a quick cut, and uncheck it for the final render.")
+
             if state.exportFormat.isGIF {
                 gifControls
             } else if !state.exportFormat.isProRes {

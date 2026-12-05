@@ -34,15 +34,21 @@ public final class GifExporter {
         /// A clip's frames are cropped to this as they're decoded. (A still
         /// arrives cropped already.)
         public var crop: SourceCrop?
+        /// Fast draft: the CRT renders straight at the file's size (no
+        /// supersampled render to scale down) — for weak or integrated
+        /// GPUs. Ignored under a howlaround. See Mp4Exporter.Settings.
+        public var fastDraft: Bool
         public init(outputURL: URL, width: Int, height: Int, fps: Int,
                     downscale: DownscaleSpec?, presetPath: String,
                     shaderEnabled: Bool, glitch: GlitchSettings?, digital: DigitalExport?,
-                    howlaround: HowlaroundRender? = nil, crop: SourceCrop? = nil) {
+                    howlaround: HowlaroundRender? = nil, crop: SourceCrop? = nil,
+                    fastDraft: Bool = false) {
             self.shaderEnabled = shaderEnabled
             self.glitch = glitch
             self.digital = digital
             self.howlaround = howlaround
             self.crop = crop
+            self.fastDraft = fastDraft
             self.outputURL = outputURL
             self.width = width
             self.height = height
@@ -266,8 +272,9 @@ public final class GifExporter {
             self.staging = staging
 
             // Supersample when the shader would otherwise be squeezed into
-            // too few rows per source line (see ScanlineGrid).
-            self.supersample = settings.shaderEnabled
+            // too few rows per source line (see ScanlineGrid). A fast draft
+            // renders straight at the file's size instead.
+            self.supersample = settings.shaderEnabled && !(settings.fastDraft && settings.howlaround == nil)
                 ? SupersampledPass.make(device: exporter.context.device,
                                         chainInput: chainInputSize,
                                         target: (settings.width, settings.height))

@@ -178,6 +178,9 @@ impl App {
     fn howl_job(&mut self, format: Format, path: PathBuf, size: (u32, u32), draft: bool) -> Option<(export::Job, f64)> {
         let picture = self.picture_size()?;
         let mut job = self.export_job(format, path, size)?;
+        // The camera runs at the preview's own rate and render size, draft
+        // or not (a draft here is short and small already).
+        job.draft = false;
         job.settings.digital = None;
         job.settings.downscale = self.downscale.then(|| DownscaleSpec::for_width(self.downscale_width, picture, self.method));
         let length = self.howl_length();
