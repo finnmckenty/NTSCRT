@@ -486,6 +486,11 @@ pub struct Engine {
     max_side: u32,
     /// Adapters tried before this one, and why each was passed over.
     passed_over: Vec<String>,
+    /// The driver hands pictures back sRGB-encoded (found by `self_test`):
+    /// every picture read back is decoded again.
+    readback_is_srgb: bool,
+    /// (For tests: read back as that driver does.)
+    stage_srgb_readback: bool,
     nearest: wgpu::ComputePipeline,
     area: wgpu::ComputePipeline,
     separable: wgpu::ComputePipeline,
@@ -640,6 +645,20 @@ impl Engine {
     /// An engine on the first graphics adapter that can run the effects and
     /// shows it by doing so (`adapter_order`, `self_test`).
     pub fn new() -> Result<Self> {
+        // NTSCRT_TEST_SRGB_READBACK=1: every adapter reads pictures back as
+        // the old AMD OpenGL driver does (see `self_test`), for a look at
+        // what the app does about it.
+        Self::new_with(std::env::var_os("NTSCRT_TEST_SRGB_READBACK").is_some())
+    }
+
+    /// `Engine::new` on adapters staged to read pictures back sRGB-encoded,
+    /// as issue #21's driver does: for the tests.
+    #[doc(hidden)]
+    pub fn new_with_srgb_readback_quirk() -> Result<Self> {
+        Self::new_with(true)
+    }
+
+    fn new_with(stage_srgb_readback: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(), ..Default::default() });
         let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
         let traits: Vec<AdapterTraits> = adapters.iter().map(AdapterTraits::of).collect();
@@ -666,6 +685,7 @@ impl Engine {
             // in its own code: that is this adapter's answer, not the end.)
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut engine = Self::on_adapter(adapter)?;
+                engine.stage_srgb_readback = stage_srgb_readback;
                 engine.self_test()?;
                 Ok::<Self, anyhow::Error>(engine)
             }))
@@ -724,6 +744,8 @@ impl Engine {
             hung: false,
             max_side,
             passed_over: Vec::new(),
+            readback_is_srgb: false,
+            stage_srgb_readback: false,
             nearest,
             area,
             separable,
@@ -858,6 +880,13 @@ impl Engine {
         &self.passed_over
     }
 
+    /// The driver hands pictures back brighter than they are, and the engine
+    /// puts that right (see `self_test`): worth a word where the adapter is
+    /// named, since nothing here could try it on such a driver.
+    pub fn corrects_readback(&self) -> bool {
+        self.readback_is_srgb
+    }
+
     /// The graphics device is gone (the driver crashed or was updated, the
     /// GPU stopped answering, Windows took it away) — and why, as far as
     /// anyone said. Nothing more will render on this engine: make another.
@@ -865,7 +894,38 @@ impl Engine {
         if self.hung {
             return Some("it stopped answering".into());
         }
-        self.watch.lost()
+        let why = self.watch.lost()?;
+        Some(match self.removed_reason() {
+            Some(reason) => format!("{why}; DirectX says {reason}"),
+            None => why,
+        })
+    }
+
+    /// Why DirectX 12 took the device away, in its own words: a GPU that
+    /// stopped answering and was reset (HUNG), a driver that failed
+    /// (DRIVER_INTERNAL_ERROR), no memory, or only "removed". wgpu says "the
+    /// device is lost" for all of them, and they call for different things.
+    /// None on the other backends, and when DirectX has nothing to say.
+    fn removed_reason(&self) -> Option<String> {
+        #[cfg(windows)]
+        if self.info.backend == wgpu::Backend::Dx12 {
+            // (Only a question put to the device; nothing of wgpu's is touched.)
+            let device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }?;
+            let code = match unsafe { device.raw_device().GetDeviceRemovedReason() } {
+                Ok(()) => return None,
+                Err(e) => e.code().0 as u32,
+            };
+            let name = match code {
+                0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+                0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (it stopped answering and Windows reset it)",
+                0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+                0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+                0x8007_000E => "E_OUTOFMEMORY",
+                _ => "an error",
+            };
+            return Some(format!("{name} ({code:#010X})"));
+        }
+        None
     }
 
     /// NTSCRT_TEST_PANIC=engine-lost: lose the device on purpose, as a
@@ -951,15 +1011,35 @@ impl Engine {
                 glitch: None,
                 digital: None,
             };
-            let out = self.render(&plain, (32, 24))?;
-            let mean = mean_color(&out);
-            if (out.width, out.height) != (32, 24) || (0..3).any(|c| (mean[c] - COLOR[c] as f64).abs() > 4.0) {
+            // (Which of the two pictures an adapter fails on says what it
+            // can't do: compute at all, or the VCR's nine kernels.)
+            let first = |e: anyhow::Error| anyhow!("{e:#} (on its first picture: the Downscale alone)");
+            let mut out = self.render(&plain, (32, 24)).map_err(first)?;
+            let mut mean = mean_color(&out);
+            let right = |mean: [f64; 3]| (0..3).all(|c| (mean[c] - COLOR[c] as f64).abs() <= 4.0);
+            // Issue #21 (an AMD Radeon HD 7000 on its last OpenGL driver, of
+            // 2015): [200, 120, 40] came back [229, 182, 110], which is that
+            // color sRGB-encoded, to the digit. wgpu's OpenGL backend keeps
+            // GL_FRAMEBUFFER_SRGB on, which by the book touches only sRGB
+            // pictures; that driver, it seems, also applies it to what is
+            // read back from a plain one. If what came back is exactly the
+            // encoded color, decode what is read back from here on and try
+            // again; the adapter is taken only if this and the VCR's picture
+            // then come out right. (A guess at the driver, checked by the
+            // results. Not tried on the hardware: the CRT shaders, which draw
+            // rather than compute, may still be wrong there.)
+            if !right(mean) && (0..3).all(|c| (mean[c] - srgb_tables().0[COLOR[c] as usize] as f64).abs() <= 4.0) {
+                self.readback_is_srgb = true;
+                out = self.render(&plain, (32, 24)).map_err(first)?;
+                mean = mean_color(&out);
+            }
+            if (out.width, out.height) != (32, 24) || !right(mean) {
                 return Err(anyhow!("its compute shaders gave the wrong picture (a flat color came back as {mean:.0?})"));
             }
             let mut tape = glitch::GlitchSettings::default();
             tape.values.insert(glitch::VCR_ID.to_string(), 1.0);
             let tv = Settings { glitch: Some(glitch::GlitchFrame { settings: tape, time: 0.0, history: None }), ..plain };
-            let out = self.render(&tv, (32, 24))?;
+            let out = self.render(&tv, (32, 24)).map_err(|e| anyhow!("{e:#} (on its second picture: the VCR and the TV)"))?;
             let mean = mean_color(&out);
             // (A healthy tape and TV leave a flat color within 4 of itself
             // on average, measured on Metal and on the VM's OpenGL, and it
@@ -1529,10 +1609,10 @@ impl Engine {
                 if let Ok(mut lost) = self.watch.lost.lock() {
                     lost.get_or_insert("it was lost while it worked".to_string());
                 }
-                return Err(anyhow!("the graphics device was lost ({})", self.watch.lost().unwrap_or_default()));
+                return Err(anyhow!("the graphics device was lost ({})", self.lost().unwrap_or_default()));
             }
         };
-        if let Some(why) = self.watch.lost() {
+        if let Some(why) = self.lost() {
             return Err(anyhow!("the graphics device was lost ({why})"));
         }
         if let Some(e) = self.watch.take_error() {
@@ -1566,6 +1646,16 @@ impl Engine {
                     }
                 }
                 drop(data);
+                // (Staged for tests: the old driver's encoding. Then, where
+                // the self-test found it, real or staged: undone.)
+                let (encode, decode) = srgb_tables();
+                for table in [self.stage_srgb_readback.then_some(encode), self.readback_is_srgb.then_some(decode)].into_iter().flatten() {
+                    for px in rgba.chunks_exact_mut(4) {
+                        for c in &mut px[..3] {
+                            *c = table[*c as usize];
+                        }
+                    }
+                }
                 r.buffer.unmap();
                 // Back to the pool: the next frame's read takes it (a few
                 // buffers at most, so alternating sizes can't pile up).
@@ -1588,6 +1678,22 @@ impl Drop for Engine {
             std::mem::forget(self.queue.clone());
         }
     }
+}
+
+/// sRGB's two curves over a byte: linear to sRGB, and back.
+fn srgb_tables() -> &'static ([u8; 256], [u8; 256]) {
+    static TABLES: std::sync::OnceLock<([u8; 256], [u8; 256])> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let (mut encode, mut decode) = ([0u8; 256], [0u8; 256]);
+        for i in 0..256 {
+            let v = i as f64 / 255.0;
+            let e = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            let d = if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            encode[i] = (e * 255.0).round().clamp(0.0, 255.0) as u8;
+            decode[i] = (d * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        (encode, decode)
+    })
 }
 
 /// The average color of a picture (R, G, B; 0–255).

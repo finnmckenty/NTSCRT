@@ -180,3 +180,31 @@ fn an_export_stays_within_what_the_device_can_make() {
     let said = engine.render_export(&wide, (100_000, 576), None).err().expect("an error").to_string();
     assert!(said.contains("can't make a 100000 × 576 picture"), "{said}");
 }
+
+/// Issue #21's driver hands pictures back sRGB-encoded (a flat [200, 120,
+/// 40] as [229, 182, 110]). Staged on this adapter: the engine sees it in
+/// its self-test, decodes what it reads back, and its pictures are right —
+/// through the Downscale alone and through the VCR and the TV.
+#[test]
+fn a_driver_that_reads_pictures_back_srgb_encoded_is_put_right() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if Engine::new().is_err() {
+        eprintln!("no GPU: skipped");
+        return;
+    }
+    let mut engine = Engine::new_with_srgb_readback_quirk().expect("an engine all the same");
+    assert!(engine.corrects_readback());
+    let flat = |c: [u8; 4]| Image::new(64, 48, c.repeat(64 * 48));
+    let spec = DownscaleSpec { width: 32, height: 24, method: DownscaleMethod::Area, line_height: 1 };
+    for color in [[200u8, 120, 40, 255], [16, 90, 250, 255], [255, 255, 255, 255], [0, 0, 0, 255]] {
+        engine.set_source(flat(color));
+        let out = engine.render(&plain(Some(spec)), (32, 24)).expect("a picture");
+        for c in 0..3 {
+            // (Encoding and decoding a byte loses a level or two.)
+            assert!((out.rgba[c] as i32 - color[c] as i32).abs() <= 2, "{color:?} came back {:?}", &out.rgba[..4]);
+        }
+    }
+    // An adapter without the fault isn't touched.
+    drop(engine);
+    assert!(!Engine::new().expect("an engine").corrects_readback());
+}

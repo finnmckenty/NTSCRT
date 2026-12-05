@@ -268,6 +268,8 @@ struct App {
     /// What a restart would be given, and when it was last brought up to date.
     remembered: Option<recover::Snapshot>,
     remembered_at: Instant,
+    /// No graphics adapter can run the effects: what each one did.
+    no_device: Option<Vec<String>>,
     launched: Instant,
     memory_noted_at: Option<Instant>,
     /// The clip's frame to come back to when the render thread opens it
@@ -328,6 +330,7 @@ impl App {
             graphics_tested: false,
             remembered: None,
             remembered_at: Instant::now(),
+            no_device: None,
             launched: Instant::now(),
             memory_noted_at: None,
             resume_frame: None,
@@ -1217,7 +1220,7 @@ impl App {
                         Some(v) => ui.weak(format!("{w} × {h} px · {} frames · {:.2} fps", v.total_frames, v.fps)),
                         None => ui.weak(format!("{w} × {h} px")),
                     };
-                } else if self.error.is_none() {
+                } else if self.error.is_none() && self.no_device.is_none() {
                     ui.weak("Opening…");
                 }
             }
@@ -1605,6 +1608,36 @@ impl App {
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
+        // No graphics adapter here can run the effects: say so, here, in
+        // words. (It was one long line beside "GPU:" at the foot of the
+        // sidebar, and a clip opened after it sat at "Opening…" for good:
+        // issue #21, "the video gets stuck during the opening sequence".)
+        if let Some(found) = &self.no_device {
+            let log = crash::log_path().display().to_string();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space((ui.available_height() * 0.22).max(16.0));
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(620.0);
+                    // (Light on the preview's dark ground: the window's
+                    // own text colors are for its light panels.)
+                    let (bright, plain, dim) = (egui::Color32::from_gray(240), egui::Color32::from_gray(205), egui::Color32::from_gray(150));
+                    ui.label(egui::RichText::new("NTSCRT can't run its effects on this PC's graphics hardware.").heading().color(bright));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("It needs a graphics card and driver with DirectX 12 or Vulkan (most PCs made since about 2015), or OpenGL 4.3 that draws correctly.").color(plain));
+                    if !found.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("What it found here:").color(plain));
+                        for f in found {
+                            ui.label(egui::RichText::new(format!("• {f}")).color(dim));
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Updating the graphics driver is the first thing to try. On a card too old to have a newer driver, NTSCRT may not be able to run.").color(plain));
+                    ui.label(egui::RichText::new(format!("The details are in {log}")).color(dim));
+                });
+            });
+            return;
+        }
         let Some((_, w, h)) = self.source else {
             // Nothing open — or it couldn't be opened: say why here, where
             // the picture would have been (a clip Windows can't decode used
@@ -1887,6 +1920,11 @@ impl eframe::App for App {
             let (seq, result, millis) = match e {
                 Event::Adapter(a) => {
                     self.adapter = a;
+                    continue;
+                }
+                Event::NoDevice(found) => {
+                    self.adapter = "none that can run the effects".into();
+                    self.no_device = Some(found);
                     continue;
                 }
                 Event::Failed { message, fatal: true } => {
@@ -2173,7 +2211,10 @@ impl eframe::App for App {
         // Editing while parked on a keyframe updates it: compare the values
         // before and after the panels are drawn.
         let before = (self.shader_values.get(&self.shader).cloned(), self.ntsc_values.clone(), self.glitch_values.clone(), self.digital_values.clone());
-        egui::Panel::left("sidebar").resizable(false).exact_size(SIDEBAR_WIDTH).show(ui, |ui| self.sidebar(ui));
+        // (With no graphics adapter that can run the effects the controls
+        // have nothing to act on: issue #21's reporter went on trying them.)
+        let dead = self.no_device.is_some();
+        egui::Panel::left("sidebar").resizable(false).exact_size(SIDEBAR_WIDTH).show(ui, |ui| ui.add_enabled_ui(!dead, |ui| self.sidebar(ui)));
         if (self.shader_values.get(&self.shader).cloned(), self.ntsc_values.clone(), self.glitch_values.clone(), self.digital_values.clone()) != before {
             let playing = self.timeline_playing.is_some() || self.playing.is_some();
             if self.glitch_values != before.2 && self.timeline_open && !self.keys.is_empty() && (self.parked_key().is_none() || playing) {
@@ -2200,7 +2241,9 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
             let caught_up = self.shown_seq == self.seq || self.playing.is_some() && self.seq <= self.shown_seq + 1;
-            if waited && !self.snapshot_requested && self.shown_seq != 0 && caught_up {
+            // (With no graphics device there is no picture to wait for:
+            // the snapshot is of what the window says about it.)
+            if waited && !self.snapshot_requested && (self.shown_seq != 0 && caught_up || self.no_device.is_some()) {
                 self.snapshot_requested = true;
                 let close = ctx.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {

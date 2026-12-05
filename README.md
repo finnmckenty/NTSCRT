@@ -14,13 +14,18 @@ your image/video → crop → digital camera + codec → NTSC/VHS signal (full r
 
 Grab the DMG from [**Releases**](../../releases/latest), open it, and drag **NTSCRT** to Applications.
 
-**Requirements:** macOS 14 or later. The app is a universal binary (Apple Silicon + Intel).
-
 **Windows (preview):** the same release has `NTSCRT-<version>-windows-x64.zip`.
-- Unzip it anywhere and run `ntscrt.exe`. 64-bit Windows 10 or 11.
+- Unzip it anywhere and run `ntscrt.exe`.
 - It isn't code-signed yet, so Windows may warn about it: click **More info**, then **Run anyway**.
 - Every feature of the Mac app except ProRes export, including the command line and the MCP server. Looks and presets are the same files on both.
 - It's a preview: please open an issue if something misbehaves.
+
+### Requirements
+
+- **Mac:** macOS 14 or later. The app is a universal binary (Apple Silicon + Intel).
+- **Windows:** 64-bit Windows 10 or 11, and a graphics card with DirectX 12 or Vulkan and a current driver. Most PCs made since about 2015 have one. 8 GB of memory or more recommended.
+- **Older Windows PCs may not run it.** Most of NTSCRT's effects run on the graphics card. Cards that only offer DirectX 11 or OpenGL (roughly, from before 2015) may show no preview, draw it slowly, or not start, and NTSCRT says so when it can't run. I can't test on old hardware, so I can't promise fixes for it.
+- **If the preview stays black, or NTSCRT closes or restarts by itself:** update the graphics driver from the card maker's site (Windows Update may install an old one), then try **Help > Graphics…**. If it still fails, open an issue with `%LOCALAPPDATA%\NTSCRT\crash.log` and the card's model.
 
 **Updates:** NTSCRT checks GitHub for a newer version once a day and offers to open its download page. Check for Updates… is in the NTSCRT menu on the Mac and the Help menu on Windows, where the daily check can be turned off. The check only asks GitHub for the latest version number.
 
@@ -196,7 +201,7 @@ NTSCRT can act as an MCP server: a background helper that gives an AI app new to
 
 - The Intel half of the universal build is community-tested, not author-tested (see the note up top).
 - The NTSC stage runs on the CPU at your source's full resolution, so 4K sources slow the preview down. Exports always render every frame.
-- Video playback runs in real time and drops the occasional frame under heavy settings. The render-ahead cache holds up to a quarter of memory (at most 1 GB).
+- Video playback runs in real time and drops the occasional frame under heavy settings. The render-ahead cache holds up to a quarter of memory (at most 1 GB); on Windows, a sixteenth.
 - Screen Loop doesn't apply the Digital video stage yet.
 - Some CRT shaders, like crt-hyllian, switch their scanlines off for pictures taller than about 400 lines, treating them as interlaced.
 - A few crt-royale parameters are switched off inside the shader itself (marked "static in this shader build"). They do nothing in RetroArch either.
