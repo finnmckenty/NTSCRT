@@ -197,9 +197,17 @@ impl Reader {
         let (w, h, stride) = self.stored;
         let (wu, hu) = (w as usize, h as usize);
         let mut rgba = Vec::with_capacity(wu * hu * 4);
+        // B, G, R, X words → R, G, B, opaque, a word at a time (the
+        // per-pixel array building cost milliseconds a frame at 4K, and
+        // this runs for every frame a clip or GIF exports).
         let mut put = |row: &[u8]| {
-            for px in row[..wu * 4].chunks_exact(4) {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            let bytes = &row[..wu * 4];
+            let at = rgba.len();
+            rgba.resize(at + wu * 4, 0);
+            for (d, s) in rgba[at..].chunks_exact_mut(4).zip(bytes.chunks_exact(4)) {
+                let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                let out = ((v & 0x00FF_0000) >> 16) | (v & 0x0000_FF00) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+                d.copy_from_slice(&out.to_le_bytes());
             }
         };
         unsafe {

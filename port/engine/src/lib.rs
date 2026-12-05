@@ -520,6 +520,19 @@ pub struct Engine {
     /// A finished Digital re-run, for the next frame to take over.
     digital_ready: Option<(DigitalFrame, codec::DigitalVideoRenderer)>,
     last_interim: bool,
+    /// Read-back staging buffers of recent frames, reused: a MAP_READ buffer
+    /// the CPU reads a frame out of was made and dropped every frame (up to
+    /// tens of MB of graphics memory a frame on an export).
+    read_pool: Vec<(u64, wgpu::Buffer)>,
+    /// The export's render target and, when the file's size differs, its
+    /// box-filtered copy — kept between frames of one export rather than
+    /// allocated per frame (`render_export`).
+    export_rendered: Option<((u32, u32), wgpu::Texture)>,
+    export_shown: Option<((u32, u32), wgpu::Texture)>,
+    /// Fast draft exports: the CRT renders straight at the file's size,
+    /// without the preview's supersampled render (`render_export`). Off by
+    /// default; the Export window's "Fast draft" sets it.
+    pub fast_draft: bool,
 }
 
 /// `NTSCRT_BACKEND` (or the spike's `SPIKE_BACKEND`) = gl | dx12 | vulkan | metal.
@@ -751,6 +764,10 @@ impl Engine {
             digital_rerun: None,
             digital_ready: None,
             last_interim: false,
+            read_pool: Vec::new(),
+            export_rendered: None,
+            export_shown: None,
+            fast_draft: false,
         })
     }
 
@@ -1257,7 +1274,9 @@ impl Engine {
     /// An exported frame at exactly `out`: the chain at the size the preview
     /// renders it (`export::render_size`), box-filtered to `out` as the
     /// preview is to its window — so an export is the preview's picture (the
-    /// Mac's SupersampledPass). Without the CRT, the chain input enlarged
+    /// Mac's SupersampledPass). `fast_draft` skips that: straight to `out`,
+    /// what exports rendered before they matched the preview exactly.
+    /// Without the CRT, the chain input enlarged
     /// with hard edges to the next whole multiple and filtered down (the
     /// Mac's ShaderBypass).
     pub fn render_export(&mut self, settings: &Settings, out: (u32, u32), earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
@@ -1279,16 +1298,24 @@ impl Engine {
         if !fits(out) {
             return Err(anyhow!("this PC's graphics device can't make a {} × {} picture (1 to {max} px on a side): export it smaller", out.0, out.1));
         }
-        let render_size = match &settings.shader {
-            Some(_) => export::render_size((iw, ih), out),
-            None => {
-                let k = out.1.div_ceil(ih).max(out.0.div_ceil(iw)).max(1);
-                let whole = if out.1 % ih == 0 && out.0 % iw == 0 { out } else { (iw * k, ih * k) };
-                // The one multiple is the taller side's: with One field, or
-                // a picture nearly the export's size, the other side
-                // overshoots (1920 × 540 to 4096 × 2304 is ×5: 9600 wide).
-                // Past what the device can hold, straight to the size asked.
-                if fits(whole) { whole } else { out }
+        // Fast draft: straight to the file's size — what exports rendered
+        // before they matched the preview exactly — with no supersampled
+        // render to box-filter down (several times fewer shader pixels on a
+        // weak GPU). The size asked for already fits (checked above).
+        let render_size = if self.fast_draft {
+            out
+        } else {
+            match &settings.shader {
+                Some(_) => export::render_size((iw, ih), out),
+                None => {
+                    let k = out.1.div_ceil(ih).max(out.0.div_ceil(iw)).max(1);
+                    let whole = if out.1 % ih == 0 && out.0 % iw == 0 { out } else { (iw * k, ih * k) };
+                    // The one multiple is the taller side's: with One field, or
+                    // a picture nearly the export's size, the other side
+                    // overshoots (1920 × 540 to 4096 × 2304 is ×5: 9600 wide).
+                    // Past what the device can hold, straight to the size asked.
+                    if fits(whole) { whole } else { out }
+                }
             }
         };
         if !fits(render_size) {
@@ -1302,9 +1329,51 @@ impl Engine {
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, render_size, usage, "export render");
+        // One target for the whole export (a frame's texture was made and
+        // dropped every frame: tens of MB of graphics memory at a large
+        // render size).
+        let cached = self
+            .export_rendered
+            .as_ref()
+            .filter(|(size, _)| *size == render_size)
+            .map(|(_, tex)| tex.clone());
+        let rendered = match cached {
+            Some(tex) => tex,
+            None => {
+                let tex = texture(&self.device, render_size, usage, "export render");
+                self.export_rendered = Some((render_size, tex.clone()));
+                tex
+            }
+        };
         match &settings.shader {
             Some(shader) => {
+                // The kept target holds the last frame's pixels; the chain's
+                // last pass may blend with what it draws into, so give it the
+                // zeros a fresh texture had.
+                {
+                    let view = rendered.create_view(&Default::default());
+                    // (wgpu 28: the pass ends when it drops; every field of
+                    // the descriptors is named — they have no defaults.)
+                    // Zeros, alpha included: what a fresh texture held when
+                    // every frame made its own.
+                    let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("export clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    drop(pass);
+                }
                 let chain_input = self.shader_input(&mut enc, &chain_input);
                 self.load_chain(shader)?;
                 let chain = &mut self.chain.as_mut().expect("loaded").chain;
@@ -1325,7 +1394,22 @@ impl Engine {
         if render_size == out {
             return self.read_back(enc, &rendered);
         }
-        let shown = texture(&self.device, out, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, "export");
+        // (The area filter writes every pixel of `shown`, so a kept copy
+        // needs no clearing.)
+        let cached = self.export_shown.as_ref().filter(|(size, _)| *size == out).map(|(_, tex)| tex.clone());
+        let shown = match cached {
+            Some(tex) => tex,
+            None => {
+                let tex = texture(
+                    &self.device,
+                    out,
+                    wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "export",
+                );
+                self.export_shown = Some((out, tex.clone()));
+                tex
+            }
+        };
         self.dispatch(&mut enc, &self.area, &rendered, &shown, &[render_size.0, render_size.1, out.0, out.1], out);
         self.read_back(enc, &shown)
     }
@@ -1473,16 +1557,22 @@ impl Engine {
         Ok(self.finish_reads(enc, vec![read])?.pop().expect("one"))
     }
 
-    /// Copy a texture into a buffer the CPU can read, once submitted.
-    fn encode_read(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> PendingRead {
+    /// Copy a texture into a buffer the CPU can read, once submitted. The
+    /// buffer comes from `read_pool` when one that size is there — the next
+    /// frame's read takes it back (see `finish_reads`).
+    fn encode_read(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> PendingRead {
         let (w, h) = (tex.width(), tex.height());
         let stride = (w * 4).div_ceil(256) * 256;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (stride * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let need = stride as u64 * h as u64;
+        let buffer = match self.read_pool.iter().position(|(size, _)| *size >= need) {
+            Some(i) => self.read_pool.swap_remove(i).1,
+            None => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: need,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+        };
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1540,7 +1630,12 @@ impl Engine {
             .into_iter()
             .map(|r| {
                 let (w, h) = r.size;
-                let data = r.buffer.slice(..).get_mapped_range();
+                // Only this frame's bytes: a pooled buffer can be taller
+                // than the frame it carries (taken when it's the smallest
+                // one big enough), and reading past the frame would pad the
+                // picture with the last buffer's leftovers.
+                let bytes = r.stride as u64 * h as u64;
+                let data = r.buffer.slice(..bytes).get_mapped_range();
                 let row = (w * 4) as usize;
                 let mut rgba = Vec::with_capacity(row * h as usize);
                 if r.stride as usize == row {
@@ -1560,6 +1655,13 @@ impl Engine {
                             *c = table[*c as usize];
                         }
                     }
+                }
+                r.buffer.unmap();
+                // Back to the pool: the next frame's read takes it (a few
+                // buffers at most, so alternating sizes can't pile up).
+                if self.read_pool.len() < 4 {
+                    let size = r.stride as u64 * h as u64;
+                    self.read_pool.push((size, r.buffer));
                 }
                 Image::new(w, h, rgba)
             })

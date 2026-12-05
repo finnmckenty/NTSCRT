@@ -17,6 +17,8 @@ enum RenderCommand {
         var gifFPS: Int?
         var quality: String?
         var snap = false
+        /// Fast draft: the CRT at the file's size, video at half the rate.
+        var draft = false
         var loops: Int?
         /// PNG: the frames to take, in seconds.
         var times: [Double] = []
@@ -121,6 +123,7 @@ enum RenderCommand {
             case "--gif-fps": r.gifFPS = try int(try value(a), a)
             case "--quality": r.quality = try value(a).lowercased()
             case "--snap": r.snap = true
+            case "--draft": r.draft = true
             case "--loops": r.loops = try int(try value(a), a)
             case "--time", "--times", "--at":
                 r.times = try value(a).split(separator: ",").map {
@@ -251,6 +254,7 @@ enum RenderCommand {
             state.exportQuality = quality
         }
         state.snapExportToScanlineGrid = r.snap
+        state.exportFastDraft = r.draft
         if let n = r.loops { state.exportLoopCount = min(100, n) }
 
         if png {

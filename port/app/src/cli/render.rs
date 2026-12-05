@@ -29,6 +29,8 @@ pub struct Request {
     pub gif_fps: Option<u32>,
     pub quality: Option<String>,
     pub snap: bool,
+    /// Fast draft: the CRT at the file's size, video at half the frame rate.
+    pub draft: bool,
     pub loops: Option<u32>,
     /// PNG: the frames to take, in seconds.
     pub times: Vec<f64>,
@@ -146,6 +148,7 @@ pub fn parse(args: &[String]) -> CliResult<Request> {
             "--gif-fps" => r.gif_fps = Some(whole(&value()?, a)?),
             "--quality" => r.quality = Some(value()?.to_lowercase()),
             "--snap" => r.snap = true,
+            "--draft" => r.draft = true,
             "--loops" => r.loops = Some(whole(&value()?, a)?),
             "--time" | "--times" | "--at" => {
                 r.times = value()?
@@ -326,6 +329,7 @@ pub fn render(r: &Request) -> CliResult<Map<String, Value>> {
         app.export_quality = *i;
     }
     app.export_snap = r.snap;
+    app.export_draft = r.draft;
     if let Some(n) = r.loops {
         app.export_loops = n.min(100) as usize;
     }
@@ -367,11 +371,26 @@ pub fn render(r: &Request) -> CliResult<Map<String, Value>> {
 
 /// Frames and frame rate the export writes (as `export::run` counts them).
 fn movie_frames(app: &App) -> (usize, f64) {
+    // A fast draft writes video at half the frame rate: every other source
+    // frame, one pass's worth each (GIFs are untouched by it).
+    let draft = app.export_draft && matches!(app.export_format, export::Format::Mp4(_) | export::Format::Frames);
     match (app.export_format, app.video) {
         (export::Format::Gif, Some(v)) => (((v.seconds(v.total_frames) * app.gif_fps as f64).round() as usize).max(1), app.gif_fps as f64),
         (export::Format::Gif, None) => (((app.timeline_seconds * app.gif_fps as f64).round() as usize).max(1), app.gif_fps as f64),
-        (_, Some(v)) => (v.total_frames * app.export_loops.max(1), v.fps_rational.0 as f64 / v.fps_rational.1.max(1) as f64),
-        (_, None) => (((app.timeline_seconds * app.timeline_fps as f64).round() as usize).max(1), app.timeline_fps as f64),
+        (_, Some(v)) => {
+            let loops = app.export_loops.max(1);
+            let fps = v.fps_rational.0 as f64 / v.fps_rational.1.max(1) as f64;
+            if draft {
+                (v.total_frames.div_ceil(2) * loops, fps / 2.0)
+            } else {
+                (v.total_frames * loops, fps)
+            }
+        }
+        (_, None) => {
+            let frames = ((app.timeline_seconds * app.timeline_fps as f64).round() as usize).max(1);
+            let fps = app.timeline_fps as f64;
+            if draft { (frames.div_ceil(2), fps / 2.0) } else { (frames, fps) }
+        }
     }
 }
 
