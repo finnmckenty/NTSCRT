@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use ntscrt_engine::codec::{DigitalFormat, DigitalParam, DigitalSettings};
 use ntscrt_engine::crop::{Crop, Ratio};
@@ -288,6 +289,31 @@ pub(crate) fn build_settings(
     Ok(Settings { ntsc, downscale, shader, frame, glitch, digital })
 }
 
+// ---- Null render (experiment E1: is the graphics device what breaks Resolve?) ----
+
+static NULL_RENDER: OnceLock<bool> = OnceLock::new();
+
+/// With `NTSCRT_NULL_RENDER=1` a render passes the gathered source straight
+/// to the output. No engine is made, so no graphics device exists in the
+/// process, while the OpenFX side (clip preferences, image fetch, pixel
+/// formats) runs exactly as it always does. Resolve's "GPU memory is full"
+/// toast then either goes (our device) or stays (the OpenFX side).
+///
+/// Read the once per process — nothing outside can change the environment
+/// of a running process — and logged with it, so the start of the debug
+/// log says which path the session took.
+pub(crate) fn null_render() -> bool {
+    *NULL_RENDER.get_or_init(|| {
+        let raw = std::env::var("NTSCRT_NULL_RENDER").unwrap_or_default();
+        let on = matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        crate::olog(&format!(
+            "null-render mode: {} (NTSCRT_NULL_RENDER={raw:?})",
+            if on { "ON" } else { "off" }
+        ));
+        on
+    })
+}
+
 // ---- Pixels ----
 
 #[derive(Clone, Copy, PartialEq)]
@@ -398,10 +424,6 @@ pub(crate) unsafe fn write_dest(
     depth: Depth,
     comps: Components,
 ) {
-    let (x1, y1, x2, y2) = bounds;
-    let w = (x2 - x1) as usize;
-    let h = (y2 - y1) as usize;
-
     // As the app's PNG exports: unpremultiply what the engine wrote.
     for p in result.chunks_exact_mut(4) {
         let a = p[3] as u32;
@@ -411,6 +433,24 @@ pub(crate) unsafe fn write_dest(
             }
         }
     }
+    write_pixels(result, rw, rh, ptr, row_bytes, bounds, depth, comps)
+}
+
+/// Straight (unpremultiplied) RGBA8, top row first, into the host's output
+/// buffer: black (transparent) everywhere, then the picture centered.
+pub(crate) unsafe fn write_pixels(
+    result: Vec<u8>,
+    rw: usize,
+    rh: usize,
+    ptr: *mut std::ffi::c_void,
+    row_bytes: i32,
+    bounds: (i32, i32, i32, i32),
+    depth: Depth,
+    comps: Components,
+) {
+    let (x1, y1, x2, y2) = bounds;
+    let w = (x2 - x1) as usize;
+    let h = (y2 - y1) as usize;
 
     let stride = row_bytes.unsigned_abs() as usize;
     let (first, flip) = if row_bytes < 0 {
@@ -619,5 +659,69 @@ mod tests {
         };
         assert_eq!(&out[0..4], &[255, 128, 0, 255], "row 0 of the output is the top row");
         assert_eq!(&out[8..12], &[0, 0, 0, 255], "row 1 is the bottom row");
+    }
+
+    /// E1's pass-through is `gather_source` into `write_pixels`: what a host
+    /// hands over must come back out unchanged, in every depth and component
+    /// set there is, padded rows included. (8-bit values throughout, so the
+    /// engine's RGBA8 loses nothing and the buffers compare outright.)
+    #[test]
+    fn pass_through_keeps_every_format() {
+        let (w, h) = (3usize, 2usize);
+        for depth in [Depth::U8, Depth::U16, Depth::F32] {
+            for comps in [Components::Rgb, Components::Rgba] {
+                let px = comps.count() * depth.bytes();
+                let stride = w * px + 16;
+                // Bottom-up for positive row bytes: the top row is last in memory.
+                let mut src = vec![0xeeu8; stride * h];
+                for row in 0..h {
+                    for col in 0..w {
+                        let base = ((row * w + col) * 7 + 13) as u32;
+                        let mut v = vec![base, base + 40, base + 90];
+                        if comps == Components::Rgba {
+                            // One see-through pixel, the rest opaque.
+                            v.push(if (row, col) == (0, 0) { 128 } else { 255 });
+                        }
+                        let at = (h - 1 - row) * stride + col * px;
+                        for (c, v) in v.iter().enumerate() {
+                            match depth {
+                                Depth::U8 => src[at + c] = *v as u8,
+                                Depth::U16 => {
+                                    src[at + c * 2..at + c * 2 + 2].copy_from_slice(&(*v as u16 * 257).to_ne_bytes())
+                                }
+                                Depth::F32 => {
+                                    src[at + c * 4..at + c * 4 + 4].copy_from_slice(&(*v as f32 / 255.0).to_ne_bytes())
+                                }
+                            }
+                        }
+                    }
+                }
+                let bounds = (0, 0, w as i32, h as i32);
+                let out = unsafe {
+                    gather_source(
+                        src.as_ptr() as *const std::ffi::c_void,
+                        stride as i32,
+                        bounds,
+                        depth,
+                        comps,
+                        false,
+                    )
+                };
+                let mut dst = vec![0xeeu8; src.len()];
+                unsafe {
+                    write_pixels(
+                        out,
+                        w,
+                        h,
+                        dst.as_mut_ptr() as *mut std::ffi::c_void,
+                        stride as i32,
+                        bounds,
+                        depth,
+                        comps,
+                    )
+                };
+                assert_eq!(dst, src, "{} bytes deep, {} components", depth.bytes(), comps.count());
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use std::{
 };
 
 use bindings::*;
-use ntscrt_engine::{Engine, Image};
+use ntscrt_engine::{backend_name, Engine, Image};
 use params::{table, Kind, StringMode};
 use render::{Components, Depth, Val, Vals, ValsExt};
 
@@ -43,7 +43,19 @@ fn olog(msg: &str) {
     else {
         return;
     };
-    let _ = writeln!(file, "[{ts}] [NTSCRT] {msg}");
+    // One write per line: the host calls actions on several threads at once,
+    // and a line written piece by piece comes out interleaved with another's.
+    let _ = file.write_all(format!("[{ts}] [NTSCRT] {msg}\n").as_bytes());
+}
+
+/// This thread's Windows id, as Resolve's own debug log prints it on every
+/// line (`[0x0000abcd]`), so the two logs can be read side by side.
+fn tid() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    unsafe { GetCurrentThreadId() }
 }
 
 static PLUGIN_INFO: OnceLock<OfxPlugin> = OnceLock::new();
@@ -71,10 +83,21 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, anyhow::Error>) -> Result<T, anyhow::Error> {
     let mut guard = ENGINE.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none() {
-        olog("engine: creating wgpu device (first render)");
+        olog(&format!("engine: creating wgpu device (first render) tid=0x{:04x}", tid()));
         match Engine::new() {
             Ok(engine) => {
-                olog("engine: created OK");
+                // Which graphics system the device ended up on. Every backend
+                // is loaded and its adapters looked over before one is picked.
+                let info = engine.adapter_info();
+                olog(&format!(
+                    "engine: created OK on {} ({}; {:?}; driver {} {}) tid=0x{:04x}",
+                    backend_name(info.backend),
+                    info.name,
+                    info.device_type,
+                    info.driver,
+                    info.driver_info,
+                    tid()
+                ));
                 *guard = Some(engine);
             }
             Err(e) => {
@@ -128,6 +151,8 @@ unsafe extern "C" fn set_host_info(host: *mut OfxHost) {
         panic!("NTSCRT: host did not provide the required suites");
     }
     olog("setHost: suites fetched OK");
+    // Said the once, at the top of the log: which render path this session takes.
+    render::null_render();
 }
 
 // ---- Actions ----
@@ -446,6 +471,9 @@ unsafe fn action_render(
     let mut time: OfxTime = 0.0;
     propGetDouble(inArgs, kOfxPropTime.as_ptr(), 0, &mut time).ofx_ok()?;
     olog(&format!("render: enter, time={time}"));
+    if render::null_render() {
+        olog("null-render path ACTIVE (NTSCRT_NULL_RENDER=1)");
+    }
 
     let mut outputClip: OfxImageClipHandle = ptr::null_mut();
     clipGetHandle(descriptor, c"Output".as_ptr(), &mut outputClip, ptr::null_mut()).ofx_ok()?;
@@ -551,6 +579,24 @@ unsafe fn action_render(
     );
     let mut w = src_w;
     let mut h = src_h;
+    // The null-render experiment: the gathered source goes straight back
+    // out — no engine, so no graphics device and no shaders anywhere in
+    // the process — while everything the host side of OpenFX does (clip
+    // preferences, image fetch, formats, parameter reads) is unchanged.
+    if render::null_render() {
+        render::write_pixels(
+            rgba,
+            w,
+            h,
+            dst_ptr,
+            dst_row_bytes,
+            dst_bounds,
+            output_depth,
+            output_comps,
+        );
+        olog(&format!("null-render copy OK {w}x{h}"));
+        return Ok(());
+    }
     if let Some(crop) = render::crop_for(&vals) {
         let (cx, cy, cw, ch) = crop.rect(w as u32, h as u32);
         let (cw, ch) = (cw as usize, ch as usize);
