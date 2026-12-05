@@ -58,6 +58,21 @@ fn tid() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
+/// E4: make the wgpu device during instance creation, not at the first
+/// render — E1 showed device creation on the render thread and the Packer's
+/// first GL-interop registration on the same thread 64 ms apart, and only
+/// the one that went together failed. A failure here is not fatal: the
+/// engine is left unmade and the first render retries lazily.
+fn precreate_engine() {
+    olog(&format!("create-instance: pre-creating the engine tid=0x{:04x}", tid()));
+    match with_engine(|_| Ok(())) {
+        Ok(()) => olog("create-instance: engine pre-created OK"),
+        Err(e) => olog(&format!(
+            "create-instance: engine pre-creation failed (first render will retry): {e:#}"
+        )),
+    }
+}
+
 static PLUGIN_INFO: OnceLock<OfxPlugin> = OnceLock::new();
 // The plugin struct is a static table of function pointers and strings.
 unsafe impl Send for OfxPlugin {}
@@ -681,6 +696,9 @@ unsafe extern "C" fn main_entry(
     } else if action == kOfxActionCreateInstance || action == kOfxActionDestroyInstance {
         // Handled (even as no-ops) or Resolve loads the plugin but never shows
         // its controls nor renders anything.
+        if action == kOfxActionCreateInstance && !render::null_render() {
+            precreate_engine();
+        }
         Ok(())
     } else {
         Err(OfxStat::kOfxStatReplyDefault)
