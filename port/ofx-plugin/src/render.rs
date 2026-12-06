@@ -63,6 +63,40 @@ impl ValsExt for Vals {
     }
 }
 
+/// The controls not at their default, as `id=value`: what a render was
+/// actually asked for, for the debug log.
+pub(crate) fn off_defaults(vals: &Vals) -> String {
+    use crate::params::Kind;
+    let mut out: Vec<String> = Vec::new();
+    for def in &crate::params::table().defs {
+        let id = def.id.to_string_lossy().into_owned();
+        let moved = match &def.kind {
+            Kind::Group => continue,
+            Kind::Bool { default } => vals.b(&id) != *default,
+            Kind::Double { default, .. } => (vals.f(&id) - default).abs() > 1e-9,
+            Kind::Int { default, .. } | Kind::Choice { default, .. } => vals.i(&id) != *default,
+            Kind::String { default, .. } => vals.s(&id) != default.to_string_lossy().as_ref(),
+        };
+        if !moved {
+            continue;
+        }
+        let shown = match &def.kind {
+            Kind::Bool { .. } => if vals.b(&id) { "on" } else { "off" }.to_string(),
+            Kind::Int { .. } => vals.i(&id).to_string(),
+            Kind::Double { .. } => format!("{:.4}", vals.f(&id)),
+            Kind::Choice { options, .. } => options
+                .get(vals.i(&id).max(0) as usize)
+                .and_then(|o| o.to_str().ok())
+                .map(str::to_string)
+                .unwrap_or_else(|| vals.i(&id).to_string()),
+            Kind::String { .. } => vals.s(&id),
+            Kind::Group => unreachable!(),
+        };
+        out.push(format!("{id}={shown}"));
+    }
+    out.join(", ")
+}
+
 /// The crop to cut the source with, before any stage.
 pub(crate) fn crop_for(vals: &Vals) -> Option<Crop> {
     let idx = vals.i("crop_ratio");
@@ -723,5 +757,67 @@ mod tests {
                 assert_eq!(dst, src, "{} bytes deep, {} components", depth.bytes(), comps.count());
             }
         }
+    }
+
+    /// The controls `build_settings` reads, by its own rules.
+    fn read_ids() -> std::collections::BTreeSet<String> {
+        let t = crate::params::table();
+        let mut read: std::collections::BTreeSet<String> = t.ntsc_leaves.iter().map(|(id, _, _)| id.clone()).collect();
+        read.extend(["ntsc_on".to_string(), "dv_on".to_string(), "dv_format".to_string()]);
+        read.extend(ntscrt_engine::codec::DigitalParam::all().iter().map(|p| format!("dv_{}", p.id)));
+        read.extend(["gl_on".to_string(), "gl_tape_cond".to_string(), "gl_deck_cond".to_string()]);
+        read.extend(t.glitch_ids.iter().map(|id| if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") }));
+        read.extend(["crt_preset".to_string(), "crt_custom".to_string(), "crt_shaders_dir".to_string(), "crt_json".to_string()]);
+        read.extend((1..=16).map(|i| format!("crt_p{i}")));
+        read.extend(["ds_width".to_string(), "ds_method".to_string()]);
+        read.extend(["crop_ratio".to_string(), "crop_x".to_string(), "crop_y".to_string(), "crop_zoom".to_string()]);
+        read.extend(["look_builtin".to_string(), "look_file".to_string(), "look_presets_dir".to_string()]);
+        read
+    }
+
+    /// A control that nothing reads is a slider that silently does nothing
+    /// (the NTSC groups' Enabled switches once were: eleven of them).
+    #[test]
+    fn every_parameter_reaches_the_settings() {
+        let read = read_ids();
+        let dead: Vec<String> = table()
+            .defs
+            .iter()
+            .filter(|d| !matches!(d.kind, Kind::Group))
+            .filter(|d| !read.contains(d.id.to_string_lossy().as_ref()))
+            .map(|d| d.id.to_string_lossy().into_owned())
+            .collect();
+        assert!(dead.is_empty(), "nothing reads these: {dead:?}");
+    }
+
+    /// The house defaults leave VHS, head switching and tracking noise off.
+    /// Their Enabled switches turn them on — and switch any other group off.
+    #[test]
+    fn group_switches_reach_the_json() {
+        let json_of = |vals: &Vals| -> ntscrt_engine::serde_json::Value {
+            let ctx = FrameContext { fps: 30.0, scale: 1.0, shaders_root: None, presets_root: None };
+            let settings = build_settings(vals, (640, 480), 0.0, &ctx).expect("builds");
+            let Some(NtscSettings::Json(json)) = &settings.ntsc else { panic!("NTSC is on by default") };
+            ntscrt_engine::serde_json::from_str(json).expect("valid JSON")
+        };
+        let at_defaults = json_of(&default_vals());
+        for off in ["vhs_settings", "head_switching", "tracking_noise"] {
+            assert_eq!(at_defaults[off], false, "{off} is off by default");
+        }
+        let mut vals = default_vals();
+        for id in ["ntsc_vhs_settings", "ntsc_head_switching", "ntsc_tracking_noise", "ntsc_composite_noise"] {
+            vals.insert(id.into(), Val::Bool(true));
+        }
+        let on = json_of(&vals);
+        for key in ["vhs_settings", "head_switching", "tracking_noise", "composite_noise"] {
+            assert_eq!(on[key], true, "{key} switched on");
+        }
+        for id in ["ntsc_vhs_settings", "ntsc_composite_noise"] {
+            vals.insert(id.into(), Val::Bool(false));
+        }
+        let off = json_of(&vals);
+        assert_eq!(off["vhs_settings"], false);
+        assert_eq!(off["composite_noise"], false);
+        assert_eq!(off["head_switching"], true, "untouched by the others");
     }
 }

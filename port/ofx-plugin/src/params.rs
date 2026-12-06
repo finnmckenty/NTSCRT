@@ -260,7 +260,8 @@ impl Table {
         let mut look_options = vec!["None".to_string()];
         look_options.extend(looks.iter().cloned());
         b.choice("look_builtin", "Built-in look", "look", &look_options, 0,
-            "Looks found in the looks folder (NTSCRT's presets folder).");
+            "Looks found in the looks folder (NTSCRT's presets folder). A chosen look \
+             replaces every control below it: they do nothing until this is back on None.");
         b.string_("look_presets_dir", "Looks folder", "look", StringMode::Directory,
             "NTSCRT's presets folder (the .json look files). Empty searches the plugin's \
              bundle and the NTSCRT_SHADERS-style install paths.");
@@ -430,6 +431,11 @@ fn push_ntsc(b: &mut Builder, settings: &[NtscSetting], parent: &str) {
                 b.group(&group_id, &s.label, Some(parent), s.description.as_deref().unwrap_or(""));
                 let on = defaults.get(&s.name).and_then(|v| v.as_bool()).unwrap_or(false);
                 b.bool_(&id, "Enabled", &group_id, on, "");
+                // The switch is a setting like its children, and is read back
+                // into the JSON with them: without this, a group the house
+                // defaults leave off (VHS, head switching, tracking noise)
+                // could never be switched on, and its sliders did nothing.
+                b.leaves.push((id, s.name.clone(), NtscLeaf::Bool));
                 push_ntsc(b, children, &group_id);
             }
             NtscKind::Section { children } => {

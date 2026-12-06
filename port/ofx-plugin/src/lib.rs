@@ -582,7 +582,10 @@ unsafe fn action_render(
     let mut param_set: OfxParamSetHandle = ptr::null_mut();
     getParamSet(descriptor, &mut param_set).ofx_ok()?;
     let vals = collect_values(param_set, time)?;
-    olog("render: parameter values collected");
+    olog(&format!(
+        "render: parameter values collected; off-default: [{}]",
+        render::off_defaults(&vals)
+    ));
 
     let mut rgba = render::gather_source(
         src_ptr,
@@ -670,6 +673,18 @@ unsafe fn action_render(
     Ok(())
 }
 
+/// The parameter an instance change is about (`OfxActionInstanceChanged`).
+unsafe fn changed_param(inArgs: OfxPropertySetHandle) -> Option<String> {
+    let propGetString = suites().property_suite.propGetString?;
+    let mut cstr: *mut c_char = ptr::null_mut();
+    propGetString(inArgs, kOfxPropName.as_ptr(), 0, &mut cstr).ofx_ok().ok()?;
+    if cstr.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(cstr).to_string_lossy().into_owned())
+    }
+}
+
 unsafe extern "C" fn main_entry(
     action: *const c_char,
     handle: *const c_void,
@@ -679,7 +694,18 @@ unsafe extern "C" fn main_entry(
     let effect = handle as OfxImageEffectHandle;
     let action = CStr::from_ptr(action);
     let action_name = action.to_string_lossy().into_owned();
-    olog(&format!("action: {action_name}"));
+    // Which instance, and for a parameter change which parameter: the slider
+    // audit reads these against the values the next render collected.
+    let mut detail = String::new();
+    if !handle.is_null() {
+        detail.push_str(&format!(" inst=0x{:x}", handle as usize));
+    }
+    if action == kOfxActionInstanceChanged {
+        if let Some(name) = changed_param(inArgs) {
+            detail.push_str(&format!(" param={name}"));
+        }
+    }
+    olog(&format!("action: {action_name}{detail}"));
 
     let result = if action == kOfxActionLoad {
         Ok(())
