@@ -75,11 +75,22 @@ pub(crate) struct Table {
     pub glitch_ids: Vec<&'static str>,
     /// Built-in look names found next to the plugin (popup order).
     pub look_names: Vec<String>,
+    /// The NTSC groups' Enabled switches (a control whose value gates the
+    /// switches below it), all of them, nested included.
+    pub switch_ids: Vec<String>,
+    /// For every NTSC leaf and switch: the switches above it, outermost
+    /// first. A control is usable only while its whole chain is on — this is
+    /// what greys the panels a switch turns off.
+    pub ntsc_paths: Vec<(String, Vec<String>)>,
 }
 
 struct Builder {
     defs: Vec<Def>,
     leaves: Vec<(String, String, NtscLeaf)>,
+    /// The NTSC switches seen so far, outermost first.
+    ntsc_stack: Vec<String>,
+    ntsc_paths: Vec<(String, Vec<String>)>,
+    switch_ids: Vec<String>,
 }
 
 impl Builder {
@@ -250,7 +261,13 @@ fn looks_in(dir: Option<&Path>) -> Vec<String> {
 
 impl Table {
     pub(crate) fn build() -> Table {
-        let mut b = Builder { defs: Vec::new(), leaves: Vec::new() };
+        let mut b = Builder {
+            defs: Vec::new(),
+            leaves: Vec::new(),
+            ntsc_stack: Vec::new(),
+            ntsc_paths: Vec::new(),
+            switch_ids: Vec::new(),
+        };
 
         // ---- Look: a whole settings file, as the app exports it.
         let looks = looks_in(resolve_presets("").as_deref());
@@ -282,7 +299,8 @@ impl Table {
         b.group("digital", "Digital video", None,
             "A simulated digital camera and codec ahead of NTSC: sensor, DCT compression, \
              data loss. Blocking, smearing and datamoshing come out of the codec.");
-        b.bool_("dv_on", "Stage on", "digital", false, "");
+        b.bool_("dv_on", "Stage on", "digital", false,
+            "Off: the stage does nothing, whatever its sliders say.");
         let mut fmt_options = vec!["Custom".to_string()];
         fmt_options.extend(DigitalFormat::all().iter().map(|f| f.name.to_string()));
         let fmt_hint = DigitalFormat::all().iter().map(|f| format!("{}: {}", f.name, f.blurb)).collect::<Vec<_>>().join("\n");
@@ -406,6 +424,8 @@ impl Table {
             ntsc_leaves: b.leaves,
             ntsc_defaults,
             look_names: looks,
+            switch_ids: b.switch_ids,
+            ntsc_paths: b.ntsc_paths,
         }
     }
 }
@@ -435,8 +455,12 @@ fn push_ntsc(b: &mut Builder, settings: &[NtscSetting], parent: &str) {
                 // into the JSON with them: without this, a group the house
                 // defaults leave off (VHS, head switching, tracking noise)
                 // could never be switched on, and its sliders did nothing.
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Bool));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Bool));
+                b.switch_ids.push(id.clone());
+                b.ntsc_paths.push((id.clone(), b.ntsc_stack.clone()));
+                b.ntsc_stack.push(id);
                 push_ntsc(b, children, &group_id);
+                b.ntsc_stack.pop();
             }
             NtscKind::Section { children } => {
                 let group_id = format!("ntscg_{}", s.name);
@@ -446,22 +470,26 @@ fn push_ntsc(b: &mut Builder, settings: &[NtscSetting], parent: &str) {
             NtscKind::Boolean => {
                 let on = defaults.get(&s.name).and_then(|v| v.as_bool()).unwrap_or(false);
                 b.bool_(&id, &s.label, parent, on, s.description.as_deref().unwrap_or(""));
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Bool));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Bool));
+                b.ntsc_paths.push((id, b.ntsc_stack.clone()));
             }
             NtscKind::Int { min, max } => {
                 let d = defaults.get(&s.name).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 b.int_(&id, &s.label, parent, d, *min, *max, s.description.as_deref().unwrap_or(""));
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Int));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Int));
+                b.ntsc_paths.push((id, b.ntsc_stack.clone()));
             }
             NtscKind::Percentage { .. } => {
                 let d = defaults.get(&s.name).and_then(|v| v.as_f64()).unwrap_or(0.0);
                 b.double_(&id, &s.label, parent, d, 0.0, 1.0, s.description.as_deref().unwrap_or(""));
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Double));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Double));
+                b.ntsc_paths.push((id, b.ntsc_stack.clone()));
             }
             NtscKind::Float { min, max, .. } => {
                 let d = defaults.get(&s.name).and_then(|v| v.as_f64()).unwrap_or(0.0);
                 b.double_(&id, &s.label, parent, d, *min as f64, *max as f64, s.description.as_deref().unwrap_or(""));
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Double));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Double));
+                b.ntsc_paths.push((id, b.ntsc_stack.clone()));
             }
             NtscKind::Enumeration { options } => {
                 let indices: Vec<u32> = options.iter().map(|o| o.1).collect();
@@ -469,7 +497,8 @@ fn push_ntsc(b: &mut Builder, settings: &[NtscSetting], parent: &str) {
                 let value = defaults.get(&s.name).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let default = indices.iter().position(|i| *i == value).unwrap_or(0) as i32;
                 b.choice(&id, &s.label, parent, &labels, default, s.description.as_deref().unwrap_or(""));
-                b.leaves.push((id, s.name.clone(), NtscLeaf::Enum(indices)));
+                b.leaves.push((id.clone(), s.name.clone(), NtscLeaf::Enum(indices)));
+                b.ntsc_paths.push((id, b.ntsc_stack.clone()));
             }
         }
     }

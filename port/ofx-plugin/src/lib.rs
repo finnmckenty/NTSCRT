@@ -100,7 +100,7 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, anyhow::Error>) -> Re
     if guard.is_none() {
         olog(&format!("engine: creating wgpu device (first render) tid=0x{:04x}", tid()));
         match Engine::new() {
-            Ok(engine) => {
+            Ok(mut engine) => {
                 // Which graphics system the device ended up on. Every backend
                 // is loaded and its adapters looked over before one is picked.
                 let info = engine.adapter_info();
@@ -113,6 +113,10 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, anyhow::Error>) -> Re
                     info.driver_info,
                     tid()
                 ));
+                // A far scrub re-simulates the Glitch receiver on a thread of
+                // its own instead of stalling the render; the exact picture
+                // lands on the next render of that frame.
+                engine.glitch_in_background = true;
                 *guard = Some(engine);
             }
             Err(e) => {
@@ -486,6 +490,7 @@ unsafe fn action_render(
     let mut time: OfxTime = 0.0;
     propGetDouble(inArgs, kOfxPropTime.as_ptr(), 0, &mut time).ofx_ok()?;
     olog(&format!("render: enter, time={time}"));
+    let started = std::time::Instant::now();
     if render::null_render() {
         olog("null-render path ACTIVE (NTSCRT_NULL_RENDER=1)");
     }
@@ -503,6 +508,37 @@ unsafe fn action_render(
     let outputImg = OfxClipImage(outputImg);
     let sourceImg = OfxClipImage(sourceImg);
     olog("render: images fetched");
+
+    // The Glitch receiver's clock, the Digital codec's frame counter and the
+    // NTSC noise seed all run from the clip's first frame, as the app's clips
+    // do. The timeline's absolute time (a still an hour into a project is
+    // frame 86400) had the receiver simulate 3,600 s from its warm-up before
+    // it showed anything — ~13 s per re-run, ~49 s with the tuner in the
+    // signal — which was the Edit page's "delay".
+    let clip_time = {
+        let range: Option<(f64, f64)> = (|| {
+            let get = sh.image_effect_suite.clipGetPropertySet?;
+            let mut props: OfxPropertySetHandle = ptr::null_mut();
+            get(outputClip, &mut props).ofx_ok().ok()?;
+            let mut fr = [0.0f64; 2];
+            sh.property_suite
+                .propGetDoubleN?(props, kOfxImageEffectPropFrameRange.as_ptr(), 2, fr.as_mut_ptr())
+                .ofx_ok()
+                .ok()?;
+            Some((fr[0], fr[1]))
+        })();
+        match range {
+            Some((first, last)) => {
+                let rel = (time - first).max(0.0);
+                olog(&format!("render: clip range [{first}, {last}] -> clip time {rel:.3} (timeline {time})"));
+                rel
+            }
+            None => {
+                olog("render: no clip frame range; stages run on the timeline time");
+                time
+            }
+        }
+    };
 
     let img_string = |props: OfxPropertySetHandle, name: *const c_char| -> OfxResult<CString> {
         let mut cstr: *mut c_char = ptr::null_mut();
@@ -632,13 +668,32 @@ unsafe fn action_render(
     }
     olog(&format!("render: source gathered {w}x{h}"));
 
+    // Skip re-uploading identical pixels: the engine keeps its CPU stages
+    // (Digital video, NTSC — the expensive part) keyed on the source, and
+    // re-setting the same picture throws that away every render. On the Edit
+    // page, where every parameter nudge re-renders at once, that was most of
+    // the wait between moving a slider and seeing it.
+    static LAST_SOURCE: Mutex<Option<Image>> = Mutex::new(None);
+    let same_picture = {
+        let guard = LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|last| last.width == w as u32 && last.height == h as u32 && last.rgba == rgba)
+    };
+    let same_picture = if same_picture {
+        olog("render: source unchanged; the engine keeps its prepared picture");
+        true
+    } else {
+        false
+    };
+
     let ctx = render::FrameContext {
         fps,
         scale: if scale_x > 0.0 { scale_x } else { 1.0 },
         shaders_root: params::resolve_shaders(&vals.s("crt_shaders_dir")),
         presets_root: params::resolve_presets(&vals.s("look_presets_dir")),
     };
-    let settings = render::build_settings(&vals, (w as u32, h as u32), time, &ctx).map_err(|e| {
+    let settings = render::build_settings(&vals, (w as u32, h as u32), clip_time, &ctx).map_err(|e| {
         olog(&format!("render: build_settings FAILED: {e}"));
         eprintln!("NTSCRT: {e}");
         OfxStat::kOfxStatFailed
@@ -646,7 +701,10 @@ unsafe fn action_render(
     olog("render: settings built");
 
     let result = with_engine(|engine| {
-        engine.set_source(Image::new(w as u32, h as u32, rgba));
+        if !same_picture {
+            engine.set_source(Image::new(w as u32, h as u32, rgba.clone()));
+            *LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Image::new(w as u32, h as u32, rgba));
+        }
         engine.render(&settings, (dst_w as u32, dst_h as u32))
     })
     .map_err(|e| {
@@ -669,7 +727,11 @@ unsafe fn action_render(
         output_depth,
         output_comps,
     );
-    olog("render: output written OK");
+    olog(&format!(
+        "render: output written OK in {:.1} ms (tid=0x{:04x})",
+        started.elapsed().as_secs_f64() * 1000.0,
+        tid()
+    ));
     Ok(())
 }
 
@@ -683,6 +745,147 @@ unsafe fn changed_param(inArgs: OfxPropertySetHandle) -> Option<String> {
     } else {
         Some(CStr::from_ptr(cstr).to_string_lossy().into_owned())
     }
+}
+
+/// The antenna-socket knobs: inert unless the tuner is in the signal ("Needs
+/// RF input", the engine's own words for each of them).
+const ANTENNA_SOCKET: [&str; 5] =
+    ["gl_rf_crawl", "gl_rf_color", "gl_rf_smear", "gl_rf_soft", "gl_rf_offset"];
+
+/// The switches whose value changes what other controls may do. Moving one
+/// re-applies the grey-out; moving anything else doesn't have to.
+fn is_gate(name: &str) -> bool {
+    matches!(
+        name,
+        "look_builtin"
+            | "look_file"
+            | "ntsc_on"
+            | "dv_on"
+            | "gl_on"
+            | "gl_vcr"
+            | "gl_rf"
+            | "crt_preset"
+            | "crt_custom"
+    ) || params::table().switch_ids.iter().any(|s| s == name)
+}
+
+/// Whether a control is usable right now, from the gates' values. Resolve
+/// greys a control whose `kOfxParamPropEnabled` is 0 — the ntsc-rs plugin
+/// does the same for its own stage switches.
+fn control_enabled(id: &str, parent: Option<&str>, vals: &Vals) -> bool {
+    let t = params::table();
+    // A chosen look replaces every stage control (build_settings returns it
+    // alone; everything below it is unread).
+    if !vals.s("look_file").trim().is_empty() || vals.i("look_builtin") != 0 {
+        return matches!(id, "look_builtin" | "look_file" | "look_presets_dir");
+    }
+    // The gates themselves, and the always-usable pickers.
+    if matches!(
+        id,
+        "look_builtin" | "look_file" | "look_presets_dir" | "ntsc_on" | "dv_on" | "gl_on"
+            | "gl_vcr" | "gl_rf" | "crt_preset" | "crt_custom" | "crt_shaders_dir" | "dv_format"
+    ) {
+        return true;
+    }
+    // NTSC leaves and group switches: the stage and every switch above them.
+    if let Some((_, path)) = t.ntsc_paths.iter().find(|(p, _)| p == id) {
+        return vals.b("ntsc_on") && path.iter().all(|gate| vals.b(gate));
+    }
+    if id.starts_with("dv_") {
+        return vals.b("dv_on");
+    }
+    if parent == Some("gl_tape") || parent == Some("gl_deck") {
+        // The cassette's and deck's knobs show only while it plays.
+        return vals.b("gl_vcr");
+    }
+    if ANTENNA_SOCKET.contains(&id) {
+        return vals.b("gl_on") && vals.b("gl_rf");
+    }
+    if id.starts_with("gl_") {
+        return vals.b("gl_on");
+    }
+    if id.starts_with("crt_p") || id == "crt_json" {
+        return !(vals.i("crt_preset") == 0 && vals.s("crt_custom").trim().is_empty());
+    }
+    true
+}
+
+/// Grey out every control its gates turn off, on this instance's parameters.
+unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()> {
+    let sh = suites();
+    let getParamSet = sh.image_effect_suite.getParamSet.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetHandle = sh.parameter_suite.paramGetHandle.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetPropertySet = sh
+        .parameter_suite
+        .paramGetPropertySet
+        .ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetValueAtTime = sh
+        .parameter_suite
+        .paramGetValueAtTime
+        .ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetValue = sh.parameter_suite.paramGetValue.ok_or(OfxStat::kOfxStatFailed)?;
+    let propSetInt = sh.property_suite.propSetInt.ok_or(OfxStat::kOfxStatFailed)?;
+
+    let mut param_set: OfxParamSetHandle = ptr::null_mut();
+    getParamSet(instance, &mut param_set).ofx_ok()?;
+
+    // The gates' current values, read once.
+    let mut vals: Vals = HashMap::new();
+    for def in &table().defs {
+        let id = def.id.to_string_lossy().into_owned();
+        let gate_kind = match &def.kind {
+            Kind::Bool { .. } if is_gate(&id) => "bool",
+            Kind::Int { .. } | Kind::Choice { .. } if is_gate(&id) => "int",
+            Kind::String { .. } if id == "look_file" || id == "crt_custom" => "string",
+            _ => continue,
+        };
+        let mut param: OfxParamHandle = ptr::null_mut();
+        paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+        let value = match gate_kind {
+            "bool" => {
+                let mut v: c_int = 0;
+                paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
+                Val::Bool(v != 0)
+            }
+            "int" => {
+                let mut v: c_int = 0;
+                paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
+                Val::Int(v)
+            }
+            _ => {
+                let mut cstr: *mut c_char = ptr::null_mut();
+                paramGetValue(param, ptr::addr_of_mut!(cstr)).ofx_ok()?;
+                Val::Str(if cstr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                })
+            }
+        };
+        vals.insert(id, value);
+    }
+
+    for def in &table().defs {
+        if matches!(def.kind, Kind::Group) {
+            continue;
+        }
+        let id = def.id.to_string_lossy().into_owned();
+        let parent = def.parent.as_deref().and_then(|p| p.to_str().ok());
+        let enabled = control_enabled(&id, parent, &vals);
+        let mut param: OfxParamHandle = ptr::null_mut();
+        if paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut())
+            .ofx_ok()
+            .is_err()
+        {
+            continue;
+        }
+        let mut prop_set: OfxPropertySetHandle = ptr::null_mut();
+        if paramGetPropertySet(param, &mut prop_set).ofx_ok().is_err() {
+            continue;
+        }
+        propSetInt(prop_set, kOfxParamPropEnabled.as_ptr(), 0, enabled as c_int).ofx_ok()?;
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn main_entry(
@@ -717,13 +920,29 @@ unsafe extern "C" fn main_entry(
         action_get_regions_of_interest(effect, inArgs, outArgs)
     } else if action == kOfxImageEffectActionGetClipPreferences {
         action_get_clip_preferences(outArgs)
+    } else if action == kOfxActionInstanceChanged {
+        // The grey-out follows the gate switches; nothing to do for the rest
+        // (a slider drag fires this dozens of times a second).
+        let changed = changed_param(inArgs).unwrap_or_default();
+        if is_gate(&changed) {
+            match update_enabled_states(effect) {
+                Ok(()) => olog("action: controls re-greyed to the gates"),
+                Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
+            }
+        }
+        Ok(())
     } else if action == kOfxImageEffectActionRender {
         action_render(effect, inArgs)
     } else if action == kOfxActionCreateInstance || action == kOfxActionDestroyInstance {
         // Handled (even as no-ops) or Resolve loads the plugin but never shows
         // its controls nor renders anything.
-        if action == kOfxActionCreateInstance && !render::null_render() {
-            precreate_engine();
+        if action == kOfxActionCreateInstance {
+            if !render::null_render() {
+                precreate_engine();
+            }
+            if let Err(e) = update_enabled_states(effect) {
+                olog(&format!("create-instance: initial grey-out FAILED ({e:?})"));
+            }
         }
         Ok(())
     } else {
