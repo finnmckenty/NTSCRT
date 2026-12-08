@@ -1046,28 +1046,34 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
             _ => continue,
         };
         let mut param: OfxParamHandle = ptr::null_mut();
-        paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
-        let value = match gate_kind {
-            "bool" => {
-                let mut v: c_int = 0;
-                paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
-                Val::Bool(v != 0)
-            }
-            "int" => {
-                let mut v: c_int = 0;
-                paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
-                Val::Int(v)
-            }
-            _ => {
-                let mut cstr: *mut c_char = ptr::null_mut();
-                paramGetValue(param, ptr::addr_of_mut!(cstr)).ofx_ok()?;
-                Val::Str(if cstr.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(cstr).to_string_lossy().into_owned()
-                })
-            }
-        };
+        if paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok().is_err() {
+            continue;
+        }
+        // One unreadable gate doesn't strand the whole grey-out.
+        let value = (|| -> Result<Val, OfxStatus> {
+            Ok(match gate_kind {
+                "bool" => {
+                    let mut v: c_int = 0;
+                    paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
+                    Val::Bool(v != 0)
+                }
+                "int" => {
+                    let mut v: c_int = 0;
+                    paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
+                    Val::Int(v)
+                }
+                _ => {
+                    let mut cstr: *mut c_char = ptr::null_mut();
+                    paramGetValue(param, ptr::addr_of_mut!(cstr)).ofx_ok()?;
+                    Val::Str(if cstr.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                    })
+                }
+            })
+        })();
+        let Ok(value) = value else { continue };
         vals.insert(id, value);
     }
 
@@ -1089,7 +1095,10 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
         if paramGetPropertySet(param, &mut prop_set).ofx_ok().is_err() {
             continue;
         }
-        propSetInt(prop_set, kOfxParamPropEnabled.as_ptr(), 0, enabled as c_int).ofx_ok()?;
+        // One rejected write doesn't strand the rest of the grey-out.
+        if let Err(e) = propSetInt(prop_set, kOfxParamPropEnabled.as_ptr(), 0, enabled as c_int).ofx_ok() {
+            olog(&format!("grey-out: {id} <- {enabled} FAILED ({e:?})"));
+        }
     }
     Ok(())
 }
@@ -1134,9 +1143,14 @@ unsafe extern "C" fn main_entry(
         // guard, delayed ones by the host's reason. A host that says nothing
         // is taken to mean the user: nothing must depend on its saying.
         let changed = changed_param(inArgs).unwrap_or_default();
-        let reason = change_reason(inArgs);
-        let not_ours = reason == kOfxChangePluginEdited.to_string_lossy() || reason == kOfxChangeTime.to_string_lossy();
-        if not_ours && !IN_SYNC.with(|c| c.get()) {
+        // Everything acts, whatever the host says the reason is: the grey-out
+        // follows the gate switches, a look choice loads into the controls, a
+        // format sets its width. (The reason is only logged — hosts disagree
+        // on what it says for a user edit, and nothing here may depend on it
+        // saying.) Our own writes during a sync come back as instance changes
+        // too: the guard swallows those, and the sync's caller re-greys once
+        // after its burst.
+        if !IN_SYNC.with(|c| c.get()) {
             if changed == "look_builtin" || changed == "look_file" {
                 let _syncing = Syncing::enter();
                 if let Err(e) = sync_look(effect) {
