@@ -11,6 +11,7 @@ use ntscrt_engine::codec::{DigitalFormat, DigitalParam, DigitalSettings};
 use ntscrt_engine::crop::{Crop, Ratio};
 use ntscrt_engine::glitch::{GlitchFrame, GlitchSettings, DECKS, DECK_KEYS, TAPES, TAPE_KEYS};
 use ntscrt_engine::serde_json::{Map, Value};
+use ntscrt_engine::timeline::{Evaluator, ShaderMeta};
 use ntscrt_engine::{
     ntsc_values_json, preset_parameters, DownscaleMethod, DownscaleSpec, Look, NtscSettings,
     ShaderSpec, Settings, CRT_SHADERS,
@@ -18,6 +19,7 @@ use ntscrt_engine::{
 
 use crate::params::NtscLeaf;
 
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Val {
     Bool(bool),
     Double(f64),
@@ -63,6 +65,12 @@ impl ValsExt for Vals {
     }
 }
 
+/// The parameters the plugin keeps its own bookkeeping in: not user
+/// controls, so not shown, not greyed, not logged.
+pub(crate) fn is_internal(id: &str) -> bool {
+    matches!(id, "look_state" | "look_shader")
+}
+
 /// The controls not at their default, as `id=value`: what a render was
 /// actually asked for, for the debug log.
 pub(crate) fn off_defaults(vals: &Vals) -> String {
@@ -70,6 +78,9 @@ pub(crate) fn off_defaults(vals: &Vals) -> String {
     let mut out: Vec<String> = Vec::new();
     for def in &crate::params::table().defs {
         let id = def.id.to_string_lossy().into_owned();
+        if is_internal(&id) {
+            continue;
+        }
         let moved = match &def.kind {
             Kind::Group => continue,
             Kind::Bool { default } => vals.b(&id) != *default,
@@ -94,7 +105,214 @@ pub(crate) fn off_defaults(vals: &Vals) -> String {
         };
         out.push(format!("{id}={shown}"));
     }
+    // A loaded look moves every control at once; keep the line readable.
+    if out.len() > 12 {
+        let rest = out.len() - 12;
+        out.truncate(12);
+        out.push(format!("…+{rest} more"));
+    }
     out.join(", ")
+}
+
+/// The chosen look's file: 'Look file' when set, else the built-in popup's
+/// name in the looks folder.
+pub(crate) fn look_path(vals: &Vals, ctx: &FrameContext) -> Result<Option<PathBuf>, String> {
+    let t = crate::params::table();
+    let custom = vals.s("look_file");
+    if !custom.trim().is_empty() {
+        return Ok(Some(PathBuf::from(custom)));
+    }
+    let builtin = vals.i("look_builtin").max(0) as usize;
+    if builtin == 0 {
+        return Ok(None);
+    }
+    let Some(name) = t.look_names.get(builtin - 1) else {
+        return Err("Built-in look index out of range".into());
+    };
+    let Some(dir) = &ctx.presets_root else {
+        return Err("Built-in look chosen but no looks folder found — set 'Looks folder'".into());
+    };
+    Ok(Some(dir.join(format!("{name}.json"))))
+}
+
+/// The chosen look, parsed. None with nothing chosen; Err when the choice
+/// can't be read (a missing folder or file).
+pub(crate) fn chosen_look(vals: &Vals, ctx: &FrameContext) -> Result<Option<Look>, String> {
+    match look_path(vals, ctx)? {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            Look::parse(&text).map(Some).map_err(|e| format!("look: {e}"))
+        }
+        None => Ok(None),
+    }
+}
+
+/// What loading a look writes: the controls, and the shader values that
+/// don't fit them.
+pub(crate) struct LookWrites {
+    pub params: Vec<(String, Val)>,
+    /// The look's shader values beyond the sixteen slots, as the JSON the
+    /// plugin keeps with it ("" when there are none).
+    pub shader_rest: String,
+}
+
+/// The look's values as parameter writes: its settings land in the controls
+/// and stay editable. Keys absent from the look go back to their defaults
+/// (the app's `apply_look` starts every stage from its starting values and
+/// lays the look over them); so do the condition and format popups, whose
+/// values would otherwise sit under the look's. The crop is left alone when
+/// a look has none (the Mac's rule).
+pub(crate) fn look_param_writes(look: &Look, ctx: &FrameContext) -> LookWrites {
+    use ntscrt_engine::codec::DigitalParam;
+    use ntscrt_engine::glitch::Kind as GlitchKind;
+    let t = crate::params::table();
+    let mut out: Vec<(String, Val)> = Vec::new();
+
+    out.push(("ntsc_on".into(), Val::Bool(look.ntsc_enabled.unwrap_or(true))));
+    let ntsc = look.ntsc_settings.clone().unwrap_or_default();
+    for (id, key, leaf) in &t.ntsc_leaves {
+        let Some(v) = ntsc.get(key) else { continue };
+        let write = match leaf {
+            crate::params::NtscLeaf::Bool => v.as_bool().map(Val::Bool),
+            crate::params::NtscLeaf::Int => v.as_i64().map(|x| Val::Int(x as i32)),
+            crate::params::NtscLeaf::Double => v.as_f64().map(Val::Double),
+            crate::params::NtscLeaf::Enum(indices) => v.as_u64().and_then(|u| {
+                indices.iter().position(|i| *i as u64 == u).map(|i| Val::Int(i as i32))
+            }),
+        };
+        if let Some(w) = write {
+            out.push((id.clone(), w));
+        }
+    }
+
+    // Off in the look: no carrier, whatever width the file names.
+    let ds_width = if look.downscale_enabled.unwrap_or(true) { look.downscale_width.unwrap_or(0) } else { 0 };
+    out.push(("ds_width".into(), Val::Int(ds_width.min(i32::MAX as u32) as i32)));
+    out.push((
+        "ds_method".into(),
+        Val::Int(
+            look.downscale_method
+                .filter(|_| ds_width > 0)
+                .and_then(|m| DownscaleMethod::ALL.iter().position(|x| *x == m))
+                .map_or(0, |i| i as i32),
+        ),
+    ));
+
+    out.push(("gl_on".into(), Val::Bool(look.glitch_enabled)));
+    out.push(("gl_tape_cond".into(), Val::Int(0)));
+    out.push(("gl_deck_cond".into(), Val::Int(0)));
+    for id in &t.glitch_ids {
+        let ofx_id = if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") };
+        let Some(p) = ntscrt_engine::glitch::params::param(id) else { continue };
+        let v = look.glitch_values.values.get(*id).copied().unwrap_or(p.default);
+        let write = match p.kind {
+            GlitchKind::Toggle => Val::Bool(v >= 0.5),
+            GlitchKind::Seed => Val::Int(v as i32),
+            GlitchKind::Choice(_) => Val::Int(v as i32),
+            GlitchKind::Slider { .. } => Val::Double(v),
+        };
+        out.push((ofx_id, write));
+    }
+
+    // The look stores the Digital stage's values, not a format name: the
+    // sliders alone carry it.
+    out.push(("dv_on".into(), Val::Bool(look.digital.as_ref().is_some_and(|d| d.0))));
+    out.push(("dv_format".into(), Val::Int(0)));
+    let none = std::collections::BTreeMap::new();
+    let values = look.digital.as_ref().map_or(&none, |d| &d.1);
+    for p in DigitalParam::all() {
+        let v = values.get(p.id).copied().unwrap_or(p.default_value);
+        let write = match p.kind {
+            ntscrt_engine::codec::DigitalParamKind::Choice(_) => Val::Int(v as i32),
+            ntscrt_engine::codec::DigitalParamKind::Slider { .. } => Val::Double(v),
+        };
+        out.push((format!("dv_{}", p.id), write));
+    }
+
+    let mut preset_idx: i32 = 0;
+    let mut shader_rest = String::new();
+    if look.shader_enabled.unwrap_or(true) {
+        if let Some(id) = &look.shader_preset {
+            preset_idx = CRT_SHADERS.iter().position(|(sid, _, _)| sid == id).map_or(0, |i| i as i32 + 1);
+        }
+    }
+    out.push(("crt_preset".into(), Val::Int(preset_idx)));
+    out.push(("crt_custom".into(), Val::Str(String::new())));
+    // The slots reset to 0 (the preset's own value), then the look's named
+    // values land in the slots they belong to — the first sixteen of the
+    // preset's parameters. The rest travel as JSON.
+    for i in 0..16usize {
+        out.push((format!("crt_p{}", i + 1), Val::Double(0.0)));
+    }
+    if let Some(id) = look.shader_preset.as_ref().filter(|_| preset_idx > 0) {
+        let order: Vec<String> = ctx
+            .shaders_root
+            .as_ref()
+            .and_then(|root| CRT_SHADERS.iter().find(|(sid, _, _)| sid == id).map(|(_, _, rel)| root.join(rel)))
+            .and_then(|path| preset_parameters(&path).ok())
+            .map(|ps| ps.into_iter().map(|p| p.name).collect())
+            .unwrap_or_default();
+        let mut rest: Vec<(&String, &f32)> = Vec::new();
+        for (name, v) in &look.shader_params {
+            match order.iter().position(|n| n == name) {
+                Some(i) if i < 16 => out.push((format!("crt_p{}", i + 1), Val::Double(*v as f64))),
+                _ => rest.push((name, v)),
+            }
+        }
+        if !rest.is_empty() {
+            rest.sort_by(|a, b| a.0.cmp(b.0));
+            let map: Map<String, Value> = rest.into_iter().map(|(n, v)| (n.clone(), Value::from(*v as f64))).collect();
+            // Tied to the preset it was made with: it applies only while
+            // that one is chosen (`named_shader_values`).
+            let mut wrap = Map::new();
+            wrap.insert("look_preset".into(), Value::from(id.clone()));
+            wrap.insert("look_params".into(), Value::Object(map));
+            shader_rest = Value::Object(wrap).to_string();
+        }
+    }
+
+    if let Some(c) = &look.crop {
+        let label = c.ratio.label();
+        if let Some(i) = crate::params::CROP_RATIO_OPTIONS.iter().position(|o| *o == label) {
+            out.push(("crop_ratio".into(), Val::Int(i as i32)));
+            out.push(("crop_x".into(), Val::Double(c.x)));
+            out.push(("crop_y".into(), Val::Double(c.y)));
+            out.push(("crop_zoom".into(), Val::Double(c.scale)));
+        }
+    }
+    LookWrites { params: out, shader_rest }
+}
+
+/// Named shader values from a JSON parameter. The user's ('Shader params
+/// JSON') is taken as it is; the loaded look's (what `look_shader` holds)
+/// only while the preset it was made with is `current` — switching presets
+/// must not carry them over to parameters that happen to share a name.
+pub(crate) fn named_shader_values(text: &str, current: Option<&str>) -> Result<Map<String, Value>, String> {
+    let obj: Map<String, Value> =
+        ntscrt_engine::serde_json::from_str(text).map_err(|e| format!("Shader params JSON: {e}"))?;
+    let Some(wrapped) = obj.get("look_params").and_then(Value::as_object) else {
+        return Ok(obj);
+    };
+    let same_preset = obj.get("look_preset").and_then(Value::as_str).zip(current).is_some_and(|(w, c)| w == c);
+    Ok(if same_preset { wrapped.clone() } else { Map::new() })
+}
+
+/// Where the picture sits in the output frame: the output's own size when
+/// the picture has its shape, else the largest of the picture's shape that
+/// fits — it is then centred with black beside it (`write_pixels`), never
+/// stretched. A crop cuts the picture to another shape, and the app shows it
+/// as that shape.
+pub(crate) fn frame_for(picture: (u32, u32), out: (u32, u32)) -> (u32, u32) {
+    let (pw, ph) = (picture.0.max(1) as f64, picture.1.max(1) as f64);
+    let (ow, oh) = (out.0.max(1) as f64, out.1.max(1) as f64);
+    // Downscale heights round to whole lines, so "the same shape" is within
+    // a percent — then the output's own size, and nothing is resampled.
+    if ((pw / ph) / (ow / oh) - 1.0).abs() < 0.01 {
+        return out;
+    }
+    let k = (ow / pw).min(oh / ph);
+    let fit = |p: f64, o: u32| ((p * k).round() as u32).clamp(1, o.max(1));
+    (fit(pw, out.0), fit(ph, out.1))
 }
 
 /// The crop to cut the source with, before any stage.
@@ -130,9 +348,12 @@ pub(crate) struct FrameContext {
     pub presets_root: Option<PathBuf>,
 }
 
-/// Build the engine settings from the parameters at one moment. `time` is the
-/// frame the host asked for; the engine seeds its noise with it, so renders
-/// are deterministic wherever the host jumps.
+/// Build the engine settings from the parameters at one moment. The
+/// parameters hold whatever a loaded look put there (the host syncs them),
+/// so a look needs no branch of its own here; its animation is laid over
+/// the result afterwards (`apply_animation`). `time` seeds the noise and
+/// clocks the stages — the clocks are corrected for the clip afterwards
+/// (`apply_timing`).
 pub(crate) fn build_settings(
     vals: &Vals,
     source: (u32, u32),
@@ -141,32 +362,6 @@ pub(crate) fn build_settings(
 ) -> Result<Settings, String> {
     let t = crate::params::table();
     let frame = time.floor().max(0.0) as usize;
-
-    // A look file replaces everything else.
-    let mut look_file = vals.s("look_file");
-    if look_file.is_empty() {
-        let builtin = vals.i("look_builtin").max(0) as usize;
-        if builtin > 0 {
-            let Some(name) = t.look_names.get(builtin - 1) else {
-                return Err("Built-in look index out of range".into());
-            };
-            let Some(dir) = &ctx.presets_root else {
-                return Err("Built-in look chosen but no looks folder found — set 'Looks folder'".into());
-            };
-            look_file = dir.join(format!("{name}.json")).to_string_lossy().into_owned();
-        }
-    }
-    if !look_file.is_empty() {
-        let Some(shaders) = &ctx.shaders_root else {
-            return Err("The look needs NTSCRT's shaders folder — set 'Shaders folder' under CRT display".into());
-        };
-        let text = std::fs::read_to_string(&look_file)
-            .map_err(|e| format!("read {}: {e}", look_file))?;
-        let look = Look::parse(&text).map_err(|e| format!("look: {e}"))?;
-        return look
-            .render_settings(source, shaders.as_path(), frame)
-            .map_err(|e| format!("look: {e}"));
-    }
 
     // Downscale: the carrier the later stages work at.
     let ds_width = vals.i("ds_width");
@@ -182,6 +377,9 @@ pub(crate) fn build_settings(
     };
 
     // Digital video: a format laid over the defaults, moved sliders on top.
+    // A format's carrier width was written into 'Downscale width' when it
+    // was picked (the app's picker does the same), so the width stays where
+    // the user can change it afterwards.
     let mut digital = None;
     let mut one_field = false;
     if vals.b("dv_on") {
@@ -189,9 +387,6 @@ pub(crate) fn build_settings(
         let mut map: Map<String, Value> = Map::new();
         if fmt_idx > 0 {
             if let Some(f) = DigitalFormat::all().get(fmt_idx - 1) {
-                // A format also sets the carrier width.
-                let width = (((f.width as f64) * ctx.scale).round() as u32).max(16);
-                downscale = Some(DownscaleSpec::for_width(width, source, method));
                 for (k, v) in f.values_map() {
                     map.insert(k, Value::from(v));
                 }
@@ -245,32 +440,7 @@ pub(crate) fn build_settings(
     // Glitch: conditions first, then any slider moved from its default.
     let mut glitch = None;
     if vals.b("gl_on") || vals.b("gl_vcr") {
-        let mut s = GlitchSettings::default();
-        let tape = vals.i("gl_tape_cond").max(0) as usize;
-        if tape > 0 {
-            if let Some(c) = TAPES.get(tape - 1) {
-                c.apply(&TAPE_KEYS, &mut s);
-            }
-        }
-        let deck = vals.i("gl_deck_cond").max(0) as usize;
-        if deck > 0 {
-            if let Some(c) = DECKS.get(deck - 1) {
-                c.apply(&DECK_KEYS, &mut s);
-            }
-        }
-        for id in &t.glitch_ids {
-            let ofx_id = if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") };
-            let p = ntscrt_engine::glitch::params::param(id).expect("known glitch param");
-            let v = match p.kind {
-                ntscrt_engine::glitch::Kind::Toggle => vals.b(&ofx_id) as i32 as f64,
-                ntscrt_engine::glitch::Kind::Seed => vals.i(&ofx_id) as f64,
-                ntscrt_engine::glitch::Kind::Choice(_) => vals.i(&ofx_id) as f64,
-                ntscrt_engine::glitch::Kind::Slider { .. } => vals.f(&ofx_id),
-            };
-            if v != p.default {
-                s.values.insert(id.to_string(), v);
-            }
-        }
+        let s = glitch_settings(vals, t);
         if let Some(stage) = GlitchSettings::for_stage(vals.b("gl_on"), &s) {
             glitch = Some(GlitchFrame {
                 settings: stage,
@@ -283,9 +453,10 @@ pub(crate) fn build_settings(
     // CRT: a preset (or custom .slangp), with the sliders' and JSON's params.
     let mut shader = None;
     let custom = vals.s("crt_custom");
+    let custom_used = !custom.trim().is_empty();
     let preset_idx = vals.i("crt_preset").max(0) as usize;
-    let preset: Option<PathBuf> = if !custom.trim().is_empty() {
-        Some(PathBuf::from(custom))
+    let preset: Option<PathBuf> = if custom_used {
+        Some(PathBuf::from(&custom))
     } else if preset_idx > 0 {
         let Some(root) = &ctx.shaders_root else {
             return Err("CRT preset chosen but no shaders folder found — set 'Shaders folder'".into());
@@ -298,19 +469,28 @@ pub(crate) fn build_settings(
         let meta = preset_parameters(&preset)
             .map_err(|e| format!("preset {}: {e}", preset.display()))?;
         let mut params: Vec<(String, f32)> = Vec::new();
+        // A built-in preset starts from the app's values for it (the Mac's
+        // tweaks over the preset's own), as the app's shader panel does.
+        if preset_idx > 0 && !custom_used {
+            params.extend(ntscrt_engine::app_shader_defaults(CRT_SHADERS[preset_idx - 1].0));
+        }
         for i in 0..16usize {
             let v = vals.f(&format!("crt_p{}", i + 1));
             if v != 0.0 {
                 if let Some(sp) = meta.get(i) {
+                    params.retain(|(n, _)| *n != sp.name);
                     params.push((sp.name.clone(), v as f32));
                 }
             }
         }
-        let json_text = vals.s("crt_json");
-        if !json_text.trim().is_empty() {
-            let obj: Map<String, Value> = ntscrt_engine::serde_json::from_str(&json_text)
-                .map_err(|e| format!("Shader params JSON: {e}"))?;
-            for (k, v) in obj {
+        // Named values: the user's JSON, then the loaded look's (the ones
+        // its sixteen slots can't hold), while its preset is the one chosen.
+        let current_preset = if custom_used { None } else { CRT_SHADERS.get(preset_idx.wrapping_sub(1)).map(|s| s.0) };
+        for (text, current) in [(vals.s("crt_json"), None), (vals.s("look_shader"), current_preset)] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            for (k, v) in named_shader_values(&text, current)? {
                 if let Some(f) = v.as_f64() {
                     params.retain(|(n, _)| *n != k);
                     params.push((k, f as f32));
@@ -321,6 +501,41 @@ pub(crate) fn build_settings(
     }
 
     Ok(Settings { ntsc, downscale, shader, frame, glitch, digital })
+}
+
+/// The Glitch panel's values as the stage sees them: the condition popups'
+/// knobs, then every control moved from its default. Built even when the
+/// reception is off — a playing VCR (`gl_vcr`) runs the stage by itself, and
+/// a keyframe can switch it on mid-clip.
+pub(crate) fn glitch_settings(vals: &Vals, t: &crate::params::Table) -> GlitchSettings {
+    use ntscrt_engine::glitch::Kind as GlitchKind;
+    let mut s = GlitchSettings::default();
+    let tape = vals.i("gl_tape_cond").max(0) as usize;
+    if tape > 0 {
+        if let Some(c) = TAPES.get(tape - 1) {
+            c.apply(&TAPE_KEYS, &mut s);
+        }
+    }
+    let deck = vals.i("gl_deck_cond").max(0) as usize;
+    if deck > 0 {
+        if let Some(c) = DECKS.get(deck - 1) {
+            c.apply(&DECK_KEYS, &mut s);
+        }
+    }
+    for id in &t.glitch_ids {
+        let ofx_id = if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") };
+        let Some(p) = ntscrt_engine::glitch::params::param(id) else { continue };
+        let v = match p.kind {
+            GlitchKind::Toggle => vals.b(&ofx_id) as i32 as f64,
+            GlitchKind::Seed => vals.i(&ofx_id) as f64,
+            GlitchKind::Choice(_) => vals.i(&ofx_id) as f64,
+            GlitchKind::Slider { .. } => vals.f(&ofx_id),
+        };
+        if v != p.default {
+            s.values.insert(id.to_string(), v);
+        }
+    }
+    s
 }
 
 // ---- Null render (experiment E1: is the graphics device what breaks Resolve?) ----
@@ -346,6 +561,144 @@ pub(crate) fn null_render() -> bool {
         ));
         on
     })
+}
+
+// ---- Clocks ----
+
+/// The stages' clocks for one render. A video runs them on its own clip
+/// time (the app's clips do); a still has no clip clock, so the look's
+/// animation loops on the look's own length there — the app's still
+/// playback. The timeline's absolute time would otherwise have the
+/// receiver simulate hours since its warm-up before showing a frame.
+pub(crate) struct Timing {
+    /// The look's animation at 0…1 over its length (unused without keys).
+    pub anim_t: f64,
+    /// The Glitch receiver's clock, in seconds.
+    pub receiver_seconds: f64,
+    /// The NTSC noise seed and the loop's frame.
+    pub seed: usize,
+    /// The Digital camera's frame counter and rate.
+    pub digital_frame: i64,
+    pub digital_fps: f64,
+}
+
+/// The look's own still-playback length and rate: its timeline's, else the
+/// app's default 5 s at 30 fps. Capped at a minute — the Glitch receiver
+/// re-simulates to the moment, so a longer loop costs real time per frame.
+fn still_length(vals: &Vals, ctx: &FrameContext) -> (usize, f64) {
+    match chosen_look(vals, ctx) {
+        Ok(Some(look)) => {
+            let fps = look.timeline_fps.unwrap_or(30).max(1) as f64;
+            let seconds = look.timeline_duration.unwrap_or(5.0).clamp(0.5, RECEIVER_WINDOW);
+            ((seconds * fps).round().max(1.0) as usize, fps)
+        }
+        _ => (150, 30.0),
+    }
+}
+
+/// The Glitch receiver's clock loops within this window. Its renderer
+/// re-simulates the signal from a warm-up to the moment when it can't resume
+/// from a checkpoint — a scrub, a loop wrap — so the window bounds that
+/// worst case; a wrap is once a minute, hidden in the damage.
+pub(crate) const RECEIVER_WINDOW: f64 = 60.0;
+
+pub(crate) fn timing(
+    vals: &Vals,
+    ctx: &FrameContext,
+    still: bool,
+    frames: i64,
+    time: f64,
+    clip_first: f64,
+) -> Timing {
+    if still {
+        let (dur_frames, dur_fps) = still_length(vals, ctx);
+        let f = (time.floor().max(0.0) as i64).rem_euclid(dur_frames.max(1) as i64) as f64;
+        Timing {
+            anim_t: f / (dur_frames.saturating_sub(1) as f64).max(1.0),
+            receiver_seconds: f / dur_fps,
+            seed: f as usize,
+            digital_frame: f as i64,
+            digital_fps: dur_fps,
+        }
+    } else {
+        let rel = (time - clip_first).max(0.0);
+        let frame = rel.floor();
+        let total = (frames.max(1) as f64 - 1.0).max(1.0);
+        Timing {
+            anim_t: (frame / total).clamp(0.0, 1.0),
+            receiver_seconds: (frame / ctx.fps.max(1.0)).rem_euclid(RECEIVER_WINDOW),
+            seed: frame as usize,
+            digital_frame: frame as i64,
+            digital_fps: ctx.fps.max(1.0),
+        }
+    }
+}
+
+/// Put the clocks into the built settings (build_settings seeds them from a
+/// placeholder; only the host knows the clip's first frame and length).
+pub(crate) fn apply_timing(s: &mut Settings, t: &Timing) {
+    s.frame = t.seed;
+    if let Some(g) = s.glitch.as_mut() {
+        g.time = t.receiver_seconds;
+    }
+    if let Some(d) = s.digital.as_mut() {
+        d.frame = t.digital_frame;
+        d.source_fps = t.digital_fps;
+    }
+}
+
+/// Lay the chosen look's animation over the settings: its keyframes at `t`
+/// (0…1) land on top of the values the controls hold — only what a key
+/// names moves, exactly as the app's timeline does.
+pub(crate) fn apply_animation(s: &mut Settings, vals: &Vals, ctx: &FrameContext, t: f64) -> Result<(), String> {
+    let Some(look) = chosen_look(vals, ctx)? else { return Ok(()) };
+    if look.keys.is_empty() {
+        return Ok(());
+    }
+    let mut meta = HashMap::new();
+    if let (Some(root), Some(id)) = (&ctx.shaders_root, &look.shader_preset) {
+        if let Some((_, _, rel)) = CRT_SHADERS.iter().find(|(sid, _, _)| sid == id) {
+            if let Ok(ps) = preset_parameters(&root.join(rel)) {
+                for p in ps {
+                    meta.insert(p.name, ShaderMeta { minimum: p.minimum, maximum: p.maximum, step: p.step });
+                }
+            }
+        }
+    }
+    let Some(ev) = Evaluator::new(&look.keys, meta, &ntscrt_engine::ntsc_settings()) else {
+        return Ok(());
+    };
+    if let Some(shader) = s.shader.as_mut() {
+        let mut values: HashMap<String, f32> = shader.params.iter().cloned().collect();
+        values.extend(ev.shader(t));
+        shader.params = values.into_iter().collect();
+        shader.params.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if let Some(NtscSettings::Json(json)) = s.ntsc.as_mut() {
+        let mut map: Map<String, Value> =
+            ntscrt_engine::serde_json::from_str(json).map_err(|e| format!("look animation: {e}"))?;
+        for (k, v) in ev.ntsc(t) {
+            map.insert(k, v);
+        }
+        *json = ntsc_values_json(&map);
+    }
+    // Only over a stage that is on, as the app's export does: keys move the
+    // knobs a running stage has, they don't switch a stage on.
+    if let Some(g) = s.glitch.as_mut() {
+        for (k, v) in ev.glitch(t) {
+            if let Some(f) = v.as_f64() {
+                g.settings.values.insert(k, f);
+            }
+        }
+    }
+    if let Some(d) = s.digital.as_mut() {
+        for (k, v) in ev.digital(t) {
+            if let Some(f) = v.as_f64() {
+                d.settings.values.insert(k, f);
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---- Pixels ----
@@ -627,17 +980,20 @@ mod tests {
     }
 
     #[test]
-    fn digital_format_sets_the_carrier_width() {
+    fn digital_format_leaves_the_width_to_ds_width() {
         let mut vals = default_vals();
         vals.insert("dv_on".into(), Val::Bool(true));
-        vals.insert("dv_format".into(), Val::Int(3)); // MiniDV (720 wide)
+        // MiniDV (720 wide): picking it wrote 720 into ds_width (lib.rs's
+        // InstanceChanged); the user then lowered it — ds_width wins.
+        vals.insert("dv_format".into(), Val::Int(3));
+        vals.insert("ds_width".into(), Val::Int(480));
         let ctx = FrameContext { fps: 30.0, scale: 1.0, shaders_root: None, presets_root: None };
         let settings = build_settings(&vals, (1920, 1080), 0.0, &ctx).expect("builds");
-        let downscale = settings.downscale.expect("a digital format sets the carrier");
-        assert_eq!(downscale.width, 720);
+        let downscale = settings.downscale.expect("ds_width drives the carrier");
+        assert_eq!(downscale.width, 480, "the format set ds_width, which stays the user's");
         let digital = settings.digital.expect("digital stage on");
         assert_eq!(digital.settings.fields(), ntscrt_engine::codec::FieldMode::OneField);
-        // One field halves the lines (1080's shape at 720 wide).
+        // One field halves the lines (1080's shape at 480 wide).
         assert_eq!(downscale.line_height, 2);
         assert!(digital.capture.0 > 0);
     }
@@ -767,11 +1123,14 @@ mod tests {
         read.extend(ntscrt_engine::codec::DigitalParam::all().iter().map(|p| format!("dv_{}", p.id)));
         read.extend(["gl_on".to_string(), "gl_tape_cond".to_string(), "gl_deck_cond".to_string()]);
         read.extend(t.glitch_ids.iter().map(|id| if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") }));
-        read.extend(["crt_preset".to_string(), "crt_custom".to_string(), "crt_shaders_dir".to_string(), "crt_json".to_string()]);
+        read.extend(["crt_preset".to_string(), "crt_custom".to_string(), "crt_shaders_dir".to_string(), "crt_json".to_string(), "look_shader".to_string()]);
         read.extend((1..=16).map(|i| format!("crt_p{i}")));
         read.extend(["ds_width".to_string(), "ds_method".to_string()]);
         read.extend(["crop_ratio".to_string(), "crop_x".to_string(), "crop_y".to_string(), "crop_zoom".to_string()]);
         read.extend(["look_builtin".to_string(), "look_file".to_string(), "look_presets_dir".to_string()]);
+        // Read by the host, not build_settings: the animation gate (lib.rs)
+        // and the look-sync's changed check.
+        read.extend(["look_state".to_string()]);
         read
     }
 
@@ -819,5 +1178,169 @@ mod tests {
         assert_eq!(off["vhs_settings"], false);
         assert_eq!(off["composite_noise"], false);
         assert_eq!(off["head_switching"], true, "untouched by the others");
+    }
+
+    /// The gated stages end to end, through a real engine: Glitch (TV), the
+    /// VCR and Digital video each need their switch on before their knobs do
+    /// anything, and the antenna-socket knobs need the RF switch — without
+    /// the gate a moved knob is stored and then never seen, which reads as a
+    /// dead slider. This pins the gated paths to actually change the picture.
+    #[test]
+    fn gated_stages_change_the_picture() {
+        let mut engine = ntscrt_engine::Engine::new().expect("a graphics adapter for the test");
+        let (w, h) = (256u32, 144u32);
+        let px: Vec<u8> = (0..h as usize)
+            .flat_map(|y| {
+                (0..w as usize).flat_map(move |x| {
+                    [(x * 255 / w as usize) as u8, (y * 255 / h as usize) as u8, ((x + y) % 256) as u8, 255]
+                })
+            })
+            .collect();
+        let ctx = FrameContext { fps: 30.0, scale: 1.0, shaders_root: None, presets_root: None };
+        let mut render = |vals: &Vals| {
+            engine.set_source(ntscrt_engine::Image::new(w, h, px.clone()));
+            let settings = build_settings(vals, (w, h), 0.0, &ctx).expect("settings build");
+            engine.render(&settings, (w, h)).expect("render")
+        };
+        let mut stages_off = default_vals();
+        for id in ["ntsc_on", "gl_on", "gl_vcr", "dv_on"] {
+            stages_off.insert(id.into(), Val::Bool(false));
+        }
+        let baseline = render(&stages_off);
+
+        // The TV with RF in and the tuner smearing.
+        let mut v = stages_off.clone();
+        v.insert("gl_on".into(), Val::Bool(true));
+        v.insert("gl_rf".into(), Val::Bool(true));
+        v.insert("gl_rf_smear".into(), Val::Double(0.6));
+        assert!(render(&v).rgba != baseline.rgba, "RF tuner smear changed nothing");
+
+        // The VCR playing a moldy cassette.
+        let mut v = stages_off.clone();
+        v.insert("gl_vcr".into(), Val::Bool(true));
+        v.insert("gl_tape_mold".into(), Val::Double(0.8));
+        assert!(render(&v).rgba != baseline.rgba, "a moldy VCR tape changed nothing");
+
+        // The digital camera smearing.
+        let mut v = stages_off.clone();
+        v.insert("dv_on".into(), Val::Bool(true));
+        v.insert("dv_smear".into(), Val::Double(0.9));
+        assert!(render(&v).rgba != baseline.rgba, "digital vertical smear changed nothing");
+    }
+
+    #[test]
+    fn a_still_loops_on_the_looks_own_clock() {
+        let vals = default_vals();
+        let ctx = FrameContext { fps: 24.0, scale: 1.0, shaders_root: None, presets_root: None };
+        // Nothing chosen: the app's default still timeline, 5 s at 30 fps.
+        assert_eq!(timing(&vals, &ctx, true, 1, 0.0, 0.0).seed, 0);
+        let t = timing(&vals, &ctx, true, 1, 100.0, 0.0);
+        assert_eq!(t.seed, 100, "inside the loop the frame is itself");
+        assert!((t.receiver_seconds - 100.0 / 30.0).abs() < 1e-9);
+        // An hour in, the loop has wrapped: the receiver never sees 3,600 s.
+        let t = timing(&vals, &ctx, true, 1, 86400.0, 0.0);
+        assert_eq!(t.seed, 86400 % 150);
+        assert!(t.receiver_seconds < 5.0, "the still's clock stays inside the loop");
+    }
+
+    #[test]
+    fn a_clip_runs_the_clock_from_its_first_frame() {
+        let vals = default_vals();
+        let ctx = FrameContext { fps: 24.0, scale: 1.0, shaders_root: None, presets_root: None };
+        // 98 frames sitting an hour into the timeline.
+        let t = timing(&vals, &ctx, false, 98, 86406.0, 86400.0);
+        assert_eq!(t.seed, 6);
+        assert!((t.receiver_seconds - 6.0 / 24.0).abs() < 1e-9);
+        assert!((t.anim_t - 6.0 / 97.0).abs() < 1e-9, "the animation stretches over the clip");
+    }
+
+    #[test]
+    fn a_look_loads_into_the_controls_and_animates_over_them() {
+        crate::params::table(); // build the control surface first
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ctx = FrameContext {
+            fps: 30.0,
+            scale: 1.0,
+            shaders_root: Some(root.join("Vendor/slang-shaders")),
+            presets_root: Some(root.join("presets")),
+        };
+        let mut vals = default_vals();
+        vals.insert(
+            "look_file".into(),
+            Val::Str(root.join("presets/2 second glitch.json").to_string_lossy().into_owned()),
+        );
+        let look = chosen_look(&vals, &ctx).expect("parses").expect("a look is chosen");
+        assert!(look.keys.len() > 1, "the look carries its animation");
+
+        // Loading (sync_look's writes): the look's values in the controls' terms.
+        let writes: std::collections::HashMap<String, Val> =
+            look_param_writes(&look, &ctx).params.into_iter().collect();
+        let Val::Int(ds) = writes["ds_width"] else { panic!("ds_width") };
+        assert_eq!(ds as u32, look.downscale_width.unwrap_or(0), "the carrier width comes along");
+        let Val::Bool(gl) = writes["gl_on"] else { panic!("gl_on") };
+        assert_eq!(gl, look.glitch_enabled);
+        let Val::Bool(nt) = writes["ntsc_on"] else { panic!("ntsc_on") };
+        assert_eq!(nt, look.ntsc_enabled.unwrap_or(true));
+
+        // Rendering: the writes become the controls' values (sync_look did it
+        // on the host), then the keys land on top as the clip plays.
+        for (id, val) in look_param_writes(&look, &ctx).params {
+            vals.insert(id, val);
+        }
+        let mut settings = build_settings(&vals, (640, 360), 0.0, &ctx).expect("builds with the look loaded");
+        let t = timing(&vals, &ctx, false, 300, 150.0, 0.0); // frame 150 of 300
+        apply_timing(&mut settings, &t);
+        assert_eq!(settings.frame, 150);
+        let snapshot = |s: &Settings| {
+            format!(
+                "{}|{:?}|{:?}",
+                match &s.ntsc {
+                    Some(NtscSettings::Json(j)) => j.clone(),
+                    _ => String::new(),
+                },
+                s.glitch.as_ref().map(|g| &g.settings.values),
+                s.shader.as_ref().map(|h| &h.params),
+            )
+        };
+        apply_animation(&mut settings, &vals, &ctx, t.anim_t).expect("animates");
+        let mid = snapshot(&settings);
+        apply_animation(&mut settings, &vals, &ctx, 0.0).expect("animates");
+        let start = snapshot(&settings);
+        assert_ne!(mid, start, "the look's animation moves the settings with time");
+    }
+
+    /// The Glitch receiver re-simulates to the moment when it can't resume
+    /// from a checkpoint, so its clock must stay in a bounded window however
+    /// long the clip — the app's clips are short; a timeline is not.
+    #[test]
+    fn the_receivers_clock_stays_in_its_window() {
+        let vals = default_vals();
+        let ctx = FrameContext { fps: 24.0, scale: 1.0, shaders_root: None, presets_root: None };
+        // Two hours in: the clock wrapped (60 s window), the rest didn't.
+        let t = timing(&vals, &ctx, false, 200_000, 172_800.0, 0.0);
+        assert_eq!(t.seed, 172_800.0 as usize);
+        assert!(t.receiver_seconds <= RECEIVER_WINDOW, "receiver stays bounded");
+        // Consecutive frames stay consecutive until the wrap.
+        let a = timing(&vals, &ctx, false, 200_000, 100.0, 0.0);
+        let b = timing(&vals, &ctx, false, 200_000, 101.0, 0.0);
+        assert!((b.receiver_seconds - a.receiver_seconds - 1.0 / 24.0).abs() < 1e-9);
+    }
+
+    /// The frame the picture is drawn into keeps the picture's shape: the
+    /// same shape at the output's own size (nothing resampled), a differently
+    /// shaped one at the largest of its own that fits, black beside it.
+    #[test]
+    fn the_frame_keeps_the_pictures_shape() {
+        assert_eq!(frame_for((1280, 720), (1280, 720)), (1280, 720));
+        // A downscale keeps the shape (heights round to whole lines).
+        assert_eq!(frame_for((480, 270), (1280, 720)), (1280, 720));
+        // One field: the picture's true height is the lines times two.
+        assert_eq!(frame_for((480, 135 * 2), (1280, 720)), (1280, 720));
+        // A 4:3 picture in a 16:9 frame: pillarboxed at its own shape.
+        assert_eq!(frame_for((960, 720), (1280, 720)), (960, 720));
+        // A taller picture than the frame: height caps, width follows.
+        let (w, h) = frame_for((640, 960), (1280, 720));
+        assert_eq!(h, 720);
+        assert_eq!(w, 480);
     }
 }

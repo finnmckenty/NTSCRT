@@ -277,14 +277,20 @@ impl Table {
         let mut look_options = vec!["None".to_string()];
         look_options.extend(looks.iter().cloned());
         b.choice("look_builtin", "Built-in look", "look", &look_options, 0,
-            "Looks found in the looks folder (NTSCRT's presets folder). A chosen look \
-             replaces every control below it: they do nothing until this is back on None.");
+            "A look loads its values into the controls below — tweak freely from there — \
+             and plays its animation over the clip. Setting it back to None keeps the values \
+             and stops the animation.");
         b.string_("look_presets_dir", "Looks folder", "look", StringMode::Directory,
             "NTSCRT's presets folder (the .json look files). Empty searches the plugin's \
              bundle and the NTSCRT_SHADERS-style install paths.");
         b.string_("look_file", "Look file", "look", StringMode::FilePath,
-            "A look .json file exported by NTSCRT; overrides the built-in look and all \
-             other groups.");
+            "A look .json file exported by NTSCRT; loads like a built-in look and wins \
+             over the popup.");
+        b.string_("look_state", "Loaded look", "look", StringMode::Single,
+            "Which look's values the controls hold (set automatically; hidden).");
+        b.string_("look_shader", "Look shader values", "look", StringMode::Single,
+            "The loaded look's CRT shader values beyond the sixteen sliders (set \
+             automatically; hidden; cleared when a preset is picked).");
 
         // ---- Crop, before every stage.
         b.group("crop", "Crop", None,

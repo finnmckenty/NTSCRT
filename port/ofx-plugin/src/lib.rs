@@ -100,7 +100,7 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, anyhow::Error>) -> Re
     if guard.is_none() {
         olog(&format!("engine: creating wgpu device (first render) tid=0x{:04x}", tid()));
         match Engine::new() {
-            Ok(mut engine) => {
+            Ok(engine) => {
                 // Which graphics system the device ended up on. Every backend
                 // is loaded and its adapters looked over before one is picked.
                 let info = engine.adapter_info();
@@ -113,10 +113,6 @@ fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T, anyhow::Error>) -> Re
                     info.driver_info,
                     tid()
                 ));
-                // A far scrub re-simulates the Glitch receiver on a thread of
-                // its own instead of stalling the render; the exact picture
-                // lands on the next render of that frame.
-                engine.glitch_in_background = true;
                 *guard = Some(engine);
             }
             Err(e) => {
@@ -250,6 +246,10 @@ unsafe fn define_params(param_set: OfxParamSetHandle) -> OfxResult<()> {
         propSetString(props, kOfxPropLabel.as_ptr(), 0, def.label.as_ptr()).ofx_ok()?;
         if !def.hint.is_empty() {
             propSetString(props, kOfxParamPropHint.as_ptr(), 0, def.hint.as_ptr()).ofx_ok()?;
+        }
+        // The look-sync bookkeeping isn't a user control.
+        if matches!(def.id.to_bytes(), b"look_state" | b"look_shader") {
+            propSetInt(props, kOfxParamPropSecret.as_ptr(), 0, 1).ofx_ok()?;
         }
         if let Some(parent) = &def.parent {
             propSetString(props, kOfxParamPropParent.as_ptr(), 0, parent.as_ptr()).ofx_ok()?;
@@ -509,17 +509,19 @@ unsafe fn action_render(
     let sourceImg = OfxClipImage(sourceImg);
     olog("render: images fetched");
 
-    // The Glitch receiver's clock, the Digital codec's frame counter and the
-    // NTSC noise seed all run from the clip's first frame, as the app's clips
-    // do. The timeline's absolute time (a still an hour into a project is
-    // frame 86400) had the receiver simulate 3,600 s from its warm-up before
-    // it showed anything — ~13 s per re-run, ~49 s with the tuner in the
-    // signal — which was the Edit page's "delay".
-    let clip_time = {
+    // The Glitch receiver's clock, the Digital camera's counter and the
+    // NTSC noise seed all run from the clip's own first frame, as the app's
+    // clips do. Resolve reports the SOURCE clip's frame range (the output
+    // clip's is the whole timeline for a still); a still has no clip clock,
+    // and runs the look's animation on the look's own length instead. The
+    // timeline's absolute time had the receiver simulate 3,600 s from its
+    // warm-up before it showed anything — ~13 s per re-run, ~49 s with the
+    // tuner in the signal — which was the Edit page's "delay".
+    let (still, clip_frames, clip_first) = {
         let range: Option<(f64, f64)> = (|| {
             let get = sh.image_effect_suite.clipGetPropertySet?;
             let mut props: OfxPropertySetHandle = ptr::null_mut();
-            get(outputClip, &mut props).ofx_ok().ok()?;
+            get(sourceClip, &mut props).ofx_ok().ok()?;
             let mut fr = [0.0f64; 2];
             sh.property_suite
                 .propGetDoubleN?(props, kOfxImageEffectPropFrameRange.as_ptr(), 2, fr.as_mut_ptr())
@@ -529,13 +531,19 @@ unsafe fn action_render(
         })();
         match range {
             Some((first, last)) => {
-                let rel = (time - first).max(0.0);
-                olog(&format!("render: clip range [{first}, {last}] -> clip time {rel:.3} (timeline {time})"));
-                rel
+                let frames = ((last - first).round() as i64 + 1).max(1);
+                // A still reports one frame, or Resolve's "forever" sentinel
+                // (the output clip's range can run to millions of frames).
+                let still = frames <= 2 || frames > 1_000_000;
+                olog(&format!(
+                    "render: source clip range [{first}, {last}] = {frames} frames ({})",
+                    if still { "still" } else { "video" }
+                ));
+                (still, frames, first)
             }
             None => {
-                olog("render: no clip frame range; stages run on the timeline time");
-                time
+                olog("render: no clip frame range; treating the source as a still");
+                (true, 1, 0.0)
             }
         }
     };
@@ -693,19 +701,45 @@ unsafe fn action_render(
         shaders_root: params::resolve_shaders(&vals.s("crt_shaders_dir")),
         presets_root: params::resolve_presets(&vals.s("look_presets_dir")),
     };
-    let settings = render::build_settings(&vals, (w as u32, h as u32), clip_time, &ctx).map_err(|e| {
+    let timing = render::timing(&vals, &ctx, still, clip_frames, time, clip_first);
+    let mut settings = render::build_settings(&vals, (w as u32, h as u32), timing.seed as f64, &ctx).map_err(|e| {
         olog(&format!("render: build_settings FAILED: {e}"));
         eprintln!("NTSCRT: {e}");
         OfxStat::kOfxStatFailed
     })?;
+    render::apply_timing(&mut settings, &timing);
+    // The chosen look's animation: its keyframes at this moment land on top
+    // of the values the controls hold (loading a look wrote them there).
+    if !vals.s("look_state").trim().is_empty() {
+        if let Err(e) = render::apply_animation(&mut settings, &vals, &ctx, timing.anim_t) {
+            // A broken look file says the same thing on every frame of the
+            // clip; say it once per session.
+            static ANIM_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ANIM_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                olog(&format!("render: look animation FAILED (said once): {e}"));
+            }
+        }
+    }
     olog("render: settings built");
 
+    // The picture as the chain receives it (the Downscale's size; a line of
+    // One field stands for two rows), and the frame it is drawn into.
+    let picture = match &settings.downscale {
+        Some(s) => (s.width, s.height * s.line_height.max(1)),
+        None => (w as u32, h as u32),
+    };
+    let (frame_w, frame_h) = render::frame_for(picture, (dst_w as u32, dst_h as u32));
     let result = with_engine(|engine| {
         if !same_picture {
             engine.set_source(Image::new(w as u32, h as u32, rgba.clone()));
             *LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Image::new(w as u32, h as u32, rgba));
         }
-        engine.render(&settings, (dst_w as u32, dst_h as u32))
+        // The app's frame renderer, exact and synchronous: the picture comes
+        // out filling the frame — downscaled, then scaled back up with hard
+        // pixels — not small in the middle of black. (Background re-runs
+        // showed stale damage until a scrub forced them to land; the capped
+        // receiver clock keeps the synchronous worst case under a second.)
+        engine.render_export(&settings, (frame_w, frame_h), None)
     })
     .map_err(|e| {
         olog(&format!("render: engine render FAILED: {e:#}"));
@@ -713,8 +747,8 @@ unsafe fn action_render(
         OfxStat::kOfxStatFailed
     })?;
     olog(&format!(
-        "render: engine rendered {}x{}",
-        result.width, result.height
+        "render: engine rendered {}x{} (picture {}x{}, frame {}x{}, output {}x{})",
+        result.width, result.height, picture.0, picture.1, frame_w, frame_h, dst_w, dst_h
     ));
 
     render::write_dest(
@@ -747,6 +781,71 @@ unsafe fn changed_param(inArgs: OfxPropertySetHandle) -> Option<String> {
     }
 }
 
+/// Why the parameter changed (`kOfxPropChangeReason`): a user edit, our own
+/// write back (plugin-edited), or the host moving along the timeline. Empty
+/// when the host doesn't say.
+unsafe fn change_reason(inArgs: OfxPropertySetHandle) -> String {
+    let Some(propGetString) = suites().property_suite.propGetString else {
+        return String::new();
+    };
+    let mut cstr: *mut c_char = ptr::null_mut();
+    if propGetString(inArgs, kOfxPropChangeReason.as_ptr(), 0, &mut cstr).ofx_ok().is_err() || cstr.is_null() {
+        return String::new();
+    }
+    CStr::from_ptr(cstr).to_string_lossy().into_owned()
+}
+
+/// While a sync writes values into the parameters, each write comes back as
+/// an InstanceChanged (plugin-edited) on this thread — a sync must not run
+/// again inside itself. The guard swallows those; its caller re-greys the
+/// controls once, after the burst. A project restore's bursts (also
+/// plugin-edited) arrive outside a sync and are simply ignored there.
+struct Syncing;
+impl Syncing {
+    fn enter() -> Syncing {
+        IN_SYNC.with(|c| c.set(true));
+        Syncing
+    }
+}
+impl Drop for Syncing {
+    fn drop(&mut self) {
+        IN_SYNC.with(|c| c.set(false));
+    }
+}
+thread_local! {
+    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set one integer parameter on an instance.
+unsafe fn set_int_param(instance: OfxImageEffectHandle, id: &str, value: i32) -> OfxResult<()> {
+    let sh = suites();
+    let getParamSet = sh.image_effect_suite.getParamSet.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetHandle = sh.parameter_suite.paramGetHandle.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramSetValue = sh.parameter_suite.paramSetValue.ok_or(OfxStat::kOfxStatFailed)?;
+    let mut param_set: OfxParamSetHandle = ptr::null_mut();
+    getParamSet(instance, &mut param_set).ofx_ok()?;
+    let id = CString::new(id).map_err(|_| OfxStat::kOfxStatFailed)?;
+    let mut param: OfxParamHandle = ptr::null_mut();
+    paramGetHandle(param_set, id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+    paramSetValue(param, value).ofx_ok()
+}
+
+/// Read one integer parameter on an instance (its current value).
+unsafe fn read_int_param(instance: OfxImageEffectHandle, id: &str) -> Result<i32, OfxStatus> {
+    let sh = suites();
+    let getParamSet = sh.image_effect_suite.getParamSet.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetHandle = sh.parameter_suite.paramGetHandle.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetValue = sh.parameter_suite.paramGetValue.ok_or(OfxStat::kOfxStatFailed)?;
+    let mut param_set: OfxParamSetHandle = ptr::null_mut();
+    getParamSet(instance, &mut param_set).ofx_ok()?;
+    let id = CString::new(id).map_err(|_| OfxStat::kOfxStatFailed)?;
+    let mut param: OfxParamHandle = ptr::null_mut();
+    paramGetHandle(param_set, id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+    let mut v: c_int = 0;
+    paramGetValue(param, ptr::addr_of_mut!(v)).ofx_ok()?;
+    Ok(v)
+}
+
 /// The antenna-socket knobs: inert unless the tuner is in the signal ("Needs
 /// RF input", the engine's own words for each of them).
 const ANTENNA_SOCKET: [&str; 5] =
@@ -769,21 +868,128 @@ fn is_gate(name: &str) -> bool {
     ) || params::table().switch_ids.iter().any(|s| s == name)
 }
 
+/// Load the chosen look's values into the controls, when the choice changed.
+/// A look is a starting point (the app's `apply_look`): its settings land in
+/// the parameters — which stay editable — and its keyframes play over them
+/// at render time. `look_state` remembers what the controls hold, so a
+/// project reload doesn't rewrite a tweaked look.
+unsafe fn sync_look(instance: OfxImageEffectHandle) -> OfxResult<()> {
+    let sh = suites();
+    let getParamSet = sh.image_effect_suite.getParamSet.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetHandle = sh.parameter_suite.paramGetHandle.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramGetValue = sh.parameter_suite.paramGetValue.ok_or(OfxStat::kOfxStatFailed)?;
+    let paramSetValue = sh.parameter_suite.paramSetValue.ok_or(OfxStat::kOfxStatFailed)?;
+
+    let mut param_set: OfxParamSetHandle = ptr::null_mut();
+    getParamSet(instance, &mut param_set).ofx_ok()?;
+
+    let read_string = |param_set: OfxParamSetHandle, id: &str| -> Result<String, OfxStatus> {
+        let id = CString::new(id).map_err(|_| OfxStat::kOfxStatFailed)?;
+        let mut param: OfxParamHandle = ptr::null_mut();
+        paramGetHandle(param_set, id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+        let mut cstr: *mut c_char = ptr::null_mut();
+        paramGetValue(param, ptr::addr_of_mut!(cstr)).ofx_ok()?;
+        Ok(if cstr.is_null() { String::new() } else { CStr::from_ptr(cstr).to_string_lossy().into_owned() })
+    };
+    let read_int = |param_set: OfxParamSetHandle, id: &str| -> Result<i32, OfxStatus> {
+        let id = CString::new(id).map_err(|_| OfxStat::kOfxStatFailed)?;
+        let mut param: OfxParamHandle = ptr::null_mut();
+        paramGetHandle(param_set, id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+        let mut v: c_int = 0;
+        paramGetValue(param, ptr::addr_of_mut!(v)).ofx_ok()?;
+        Ok(v)
+    };
+    let write = |param_set: OfxParamSetHandle, id: &str, val: &Val| -> Result<(), OfxStatus> {
+        let def = params::table()
+            .defs
+            .iter()
+            .find(|d| d.id.to_string_lossy() == id)
+            .ok_or(OfxStat::kOfxStatFailed)?;
+        let mut param: OfxParamHandle = ptr::null_mut();
+        paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut()).ofx_ok()?;
+        let status = match (&def.kind, val) {
+            (Kind::Bool { .. }, Val::Bool(b)) => paramSetValue(param, *b as c_int),
+            (Kind::Int { .. } | Kind::Choice { .. }, Val::Int(i)) => paramSetValue(param, *i),
+            (Kind::Double { .. }, Val::Double(d)) => paramSetValue(param, *d),
+            (Kind::String { .. }, Val::Str(s)) => {
+                let c = CString::new(s.replace('\0', " ")).map_err(|_| OfxStat::kOfxStatFailed)?;
+                paramSetValue(param, c.as_ptr())
+            }
+            _ => OfxStat::kOfxStatOK,
+        };
+        status.ofx_ok()
+    };
+
+    let look_file = read_string(param_set, "look_file")?;
+    let builtin = read_int(param_set, "look_builtin")?;
+    let state = read_string(param_set, "look_state")?;
+    let wanted = if !look_file.trim().is_empty() {
+        look_file.clone()
+    } else if builtin > 0 {
+        params::table().look_names.get(builtin as usize - 1).cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if wanted == state {
+        return Ok(());
+    }
+    if wanted.is_empty() {
+        // Detached: the controls keep what they hold; only the animation stops.
+        write(param_set, "look_state", &Val::Str(String::new()))?;
+        olog("look: detached (the controls keep their values)");
+        return Ok(());
+    }
+
+    let presets_dir = read_string(param_set, "look_presets_dir").unwrap_or_default();
+    let shaders_dir = read_string(param_set, "crt_shaders_dir").unwrap_or_default();
+    let ctx = render::FrameContext {
+        fps: 30.0,
+        scale: 1.0,
+        shaders_root: params::resolve_shaders(&shaders_dir),
+        presets_root: params::resolve_presets(&presets_dir),
+    };
+    let mut vals: Vals = HashMap::new();
+    vals.insert("look_file".into(), Val::Str(look_file.clone()));
+    vals.insert("look_builtin".into(), Val::Int(builtin));
+    match render::chosen_look(&vals, &ctx) {
+        Ok(Some(look)) => {
+            let writes = render::look_param_writes(&look, &ctx);
+            for (id, val) in &writes.params {
+                if let Err(e) = write(param_set, id, val) {
+                    olog(&format!("look: {id} <- {val:?} FAILED ({e:?})"));
+                }
+            }
+            // The look's shader values beyond the sixteen sliders ride along
+            // in their own (hidden) parameter.
+            if let Err(e) = write(param_set, "look_shader", &Val::Str(writes.shader_rest)) {
+                olog(&format!("look: look_shader FAILED ({e:?})"));
+            }
+            write(param_set, "look_state", &Val::Str(wanted.clone()))?;
+            olog(&format!("look: {wanted} loaded into the controls (its animation plays over them)"));
+        }
+        Ok(None) => {
+            write(param_set, "look_state", &Val::Str(String::new()))?;
+        }
+        Err(e) => {
+            write(param_set, "look_state", &Val::Str(wanted.clone()))?;
+            olog(&format!("look: {wanted} FAILED to load ({e}); the controls are unchanged"));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a control is usable right now, from the gates' values. Resolve
 /// greys a control whose `kOfxParamPropEnabled` is 0 — the ntsc-rs plugin
-/// does the same for its own stage switches.
+/// does the same for its own stage switches. A chosen look is a starting
+/// point, not a lock: the controls it loaded into stay editable.
 fn control_enabled(id: &str, parent: Option<&str>, vals: &Vals) -> bool {
     let t = params::table();
-    // A chosen look replaces every stage control (build_settings returns it
-    // alone; everything below it is unread).
-    if !vals.s("look_file").trim().is_empty() || vals.i("look_builtin") != 0 {
-        return matches!(id, "look_builtin" | "look_file" | "look_presets_dir");
-    }
-    // The gates themselves, and the always-usable pickers.
+    // The gates themselves, the look controls and the always-usable pickers.
     if matches!(
         id,
-        "look_builtin" | "look_file" | "look_presets_dir" | "ntsc_on" | "dv_on" | "gl_on"
-            | "gl_vcr" | "gl_rf" | "crt_preset" | "crt_custom" | "crt_shaders_dir" | "dv_format"
+        "look_builtin" | "look_file" | "look_presets_dir" | "look_state" | "look_shader"
+            | "ntsc_on" | "dv_on" | "gl_on" | "gl_vcr" | "gl_rf" | "crt_preset" | "crt_custom"
+            | "crt_shaders_dir" | "dv_format"
     ) {
         return true;
     }
@@ -907,6 +1113,8 @@ unsafe extern "C" fn main_entry(
         if let Some(name) = changed_param(inArgs) {
             detail.push_str(&format!(" param={name}"));
         }
+        // Said in full, so one session's log shows what the host sends.
+        detail.push_str(&format!(" reason={}", change_reason(inArgs)));
     }
     olog(&format!("action: {action_name}{detail}"));
 
@@ -921,13 +1129,45 @@ unsafe extern "C" fn main_entry(
     } else if action == kOfxImageEffectActionGetClipPreferences {
         action_get_clip_preferences(outArgs)
     } else if action == kOfxActionInstanceChanged {
-        // The grey-out follows the gate switches; nothing to do for the rest
-        // (a slider drag fires this dozens of times a second).
+        // Our own writes (a look landing in the controls) come back as
+        // instance changes too: synchronous ones are swallowed by the sync's
+        // guard, delayed ones by the host's reason. A host that says nothing
+        // is taken to mean the user: nothing must depend on its saying.
         let changed = changed_param(inArgs).unwrap_or_default();
-        if is_gate(&changed) {
-            match update_enabled_states(effect) {
-                Ok(()) => olog("action: controls re-greyed to the gates"),
-                Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
+        let reason = change_reason(inArgs);
+        let not_ours = reason == kOfxChangePluginEdited.to_string_lossy() || reason == kOfxChangeTime.to_string_lossy();
+        if not_ours && !IN_SYNC.with(|c| c.get()) {
+            if changed == "look_builtin" || changed == "look_file" {
+                let _syncing = Syncing::enter();
+                if let Err(e) = sync_look(effect) {
+                    olog(&format!("action: look sync FAILED ({e:?})"));
+                }
+                match update_enabled_states(effect) {
+                    Ok(()) => olog("action: controls re-greyed after the look"),
+                    Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
+                }
+            } else {
+                if changed == "dv_format" {
+                    // A format sets the carrier width once, as the app's
+                    // picker does: it lands in 'Downscale width', which the
+                    // user can then change freely.
+                    let idx = read_int_param(effect, "dv_format").unwrap_or(0);
+                    if idx > 0 {
+                        if let Some(f) = ntscrt_engine::codec::DigitalFormat::all().get(idx as usize - 1) {
+                            if let Err(e) = set_int_param(effect, "ds_width", f.width as i32) {
+                                olog(&format!("action: ds_width <- {} FAILED ({e:?})", f.width));
+                            } else {
+                                olog(&format!("action: {} sets ds_width={}", f.name, f.width));
+                            }
+                        }
+                    }
+                }
+                if is_gate(&changed) {
+                    match update_enabled_states(effect) {
+                        Ok(()) => olog("action: controls re-greyed to the gates"),
+                        Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
+                    }
+                }
             }
         }
         Ok(())
@@ -939,6 +1179,10 @@ unsafe extern "C" fn main_entry(
         if action == kOfxActionCreateInstance {
             if !render::null_render() {
                 precreate_engine();
+            }
+            let _syncing = Syncing::enter();
+            if let Err(e) = sync_look(effect) {
+                olog(&format!("create-instance: look sync FAILED ({e:?})"));
             }
             if let Err(e) = update_enabled_states(effect) {
                 olog(&format!("create-instance: initial grey-out FAILED ({e:?})"));
