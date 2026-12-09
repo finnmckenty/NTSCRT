@@ -8,6 +8,7 @@
 //! and vice versa.
 
 use std::ffi::CString;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -82,6 +83,80 @@ pub(crate) struct Table {
     /// first. A control is usable only while its whole chain is on — this is
     /// what greys the panels a switch turns off.
     pub ntsc_paths: Vec<(String, Vec<String>)>,
+    /// The built-in CRT presets' own parameters (the app's shader panel),
+    /// built once from the preset files. Empty when no shaders folder was
+    /// found — the sixteen raw slots then serve every preset.
+    pub shader_pool: Vec<PoolEntry>,
+    /// Pool entry's OFX id -> its preset (1-based index into CRT_SHADERS).
+    pub shader_preset_of: HashMap<String, usize>,
+}
+
+/// How a named shader parameter's OFX value maps to the engine's f32.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PoolKind {
+    Bool,
+    Int,
+    Double,
+    /// An OFX choice; the engine's value is `lo + index * step`.
+    Choice { lo: f32, step: f32, count: usize },
+}
+
+/// One named parameter of a built-in CRT preset. The pool is built from the
+/// preset files themselves (the same the engine reads), so the CRT panel can
+/// show each preset's real parameters — named, ranged, captioned — instead
+/// of sixteen raw slots.
+#[derive(Clone, Debug)]
+pub(crate) struct PoolEntry {
+    pub ofx_id: String,
+    /// 1-based index into CRT_SHADERS.
+    pub preset: usize,
+    /// The engine's parameter name (what looks and keyframes store).
+    pub name: String,
+    pub kind: PoolKind,
+    /// The value the control starts at: the app's tweak for this preset
+    /// where it has one, else the preset's own initial value.
+    pub default: f32,
+}
+
+impl PoolEntry {
+    /// The engine's value for this control's current OFX value.
+    pub(crate) fn value_of(&self, vals: &crate::render::Vals) -> f32 {
+        use crate::render::ValsExt;
+        match &self.kind {
+            PoolKind::Bool => vals.b(&self.ofx_id) as i32 as f32,
+            PoolKind::Int => vals.i(&self.ofx_id) as f32,
+            PoolKind::Double => vals.f(&self.ofx_id) as f32,
+            PoolKind::Choice { lo, step, count } => {
+                let i = (vals.i(&self.ofx_id).max(0) as usize).min(count.saturating_sub(1));
+                lo + i as f32 * step
+            }
+        }
+    }
+
+    /// The control's OFX value for an engine value (a look's).
+    pub(crate) fn val_of(&self, v: f32) -> crate::render::Val {
+        match &self.kind {
+            PoolKind::Bool => crate::render::Val::Bool(v >= 0.5),
+            PoolKind::Int => crate::render::Val::Int(v.round() as i32),
+            PoolKind::Double => crate::render::Val::Double(v as f64),
+            PoolKind::Choice { lo, step, count } => {
+                let raw = if *step != 0.0 { (v - lo) / step } else { 0.0 };
+                let i = (raw.round() as i32).clamp(0, *count as i32 - 1);
+                crate::render::Val::Int(i)
+            }
+        }
+    }
+}
+
+impl Table {
+    /// Whether a named shader parameter does anything right now: its own
+    /// gate rule (the app's ParamGates), with conditions read from the
+    /// preset's other parameters' current values.
+    pub(crate) fn shader_gate_open(&self, preset: usize, ofx_id: &str, vals: &crate::render::Vals) -> bool {
+        let Some(entry) = self.shader_pool.iter().find(|e| e.ofx_id == ofx_id) else { return true };
+        let Some(gate) = shader_gate(CRT_SHADERS[preset - 1].0, &entry.name) else { return true };
+        gate.is_open(preset, vals)
+    }
 }
 
 struct Builder {
@@ -226,24 +301,203 @@ pub(crate) fn resolve_presets(param_dir: &str) -> Option<PathBuf> {
 /// A CRT preset's parameter names, for the popup's hint text.
 fn preset_hint() -> String {
     let mut text = String::from(
-        "Shader param 1-16 pass raw values to the chosen preset's parameters by index \
-         (0 leaves the preset's value). Names, in order:\n",
+        "Each built-in preset's own parameters appear as groups under this one, \
+         shown while that preset is chosen (the app's shader panel). 'Shader param \
+         1-16' pass raw values by index and serve custom preset files. Built-in \
+         parameter names, in slot order:\n",
     );
     if let Some(root) = resolve_shaders("") {
         for (id, name, rel) in CRT_SHADERS {
             match ntscrt_engine::preset_parameters(&root.join(rel)) {
-                Ok(params) if !params.is_empty() => {
-                    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-                    text.push_str(&format!("  {name}: {}\n", names.join(", ")));
+                Ok(ps) => {
+                    let names: Vec<&str> = ps.iter().take(16).map(|p| p.name.as_str()).collect();
+                    text.push_str(&format!("\n{name}: {}", names.join(", ")));
                 }
-                _ => text.push_str(&format!("  {name}: (preset didn't load)\n")),
+                Err(e) => text.push_str(&format!("\n{name}: {e}")),
             }
             let _ = id;
         }
     } else {
-        text.push_str("  (set 'Shader presets folder' and reopen the plugin to list them)");
+        text.push_str("\n(set 'Shader presets folder' and reopen the plugin to list them)");
     }
     text
+}
+
+// ---- The CRT presets' own parameters (the app's shader panel) ----
+//
+// The Mac's ShaderPanel presentation rules, ported from the Windows app's
+// shader_panel.rs: what control each parameter becomes, its title (the
+// description's `[...]` legend pulled out), and the ParamGates table (why a
+// control does nothing, and what turns it on).
+
+enum PresentKind {
+    Header,
+    Toggle,
+    Picker,
+    Stepper,
+    Slider,
+}
+
+struct Present {
+    kind: PresentKind,
+    title: String,
+    caption: Option<String>,
+    /// Pickers: the choice values (evenly spaced from the minimum).
+    choices: Vec<f32>,
+    /// Pickers: the choice labels, when the legend names them.
+    labels: Vec<String>,
+}
+
+/// "Curvature Shape [SPHERE, CYLINDER]" → ("Curvature Shape", "SPHERE, CYLINDER").
+fn extract_legend(desc: &str) -> (String, Option<String>) {
+    let (Some(open), Some(close)) = (desc.find('['), desc.find(']')) else { return (desc.to_string(), None) };
+    if close < open {
+        return (desc.to_string(), None);
+    }
+    let legend = &desc[open + 1..close];
+    if legend.trim().is_empty() {
+        return (desc.to_string(), None);
+    }
+    let title = format!("{}{}", &desc[..open], &desc[close + 1..]).replace("  ", " ").trim().to_string();
+    (title, Some(legend.to_string()))
+}
+
+fn present(p: &ntscrt_engine::ShaderParam) -> Present {
+    let empty = Present { kind: PresentKind::Slider, title: String::new(), caption: None, choices: Vec::new(), labels: Vec::new() };
+    let (lo, hi, step) = (p.minimum as f64, p.maximum as f64, p.step as f64);
+    let range = hi - lo;
+    let desc = p.description.trim();
+    if range <= 0.0 {
+        return Present { kind: PresentKind::Header, title: desc.to_string(), ..empty };
+    }
+    let fallback = if desc.is_empty() { p.name.clone() } else { desc.to_string() };
+    if step <= 0.0 {
+        return Present { title: fallback, ..empty };
+    }
+    let (stripped, legend) = extract_legend(desc);
+    let title = if stripped.is_empty() { p.name.clone() } else { stripped };
+    let steps = range / step;
+    let discrete = (steps - steps.round()).abs() < 1e-3;
+    let count = steps.round() as i64 + 1;
+    let int_step = step == step.round() && lo == lo.round() && hi == hi.round();
+    if discrete && (2..=8).contains(&count) {
+        let labels = legend
+            .as_ref()
+            .and_then(|l| {
+                let t: Vec<String> = l.split(',').map(|s| s.trim().to_string()).collect();
+                (t.len() as i64 == count && t.iter().all(|s| !s.is_empty())).then_some(t)
+            })
+            .unwrap_or_default();
+        if count == 2 && lo == 0.0 && hi == 1.0 && int_step && labels.is_empty() {
+            return Present { kind: PresentKind::Toggle, title, caption: legend, ..empty };
+        }
+        let choices: Vec<f32> = (0..count).map(|i| (lo + i as f64 * step) as f32).collect();
+        let caption = if labels.is_empty() { legend } else { None };
+        return Present { kind: PresentKind::Picker, title, caption, choices, labels };
+    }
+    if int_step && discrete && count <= 32 {
+        return Present { kind: PresentKind::Stepper, title, caption: legend, ..empty };
+    }
+    Present { title, caption: legend, ..empty }
+}
+
+fn format_choice(v: f32) -> String {
+    if v == v.round() {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.3}").trim_end_matches('0').to_string()
+    }
+}
+
+/// OFX parameter ids: letters, digits, underscores.
+fn sanitize_param_id(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+enum GateCondition {
+    AtLeast(&'static str, f32),
+    Below(&'static str, f32),
+    Never,
+}
+
+struct ShaderGate {
+    condition: Option<GateCondition>,
+    hint: &'static str,
+}
+
+const fn g(condition: GateCondition, hint: &'static str) -> ShaderGate {
+    ShaderGate { condition: Some(condition), hint }
+}
+const fn info(hint: &'static str) -> ShaderGate {
+    ShaderGate { condition: None, hint }
+}
+
+/// The app's ParamGates table (every rule verified on the Mac with
+/// crt-sweep). A gate only explains when a control does something; its hint
+/// is always shown, its rule greys the control.
+fn shader_gate(preset: &str, name: &str) -> Option<ShaderGate> {
+    use GateCondition::*;
+    let curvature = |n: &str| matches!(n, "warpX" | "warpY" | "cornersize" | "cornersmooth" | "noise_amt");
+    match preset {
+        "glow_gauss" | "glow_lanczos" => {
+            if curvature(name) {
+                Some(g(AtLeast("CURVATURE", 0.5), "Requires Curvature"))
+            } else if matches!(name, "maskDark" | "maskLight") {
+                Some(g(AtLeast("shadowMask", 0.5), "Requires Mask Effect > 0"))
+            } else {
+                None
+            }
+        }
+        "hyllian" => match name {
+            "GLOW_WHITEPOINT" | "GLOW_ROLLOFF" | "GLOW_RADIUS" | "GLOW_STRENGTH" => {
+                Some(g(AtLeast("GLOW_ENABLE", 0.5), "Requires Enable Glow"))
+            }
+            "h_shape" | "h_radius" | "h_cornersize" | "h_cornersmooth" => Some(g(AtLeast("h_curvature", 0.5), "Requires Curvature")),
+            "DISPLAY_RES" => Some(g(AtLeast("PRESET_OPTION", 0.5), "Only used by non-CUSTOM mask presets")),
+            "MASK_STRENGTH" => Some(g(Below("PRESET_OPTION", 0.5), "Overridden unless Mask Preset is CUSTOM")),
+            "MONITOR_SUBPIXELS" => Some(info("Only affects RGB-triad mask layouts")),
+            _ => None,
+        },
+        "royale" => match name {
+            "geom_tilt_angle_x" | "geom_tilt_angle_y" | "geom_view_dist" | "geom_radius" | "aa_cubic_c" => {
+                Some(g(AtLeast("geom_mode_runtime", 0.5), "Requires Geometry Mode ≠ flat"))
+            }
+            "mask_num_triads_desired" => Some(g(AtLeast("mask_specify_num_triads", 0.5), "Requires Specify Number of Triads")),
+            "interlace_detect_toggle" | "interlace_bff" => Some(info("Needs a ≥480-line input")),
+            "interlace_1080i" => Some(info("Needs a 1080-line input")),
+            "aa_subpixel_r_offset_x_runtime" | "aa_subpixel_r_offset_y_runtime" | "aa_gauss_sigma" | "beam_horiz_sigma" => {
+                Some(g(Never, "Static in this shader build"))
+            }
+            _ => None,
+        },
+        "easymode" if name == "MASK_DOT_HEIGHT" => Some(g(AtLeast("MASK_STAGGER", 1.0), "Requires Mask Stagger > 0")),
+        "aperture" if name == "SCANLINE_OFFSET" => Some(info("Only shifts at even output÷input scale factors")),
+        "sim" if name == "animate_artifacts" => Some(info("Visible with Animate on")),
+        _ => None,
+    }
+}
+
+impl ShaderGate {
+    /// Whether the control does anything right now. A condition names another
+    /// parameter of the same preset (its pool control's current value).
+    fn is_open(&self, preset: usize, vals: &crate::render::Vals) -> bool {
+        let Some(condition) = &self.condition else { return true };
+        let sid = CRT_SHADERS[preset - 1].0;
+        let read = |n: &str| -> f32 {
+            let id = format!("sh_{sid}_{}", sanitize_param_id(n));
+            match vals.get(&id) {
+                Some(crate::render::Val::Bool(b)) => *b as i32 as f32,
+                Some(crate::render::Val::Int(i)) => *i as f32,
+                Some(crate::render::Val::Double(d)) => *d as f32,
+                _ => 0.0,
+            }
+        };
+        match condition {
+            GateCondition::AtLeast(n, t) => read(n) >= *t,
+            GateCondition::Below(n, t) => read(n) < *t,
+            GateCondition::Never => false,
+        }
+    }
 }
 
 /// The looks found in a presets folder, sorted, stems only.
@@ -423,6 +677,121 @@ impl Table {
             "Extra shader params as a JSON object {\"param name\": value}, applied after \
              the sliders — the exact way to set a specific parameter.");
 
+        // ---- The presets' own parameters: a static pool built from the
+        // preset files, one group per preset (sections as subgroups), so a
+        // chosen preset's panel shows its real parameters — named, ranged,
+        // captioned, gated — as the app's shader panel does. The raw slots
+        // above serve custom preset files, whose parameters aren't known
+        // here. Hidden (secret) until their preset is chosen.
+        let mut shader_pool: Vec<PoolEntry> = Vec::new();
+        let mut shader_preset_of: HashMap<String, usize> = HashMap::new();
+        if let Some(root) = resolve_shaders("") {
+            for (pi, (sid, sname, rel)) in CRT_SHADERS.iter().enumerate() {
+                let preset = pi + 1;
+                let Ok(params) = ntscrt_engine::preset_parameters(&root.join(rel)) else { continue };
+                let app_defaults = ntscrt_engine::app_shader_defaults(sid);
+                let group_id = format!("sh_{sid}");
+                b.group(&group_id, sname, Some("crt"),
+                    &format!("{sname}'s own parameters, as the app's shader panel shows them. \
+                              Only these are in use (and visible) while this preset is chosen; \
+                              a control that does nothing right now is greyed with the reason."));
+                let mut section: Option<(String, String)> = None;
+                let mut sections = 0usize;
+                let mut comment = String::new();
+                for p in params {
+                    let pres = present(&p);
+                    if matches!(pres.kind, PresentKind::Header) {
+                        let title = p.description.trim();
+                        if title.starts_with("//") {
+                            if !comment.is_empty() {
+                                comment.push(' ');
+                            }
+                            comment.push_str(title);
+                        } else if title.is_empty() {
+                            // An empty header closes the section (the app's rule).
+                            section = None;
+                        } else {
+                            sections += 1;
+                            // The group is created when its first parameter
+                            // arrives, so an empty section never shows.
+                            section = Some((format!("{group_id}_s{sections}"), title.trim_end_matches(':').to_string()));
+                        }
+                        continue;
+                    }
+                    let parent = match &section {
+                        Some((id, title)) => {
+                            if !b.defs.iter().any(|d| d.id.to_string_lossy() == *id) {
+                                b.group(id, title, Some(&group_id), "");
+                            }
+                            id.clone()
+                        }
+                        None => group_id.clone(),
+                    };
+                    // The same parameter can serve several passes of a
+                    // preset: one control for it — a second would fight the
+                    // first (the later push wins at render, at its default).
+                    if shader_pool.iter().any(|e| e.preset == preset && e.name == p.name) {
+                        continue;
+                    }
+                    let ofx_base = format!("sh_{sid}_{}", sanitize_param_id(&p.name));
+                    let mut ofx_id = ofx_base.clone();
+                    let mut n = 2;
+                    while shader_preset_of.contains_key(&ofx_id) {
+                        ofx_id = format!("{ofx_base}_{n}");
+                        n += 1;
+                    }
+                    let default = app_defaults
+                        .iter()
+                        .find(|(dn, _)| dn == &p.name)
+                        .map_or(p.initial, |(_, v)| *v);
+                    let mut hint_parts: Vec<String> = Vec::new();
+                    if let Some(c) = &pres.caption {
+                        if !c.is_empty() {
+                            hint_parts.push(c.clone());
+                        }
+                    }
+                    if !comment.is_empty() {
+                        hint_parts.push(std::mem::take(&mut comment));
+                    }
+                    hint_parts.push(format!("Engine parameter: {}", p.name));
+                    if let Some(gate) = shader_gate(sid, &p.name) {
+                        hint_parts.push(gate.hint.to_string());
+                    }
+                    let hint = hint_parts.join("\n");
+                    let kind = match pres.kind {
+                        PresentKind::Toggle => {
+                            b.bool_(&ofx_id, &pres.title, &parent, default >= 0.5, &hint);
+                            PoolKind::Bool
+                        }
+                        PresentKind::Picker => {
+                            let labels = if pres.labels.is_empty() {
+                                pres.choices.iter().map(|c| format_choice(*c)).collect::<Vec<_>>()
+                            } else {
+                                pres.labels.clone()
+                            };
+                            let idx = pres.choices.iter().position(|c| (c - default).abs() < 1e-4).unwrap_or(0);
+                            b.choice(&ofx_id, &pres.title, &parent, &labels, idx as i32, &hint);
+                            PoolKind::Choice {
+                                lo: *pres.choices.first().unwrap_or(&0.0),
+                                step: pres.choices.get(1).map_or(1.0, |c| c - pres.choices[0]),
+                                count: pres.choices.len(),
+                            }
+                        }
+                        PresentKind::Stepper => {
+                            b.int_(&ofx_id, &pres.title, &parent, default.round() as i32, p.minimum.round() as i32, p.maximum.round() as i32, &hint);
+                            PoolKind::Int
+                        }
+                        _ => {
+                            b.double_(&ofx_id, &pres.title, &parent, default as f64, p.minimum as f64, p.maximum as f64, &hint);
+                            PoolKind::Double
+                        }
+                    };
+                    shader_pool.push(PoolEntry { ofx_id: ofx_id.clone(), preset, name: p.name.clone(), kind, default });
+                    shader_preset_of.insert(ofx_id, preset);
+                }
+            }
+        }
+
         let ntsc_defaults = ntsc_default_values();
         Table {
             glitch_ids: PARAMS.iter().map(|p| p.id).collect(),
@@ -432,6 +801,8 @@ impl Table {
             look_names: looks,
             switch_ids: b.switch_ids,
             ntsc_paths: b.ntsc_paths,
+            shader_pool,
+            shader_preset_of,
         }
     }
 }

@@ -238,30 +238,54 @@ pub(crate) fn look_param_writes(look: &Look, ctx: &FrameContext) -> LookWrites {
     }
     out.push(("crt_preset".into(), Val::Int(preset_idx)));
     out.push(("crt_custom".into(), Val::Str(String::new())));
-    // The slots reset to 0 (the preset's own value), then the look's named
-    // values land in the slots they belong to — the first sixteen of the
-    // preset's parameters. The rest travel as JSON.
+    // The raw slots go back to 0 either way: a built-in preset's values live
+    // in its named controls, a custom preset's in the slots.
     for i in 0..16usize {
         out.push((format!("crt_p{}", i + 1), Val::Double(0.0)));
     }
     if let Some(id) = look.shader_preset.as_ref().filter(|_| preset_idx > 0) {
-        let order: Vec<String> = ctx
-            .shaders_root
-            .as_ref()
-            .and_then(|root| CRT_SHADERS.iter().find(|(sid, _, _)| sid == id).map(|(_, _, rel)| root.join(rel)))
-            .and_then(|path| preset_parameters(&path).ok())
-            .map(|ps| ps.into_iter().map(|p| p.name).collect())
-            .unwrap_or_default();
-        let mut rest: Vec<(&String, &f32)> = Vec::new();
-        for (name, v) in &look.shader_params {
-            match order.iter().position(|n| n == name) {
-                Some(i) if i < 16 => out.push((format!("crt_p{}", i + 1), Val::Double(*v as f64))),
-                _ => rest.push((name, v)),
+        let mut rest: Vec<(String, f32)> = Vec::new();
+        let pool: Vec<&crate::params::PoolEntry> =
+            t.shader_pool.iter().filter(|e| e.preset == preset_idx as usize).collect();
+        if pool.is_empty() {
+            // No pool (shaders weren't found when the surface was built):
+            // the look's values pass through the slots by index, the rest
+            // travel as JSON.
+            let order: Vec<String> = ctx
+                .shaders_root
+                .as_ref()
+                .and_then(|root| CRT_SHADERS.iter().find(|(sid, _, _)| sid == id).map(|(_, _, rel)| root.join(rel)))
+                .and_then(|path| preset_parameters(&path).ok())
+                .map(|ps| ps.into_iter().map(|p| p.name).collect())
+                .unwrap_or_default();
+            for (name, v) in &look.shader_params {
+                match order.iter().position(|n| n == name) {
+                    Some(i) if i < 16 => out.push((format!("crt_p{}", i + 1), Val::Double(*v as f64))),
+                    _ => rest.push((name.clone(), *v)),
+                }
+            }
+        } else {
+            // The named controls carry the look's values; a name the look
+            // doesn't set keeps the control's default (the app's starting
+            // values), and a name this preset has no control for travels in
+            // the JSON.
+            for e in &pool {
+                let v = look
+                    .shader_params
+                    .iter()
+                    .find(|(n, _)| n.as_str() == e.name.as_str())
+                    .map_or(e.default, |(_, v)| *v);
+                out.push((e.ofx_id.clone(), e.val_of(v)));
+            }
+            for (name, v) in &look.shader_params {
+                if !pool.iter().any(|e| e.name == *name) {
+                    rest.push((name.clone(), *v));
+                }
             }
         }
         if !rest.is_empty() {
-            rest.sort_by(|a, b| a.0.cmp(b.0));
-            let map: Map<String, Value> = rest.into_iter().map(|(n, v)| (n.clone(), Value::from(*v as f64))).collect();
+            rest.sort_by(|a, b| a.0.cmp(&b.0));
+            let map: Map<String, Value> = rest.into_iter().map(|(n, v)| (n, Value::from(v as f64))).collect();
             // Tied to the preset it was made with: it applies only while
             // that one is chosen (`named_shader_values`).
             let mut wrap = Map::new();
@@ -474,12 +498,17 @@ pub(crate) fn build_settings(
         if preset_idx > 0 && !custom_used {
             params.extend(ntscrt_engine::app_shader_defaults(CRT_SHADERS[preset_idx - 1].0));
         }
-        for i in 0..16usize {
-            let v = vals.f(&format!("crt_p{}", i + 1));
-            if v != 0.0 {
-                if let Some(sp) = meta.get(i) {
-                    params.retain(|(n, _)| *n != sp.name);
-                    params.push((sp.name.clone(), v as f32));
+        // The raw slots serve custom preset files, whose parameters aren't
+        // known here; a built-in preset's own named parameters carry the
+        // values instead (the pool, below).
+        if custom_used {
+            for i in 0..16usize {
+                let v = vals.f(&format!("crt_p{}", i + 1));
+                if v != 0.0 {
+                    if let Some(sp) = meta.get(i) {
+                        params.retain(|(n, _)| *n != sp.name);
+                        params.push((sp.name.clone(), v as f32));
+                    }
                 }
             }
         }
@@ -495,6 +524,19 @@ pub(crate) fn build_settings(
                     params.retain(|(n, _)| *n != k);
                     params.push((k, f as f32));
                 }
+            }
+        }
+        // The chosen preset's own named parameters, on top of everything:
+        // they are the panel the user actually moves. (A look's values were
+        // written into these same controls when it loaded.)
+        if !custom_used {
+            for e in &crate::params::table().shader_pool {
+                if e.preset != preset_idx {
+                    continue;
+                }
+                let v = e.value_of(vals);
+                params.retain(|(n, _)| *n != e.name);
+                params.push((e.name.clone(), v));
             }
         }
         shader = Some(ShaderSpec { preset, params });
@@ -1124,6 +1166,8 @@ mod tests {
         read.extend(["gl_on".to_string(), "gl_tape_cond".to_string(), "gl_deck_cond".to_string()]);
         read.extend(t.glitch_ids.iter().map(|id| if *id == "vcr" { "gl_vcr".to_string() } else { format!("gl_{id}") }));
         read.extend(["crt_preset".to_string(), "crt_custom".to_string(), "crt_shaders_dir".to_string(), "crt_json".to_string(), "look_shader".to_string()]);
+        // A preset's named parameters: read when their preset is chosen.
+        read.extend(table().shader_pool.iter().map(|e| e.ofx_id.clone()));
         read.extend((1..=16).map(|i| format!("crt_p{i}")));
         read.extend(["ds_width".to_string(), "ds_method".to_string()]);
         read.extend(["crop_ratio".to_string(), "crop_x".to_string(), "crop_y".to_string(), "crop_zoom".to_string()]);
@@ -1307,6 +1351,66 @@ mod tests {
         apply_animation(&mut settings, &vals, &ctx, 0.0).expect("animates");
         let start = snapshot(&settings);
         assert_ne!(mid, start, "the look's animation moves the settings with time");
+    }
+
+    /// The chosen preset's named parameters — its own controls, as the app's
+    /// shader panel — reach the shader by their engine names, a moved slider
+    /// winning over the preset's initial, and a look's value landing in the
+    /// control (the pool's value mapping both ways).
+    #[test]
+    fn named_parameters_reach_the_shader() {
+        // For the record: each preset's pool size.
+        let sizes: Vec<String> = (1..=CRT_SHADERS.len())
+            .map(|pi| {
+                let n = table().shader_pool.iter().filter(|e| e.preset == pi).count();
+                format!("{}={}", CRT_SHADERS[pi - 1].0, n)
+            })
+            .collect();
+        eprintln!("shader pool: {}", sizes.join(" "));
+        let royale: Vec<_> = table().shader_pool.iter().filter(|e| e.preset == 6).collect();
+        if royale.is_empty() {
+            // No shaders folder where the test runs; the pool is optional
+            // (the raw slots serve every preset then).
+            return;
+        }
+        assert!(royale.len() > 10, "royale's pool is built ({})", royale.len());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ctx = FrameContext {
+            fps: 30.0,
+            scale: 1.0,
+            shaders_root: Some(root.join("Vendor/slang-shaders")),
+            presets_root: None,
+        };
+        let mut vals = default_vals();
+        vals.insert("crt_preset".into(), Val::Int(6)); // CRT Royale
+        let settings = build_settings(&vals, (640, 360), 0.0, &ctx).expect("builds");
+        let shader = settings.shader.expect("a preset is chosen");
+        let names: std::collections::HashSet<&String> = shader.params.iter().map(|(n, _)| n).collect();
+        for e in &royale {
+            assert!(names.contains(&e.name), "{} ({}) missing from the shader's params", e.name, e.ofx_id);
+        }
+        // A moved slider wins, at its engine name.
+        let slider = royale.iter().find(|e| matches!(e.kind, crate::params::PoolKind::Double)).expect("a slider");
+        let wanted = slider.default + 1.0;
+        vals.insert(slider.ofx_id.clone(), Val::Double(wanted as f64));
+        let settings = build_settings(&vals, (640, 360), 0.0, &ctx).expect("builds");
+        let got = settings
+            .shader
+            .unwrap()
+            .params
+            .iter()
+            .find(|(n, _)| n == &slider.name)
+            .expect("the slider's parameter")
+            .1;
+        assert!((got - wanted).abs() < 1e-4, "{:?} -> {got}", slider.name);
+        // A picker's index maps back to its engine value.
+        if let Some(pick) = royale.iter().find(|e| matches!(e.kind, crate::params::PoolKind::Choice { count: 2.., .. })) {
+            let crate::params::PoolKind::Choice { lo, step, .. } = &pick.kind else { unreachable!() };
+            vals.insert(pick.ofx_id.clone(), Val::Int(1));
+            let settings = build_settings(&vals, (640, 360), 0.0, &ctx).expect("builds");
+            let got = settings.shader.unwrap().params.iter().find(|(n, _)| n == &pick.name).unwrap().1;
+            assert!((got - (lo + step)).abs() < 1e-4, "{:?} index 1 -> {got}", pick.name);
+        }
     }
 
     /// The Glitch receiver re-simulates to the moment when it can't resume

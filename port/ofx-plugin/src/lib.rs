@@ -247,8 +247,9 @@ unsafe fn define_params(param_set: OfxParamSetHandle) -> OfxResult<()> {
         if !def.hint.is_empty() {
             propSetString(props, kOfxParamPropHint.as_ptr(), 0, def.hint.as_ptr()).ofx_ok()?;
         }
-        // The look-sync bookkeeping isn't a user control.
-        if matches!(def.id.to_bytes(), b"look_state" | b"look_shader") {
+        // The look-sync bookkeeping isn't a user control; a preset's named
+        // parameters stay hidden until their preset is chosen.
+        if matches!(def.id.to_bytes(), b"look_state" | b"look_shader") || def.id.to_bytes().starts_with(b"sh_") {
             propSetInt(props, kOfxParamPropSecret.as_ptr(), 0, 1).ofx_ok()?;
         }
         if let Some(parent) = &def.parent {
@@ -1010,7 +1011,22 @@ fn control_enabled(id: &str, parent: Option<&str>, vals: &Vals) -> bool {
     if id.starts_with("gl_") {
         return vals.b("gl_on");
     }
+    // A preset's own named parameters: only its preset's, and a gate rule
+    // may still turn one off (the app's ParamGates). The others are hidden
+    // (secret) as well — greyed here too, in case a host ignores secret.
+    if let Some(&preset) = t.shader_preset_of.get(id) {
+        let active = vals.i("crt_preset") == preset as i32 && vals.s("crt_custom").trim().is_empty();
+        if !active {
+            return false;
+        }
+        return t.shader_gate_open(preset, id, &vals);
+    }
     if id.starts_with("crt_p") || id == "crt_json" {
+        // The raw slots are a custom preset's controls; a built-in preset
+        // uses its named parameters instead.
+        if vals.i("crt_preset") > 0 && vals.s("crt_custom").trim().is_empty() && id != "crt_json" {
+            return false;
+        }
         return !(vals.i("crt_preset") == 0 && vals.s("crt_custom").trim().is_empty());
     }
     true
@@ -1034,15 +1050,21 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
 
     let mut param_set: OfxParamSetHandle = ptr::null_mut();
     getParamSet(instance, &mut param_set).ofx_ok()?;
+    let t = table();
 
-    // The gates' current values, read once.
+    // The gates' current values, read once. A preset's named parameters are
+    // read too: gate rules (the app's ParamGates) test other parameters of
+    // the same preset.
     let mut vals: Vals = HashMap::new();
-    for def in &table().defs {
+    for def in &t.defs {
         let id = def.id.to_string_lossy().into_owned();
         let gate_kind = match &def.kind {
             Kind::Bool { .. } if is_gate(&id) => "bool",
             Kind::Int { .. } | Kind::Choice { .. } if is_gate(&id) => "int",
             Kind::String { .. } if id == "look_file" || id == "crt_custom" => "string",
+            Kind::Bool { .. } if t.shader_preset_of.contains_key(&id) => "bool",
+            Kind::Int { .. } | Kind::Choice { .. } if t.shader_preset_of.contains_key(&id) => "int",
+            Kind::Double { .. } if t.shader_preset_of.contains_key(&id) => "double",
             _ => continue,
         };
         let mut param: OfxParamHandle = ptr::null_mut();
@@ -1062,6 +1084,11 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
                     paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
                     Val::Int(v)
                 }
+                "double" => {
+                    let mut v: f64 = 0.0;
+                    paramGetValueAtTime(param, 0.0, ptr::addr_of_mut!(v).cast::<c_void>()).ofx_ok()?;
+                    Val::Double(v)
+                }
                 _ => {
                     let mut cstr: *mut c_char = ptr::null_mut();
                     paramGetValue(param, ptr::addr_of_mut!(cstr)).ofx_ok()?;
@@ -1077,7 +1104,7 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
         vals.insert(id, value);
     }
 
-    for def in &table().defs {
+    for def in &t.defs {
         if matches!(def.kind, Kind::Group) {
             continue;
         }
@@ -1094,6 +1121,14 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
         let mut prop_set: OfxPropertySetHandle = ptr::null_mut();
         if paramGetPropertySet(param, &mut prop_set).ofx_ok().is_err() {
             continue;
+        }
+        // A preset's named parameters are also hidden unless their preset is
+        // the chosen one (the raw slots stay: they serve custom presets).
+        if let Some(&preset) = t.shader_preset_of.get(&id) {
+            let active = vals.i("crt_preset") == preset as i32 && vals.s("crt_custom").trim().is_empty();
+            if let Err(e) = propSetInt(prop_set, kOfxParamPropSecret.as_ptr(), 0, (!active) as c_int).ofx_ok() {
+                olog(&format!("hide: {id} FAILED ({e:?})"));
+            }
         }
         // One rejected write doesn't strand the rest of the grey-out.
         if let Err(e) = propSetInt(prop_set, kOfxParamPropEnabled.as_ptr(), 0, enabled as c_int).ofx_ok() {
