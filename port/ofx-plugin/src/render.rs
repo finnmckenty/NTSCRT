@@ -311,14 +311,21 @@ pub(crate) fn look_param_writes(look: &Look, ctx: &FrameContext) -> LookWrites {
 /// JSON') is taken as it is; the loaded look's (what `look_shader` holds)
 /// only while the preset it was made with is `current` — switching presets
 /// must not carry them over to parameters that happen to share a name.
-pub(crate) fn named_shader_values(text: &str, current: Option<&str>) -> Result<Map<String, Value>, String> {
-    let obj: Map<String, Value> =
-        ntscrt_engine::serde_json::from_str(text).map_err(|e| format!("Shader params JSON: {e}"))?;
+/// Text that isn't a JSON object is ignored: a stray paste must not fail
+/// every render.
+pub(crate) fn named_shader_values(text: &str, current: Option<&str>) -> Map<String, Value> {
+    let Ok(obj) = ntscrt_engine::serde_json::from_str::<Map<String, Value>>(text) else {
+        return Map::new();
+    };
     let Some(wrapped) = obj.get("look_params").and_then(Value::as_object) else {
-        return Ok(obj);
+        return obj;
     };
     let same_preset = obj.get("look_preset").and_then(Value::as_str).zip(current).is_some_and(|(w, c)| w == c);
-    Ok(if same_preset { wrapped.clone() } else { Map::new() })
+    if same_preset {
+        wrapped.clone()
+    } else {
+        Map::new()
+    }
 }
 
 /// Where the picture sits in the output frame: the output's own size when
@@ -519,7 +526,7 @@ pub(crate) fn build_settings(
             if text.trim().is_empty() {
                 continue;
             }
-            for (k, v) in named_shader_values(&text, current)? {
+            for (k, v) in named_shader_values(&text, current) {
                 if let Some(f) = v.as_f64() {
                     params.retain(|(n, _)| *n != k);
                     params.push((k, f as f32));

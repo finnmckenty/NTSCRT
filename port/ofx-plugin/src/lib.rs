@@ -22,7 +22,7 @@ use std::{
 };
 
 use bindings::*;
-use ntscrt_engine::{backend_name, Engine, Image};
+use ntscrt_engine::{backend_name, Engine, Image, CRT_SHADERS};
 use params::{table, Kind, StringMode};
 use render::{Components, Depth, Val, Vals, ValsExt};
 
@@ -247,10 +247,17 @@ unsafe fn define_params(param_set: OfxParamSetHandle) -> OfxResult<()> {
         if !def.hint.is_empty() {
             propSetString(props, kOfxParamPropHint.as_ptr(), 0, def.hint.as_ptr()).ofx_ok()?;
         }
-        // The look-sync bookkeeping isn't a user control; a preset's named
-        // parameters stay hidden until their preset is chosen.
-        if matches!(def.id.to_bytes(), b"look_state" | b"look_shader") || def.id.to_bytes().starts_with(b"sh_") {
+        // The look-sync bookkeeping isn't a user control. The presets'
+        // parameter groups are defined VISIBLE: a host builds its panel once
+        // from the description and need not re-read the secret flag later
+        // (Resolve doesn't), so nothing the user needs may depend on hiding
+        // it afterwards. They start closed instead, and open as a preset is
+        // chosen.
+        if matches!(def.id.to_bytes(), b"look_state" | b"look_shader") {
             propSetInt(props, kOfxParamPropSecret.as_ptr(), 0, 1).ofx_ok()?;
+        }
+        if matches!(def.kind, Kind::Group) && params::table().shader_group_of(&def.id.to_string_lossy()).is_some() {
+            propSetInt(props, kOfxParamPropGroupOpen.as_ptr(), 0, 0).ofx_ok()?;
         }
         if let Some(parent) = &def.parent {
             propSetString(props, kOfxParamPropParent.as_ptr(), 0, parent.as_ptr()).ofx_ok()?;
@@ -853,7 +860,8 @@ const ANTENNA_SOCKET: [&str; 5] =
     ["gl_rf_crawl", "gl_rf_color", "gl_rf_smear", "gl_rf_soft", "gl_rf_offset"];
 
 /// The switches whose value changes what other controls may do. Moving one
-/// re-applies the grey-out; moving anything else doesn't have to.
+/// re-applies the grey-out; moving anything else doesn't have to. A preset's
+/// gate sources count too ("Requires Curvature" follows Curvature).
 fn is_gate(name: &str) -> bool {
     matches!(
         name,
@@ -867,6 +875,7 @@ fn is_gate(name: &str) -> bool {
             | "crt_preset"
             | "crt_custom"
     ) || params::table().switch_ids.iter().any(|s| s == name)
+        || params::table().shader_gate_sources.contains(name)
 }
 
 /// Load the chosen look's values into the controls, when the choice changed.
@@ -1011,23 +1020,18 @@ fn control_enabled(id: &str, parent: Option<&str>, vals: &Vals) -> bool {
     if id.starts_with("gl_") {
         return vals.b("gl_on");
     }
-    // A preset's own named parameters: only its preset's, and a gate rule
-    // may still turn one off (the app's ParamGates). The others are hidden
-    // (secret) as well — greyed here too, in case a host ignores secret.
-    if let Some(&preset) = t.shader_preset_of.get(id) {
-        let active = vals.i("crt_preset") == preset as i32 && vals.s("crt_custom").trim().is_empty();
-        if !active {
-            return false;
-        }
-        return t.shader_gate_open(preset, id, &vals);
+    // A preset's own named parameters: in use while that preset is the
+    // shader, and then a gate rule may still turn one off (the app's
+    // ParamGates). Other presets' are greyed — and hidden, where the host
+    // re-reads the secret flag.
+    if let Some(entry) = t.shader_pool.iter().find(|e| e.ofx_id == id) {
+        return t.shader_preset_active(entry.preset, vals) && t.shader_gate_open(entry, vals);
     }
-    if id.starts_with("crt_p") || id == "crt_json" {
-        // The raw slots are a custom preset's controls; a built-in preset
-        // uses its named parameters instead.
-        if vals.i("crt_preset") > 0 && vals.s("crt_custom").trim().is_empty() && id != "crt_json" {
-            return false;
-        }
-        return !(vals.i("crt_preset") == 0 && vals.s("crt_custom").trim().is_empty());
+    if id.starts_with("crt_p") || id == "crt_json" || id == "crt_raw" {
+        // The raw slots are a custom preset file's controls; a built-in
+        // preset uses its own named group instead.
+        let (chosen, custom) = params::Table::crt_choice(vals);
+        return chosen == 0 && custom;
     }
     true
 }
@@ -1104,13 +1108,27 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
         vals.insert(id, value);
     }
 
+    // Three things per control, all best-effort: grey-out (every host does
+    // this live), and — for hosts that re-read them, Resolve so far not
+    // among them — hidden/shown and the open/closed state of a preset's
+    // group. Nothing the user needs depends on the last two: the panel is
+    // built once from the description with every preset's group in it.
+    let mut enabled_now = 0usize;
+    let mut greyed_now = 0usize;
     for def in &t.defs {
-        if matches!(def.kind, Kind::Group) {
-            continue;
-        }
         let id = def.id.to_string_lossy().into_owned();
-        let parent = def.parent.as_deref().and_then(|p| p.to_str().ok());
-        let enabled = control_enabled(&id, parent, &vals);
+        let group_preset = if matches!(def.kind, Kind::Group) { t.shader_group_of(&id) } else { None };
+        let pool_entry = t.shader_pool.iter().find(|e| e.ofx_id == id);
+        // (hidden, open): a preset's group and controls follow whether it
+        // is the shader in use.
+        let (hidden, open) = if let Some(preset) = group_preset {
+            let active = t.shader_preset_active(preset, &vals);
+            (Some(!active), Some(active))
+        } else if let Some(entry) = pool_entry {
+            (Some(!t.shader_preset_active(entry.preset, &vals)), None)
+        } else {
+            (None, None)
+        };
         let mut param: OfxParamHandle = ptr::null_mut();
         if paramGetHandle(param_set, def.id.as_ptr(), &mut param, ptr::null_mut())
             .ofx_ok()
@@ -1122,18 +1140,47 @@ unsafe fn update_enabled_states(instance: OfxImageEffectHandle) -> OfxResult<()>
         if paramGetPropertySet(param, &mut prop_set).ofx_ok().is_err() {
             continue;
         }
-        // A preset's named parameters are also hidden unless their preset is
-        // the chosen one (the raw slots stay: they serve custom presets).
-        if let Some(&preset) = t.shader_preset_of.get(&id) {
-            let active = vals.i("crt_preset") == preset as i32 && vals.s("crt_custom").trim().is_empty();
-            if let Err(e) = propSetInt(prop_set, kOfxParamPropSecret.as_ptr(), 0, (!active) as c_int).ofx_ok() {
+        if let Some(hidden) = hidden {
+            if let Err(e) = propSetInt(prop_set, kOfxParamPropSecret.as_ptr(), 0, hidden as c_int).ofx_ok() {
                 olog(&format!("hide: {id} FAILED ({e:?})"));
             }
         }
+        if let Some(open) = open {
+            if let Err(e) = propSetInt(prop_set, kOfxParamPropGroupOpen.as_ptr(), 0, open as c_int).ofx_ok() {
+                olog(&format!("open: {id} FAILED ({e:?})"));
+            }
+        }
+        if group_preset.is_some() {
+            continue;
+        }
+        let parent = def.parent.as_deref().and_then(|p| p.to_str().ok());
+        let enabled = control_enabled(&id, parent, &vals);
         // One rejected write doesn't strand the rest of the grey-out.
         if let Err(e) = propSetInt(prop_set, kOfxParamPropEnabled.as_ptr(), 0, enabled as c_int).ofx_ok() {
             olog(&format!("grey-out: {id} <- {enabled} FAILED ({e:?})"));
+        } else if pool_entry.is_some() {
+            if enabled {
+                enabled_now += 1;
+            } else {
+                greyed_now += 1;
+            }
         }
+    }
+    // Said when the shader in use changes, not on every switch.
+    let in_use = params::Table::crt_choice(&vals);
+    static LAST_CRT: Mutex<Option<(usize, bool)>> = Mutex::new(None);
+    let mut last = LAST_CRT.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != Some(in_use) {
+        *last = Some(in_use);
+        let name = match in_use {
+            (_, true) => "a custom preset file (raw slots)".to_string(),
+            (0, false) => "none".to_string(),
+            (i, false) => CRT_SHADERS[i - 1].1.to_string(),
+        };
+        olog(&format!(
+            "crt: shader in use: {name} — {enabled_now} of its controls enabled, {greyed_now} greyed (inst=0x{:x})",
+            instance as usize
+        ));
     }
     Ok(())
 }

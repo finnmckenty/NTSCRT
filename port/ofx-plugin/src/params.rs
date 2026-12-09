@@ -89,6 +89,58 @@ pub(crate) struct Table {
     pub shader_pool: Vec<PoolEntry>,
     /// Pool entry's OFX id -> its preset (1-based index into CRT_SHADERS).
     pub shader_preset_of: HashMap<String, usize>,
+    /// The presets' group ids and their sections' (id, 1-based preset):
+    /// shown and opened together with the preset's parameters.
+    pub shader_groups: Vec<(String, usize)>,
+    /// Pool controls that a gate rule tests ("Requires Curvature" makes
+    /// Curvature one): moving one re-greys its preset's dependants.
+    pub shader_gate_sources: std::collections::HashSet<String>,
+}
+
+impl Table {
+    /// Which CRT shader is in use: the built-in preset's 1-based index (0
+    /// for none) and whether it is a custom preset file (which wins).
+    pub(crate) fn crt_choice(vals: &crate::render::Vals) -> (usize, bool) {
+        use crate::render::ValsExt;
+        let custom = !vals.s("crt_custom").trim().is_empty();
+        ((if custom { 0 } else { vals.i("crt_preset").max(0) as usize }), custom)
+    }
+
+    /// Whether a named shader parameter does anything right now: its gate
+    /// rule (the app's ParamGates), conditions read from the preset's other
+    /// parameters' current values.
+    pub(crate) fn shader_gate_open(&self, entry: &PoolEntry, vals: &crate::render::Vals) -> bool {
+        let sid = CRT_SHADERS[entry.preset - 1].0;
+        let value_of = |name: &str| -> f32 {
+            self.shader_pool
+                .iter()
+                .find(|e| e.preset == entry.preset && e.name == name)
+                .map_or(0.0, |e| e.value_of(vals))
+        };
+        // Hyllian marks preset-overridden parameters with a leading "*".
+        if entry.star_gated && value_of("PRESET_OPTION") >= 0.5 {
+            return false;
+        }
+        match shader_gate(sid, &entry.name).and_then(|g| g.condition) {
+            None => true,
+            Some(GateCondition::AtLeast(n, t)) => value_of(n) >= t,
+            Some(GateCondition::Below(n, t)) => value_of(n) < t,
+            Some(GateCondition::Never) => false,
+        }
+    }
+
+    /// The preset (1-based) a parameter group id belongs to: a preset's own
+    /// group or one of its sections.
+    pub(crate) fn shader_group_of(&self, group_id: &str) -> Option<usize> {
+        self.shader_groups.iter().find(|(id, _)| id == group_id).map(|(_, p)| *p)
+    }
+
+    /// Whether a built-in preset is the shader in use (a custom preset file
+    /// takes its place): its groups and controls are the live ones.
+    pub(crate) fn shader_preset_active(&self, preset: usize, vals: &crate::render::Vals) -> bool {
+        let (chosen, custom) = Table::crt_choice(vals);
+        !custom && chosen == preset
+    }
 }
 
 /// How a named shader parameter's OFX value maps to the engine's f32.
@@ -116,6 +168,9 @@ pub(crate) struct PoolEntry {
     /// The value the control starts at: the app's tweak for this preset
     /// where it has one, else the preset's own initial value.
     pub default: f32,
+    /// Hyllian marks the parameters its mask presets override with a
+    /// leading "*" in the description: inert unless Mask Preset is CUSTOM.
+    pub star_gated: bool,
 }
 
 impl PoolEntry {
@@ -145,17 +200,6 @@ impl PoolEntry {
                 crate::render::Val::Int(i)
             }
         }
-    }
-}
-
-impl Table {
-    /// Whether a named shader parameter does anything right now: its own
-    /// gate rule (the app's ParamGates), with conditions read from the
-    /// preset's other parameters' current values.
-    pub(crate) fn shader_gate_open(&self, preset: usize, ofx_id: &str, vals: &crate::render::Vals) -> bool {
-        let Some(entry) = self.shader_pool.iter().find(|e| e.ofx_id == ofx_id) else { return true };
-        let Some(gate) = shader_gate(CRT_SHADERS[preset - 1].0, &entry.name) else { return true };
-        gate.is_open(preset, vals)
     }
 }
 
@@ -477,29 +521,6 @@ fn shader_gate(preset: &str, name: &str) -> Option<ShaderGate> {
     }
 }
 
-impl ShaderGate {
-    /// Whether the control does anything right now. A condition names another
-    /// parameter of the same preset (its pool control's current value).
-    fn is_open(&self, preset: usize, vals: &crate::render::Vals) -> bool {
-        let Some(condition) = &self.condition else { return true };
-        let sid = CRT_SHADERS[preset - 1].0;
-        let read = |n: &str| -> f32 {
-            let id = format!("sh_{sid}_{}", sanitize_param_id(n));
-            match vals.get(&id) {
-                Some(crate::render::Val::Bool(b)) => *b as i32 as f32,
-                Some(crate::render::Val::Int(i)) => *i as f32,
-                Some(crate::render::Val::Double(d)) => *d as f32,
-                _ => 0.0,
-            }
-        };
-        match condition {
-            GateCondition::AtLeast(n, t) => read(n) >= *t,
-            GateCondition::Below(n, t) => read(n) < *t,
-            GateCondition::Never => false,
-        }
-    }
-}
-
 /// The looks found in a presets folder, sorted, stems only.
 fn looks_in(dir: Option<&Path>) -> Vec<String> {
     let Some(dir) = dir else { return Vec::new() };
@@ -667,24 +688,20 @@ impl Table {
             "NTSCRT's shaders folder (with crt/, include/, blurs/ inside). Empty searches \
              the plugin's bundle, NTSCRT_SHADERS, then the standard install.");
         b.string_("crt_custom", "Custom preset file", "crt", StringMode::FilePath,
-            "A .slangp preset file of your own; overrides the Preset popup.");
-        for i in 0..16usize {
-            b.double_(&format!("crt_p{}", i + 1), &format!("Shader param {}", i + 1), "crt",
-                0.0, -1_000_000.0, 1_000_000.0, "0 leaves the preset's value; anything else is \
-                passed to the chosen preset's parameter of this index.");
-        }
-        b.string_("crt_json", "Shader params JSON", "crt", StringMode::Single,
-            "Extra shader params as a JSON object {\"param name\": value}, applied after \
-             the sliders — the exact way to set a specific parameter.");
+            "A .slangp preset file of your own; overrides the Preset popup (its parameters \
+             are then set with 'Raw shader params' below).");
 
         // ---- The presets' own parameters: a static pool built from the
-        // preset files, one group per preset (sections as subgroups), so a
-        // chosen preset's panel shows its real parameters — named, ranged,
-        // captioned, gated — as the app's shader panel does. The raw slots
-        // above serve custom preset files, whose parameters aren't known
-        // here. Hidden (secret) until their preset is chosen.
+        // preset files, one group per preset (sections as subgroups), so the
+        // CRT panel shows each preset's real parameters — named, ranged,
+        // captioned, gated — as the app's shader panel does. A host builds
+        // its panel once, when the effect is described (the OFX 'secret'
+        // flag is a definition-time property), so every preset's group is
+        // in it: closed to start with, and the chosen preset's is the one
+        // in use — hosts that do re-read the flag live hide the rest.
         let mut shader_pool: Vec<PoolEntry> = Vec::new();
         let mut shader_preset_of: HashMap<String, usize> = HashMap::new();
+        let mut shader_groups: Vec<(String, usize)> = Vec::new();
         if let Some(root) = resolve_shaders("") {
             for (pi, (sid, sname, rel)) in CRT_SHADERS.iter().enumerate() {
                 let preset = pi + 1;
@@ -693,8 +710,9 @@ impl Table {
                 let group_id = format!("sh_{sid}");
                 b.group(&group_id, sname, Some("crt"),
                     &format!("{sname}'s own parameters, as the app's shader panel shows them. \
-                              Only these are in use (and visible) while this preset is chosen; \
-                              a control that does nothing right now is greyed with the reason."));
+                              In use while this preset is chosen (open the group); a control \
+                              that does nothing right now is greyed with the reason."));
+                shader_groups.push((group_id.clone(), preset));
                 let mut section: Option<(String, String)> = None;
                 let mut sections = 0usize;
                 let mut comment = String::new();
@@ -722,6 +740,7 @@ impl Table {
                         Some((id, title)) => {
                             if !b.defs.iter().any(|d| d.id.to_string_lossy() == *id) {
                                 b.group(id, title, Some(&group_id), "");
+                                shader_groups.push((id.clone(), preset));
                             }
                             id.clone()
                         }
@@ -744,6 +763,7 @@ impl Table {
                         .iter()
                         .find(|(dn, _)| dn == &p.name)
                         .map_or(p.initial, |(_, v)| *v);
+                    let star_gated = *sid == "hyllian" && p.description.trim().starts_with('*');
                     let mut hint_parts: Vec<String> = Vec::new();
                     if let Some(c) = &pres.caption {
                         if !c.is_empty() {
@@ -756,6 +776,9 @@ impl Table {
                     hint_parts.push(format!("Engine parameter: {}", p.name));
                     if let Some(gate) = shader_gate(sid, &p.name) {
                         hint_parts.push(gate.hint.to_string());
+                    }
+                    if star_gated {
+                        hint_parts.push("Overridden unless Mask Preset is CUSTOM".to_string());
                     }
                     let hint = hint_parts.join("\n");
                     let kind = match pres.kind {
@@ -786,11 +809,42 @@ impl Table {
                             PoolKind::Double
                         }
                     };
-                    shader_pool.push(PoolEntry { ofx_id: ofx_id.clone(), preset, name: p.name.clone(), kind, default });
+                    shader_pool.push(PoolEntry { ofx_id: ofx_id.clone(), preset, name: p.name.clone(), kind, default, star_gated });
                     shader_preset_of.insert(ofx_id, preset);
                 }
             }
         }
+        // The controls whose value a gate rule tests.
+        let mut shader_gate_sources: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for e in &shader_pool {
+            if let Some(gate) = shader_gate(CRT_SHADERS[e.preset - 1].0, &e.name) {
+                let tested = match &gate.condition {
+                    Some(GateCondition::AtLeast(n, _)) | Some(GateCondition::Below(n, _)) => Some(*n),
+                    _ => None,
+                };
+                if let Some(n) = tested {
+                    if let Some(src) = shader_pool.iter().find(|s| s.preset == e.preset && s.name == n) {
+                        shader_gate_sources.insert(src.ofx_id.clone());
+                    }
+                }
+            }
+        }
+
+        // ---- Raw slots: a custom preset file's parameters by index. Its
+        // parameters aren't known when this surface is built, so they keep
+        // the numbered slots (0 leaves the preset's own value).
+        b.group("crt_raw", "Raw shader params (custom preset files)", Some("crt"),
+            "For a custom preset file: slot n passes a value to that preset's nth parameter \
+             (0 leaves the preset's own), and the JSON sets them by name. A built-in preset \
+             uses its own named group above instead, so these are off while one is chosen.");
+        for i in 0..16usize {
+            b.double_(&format!("crt_p{}", i + 1), &format!("Shader param {}", i + 1), "crt_raw",
+                0.0, -1_000_000.0, 1_000_000.0, "0 leaves the preset's value; anything else is \
+                passed to the chosen custom preset's parameter of this index.");
+        }
+        b.string_("crt_json", "Shader params JSON", "crt_raw", StringMode::Single,
+            "Extra shader params as a JSON object {\"param name\": value}, applied after the \
+             slots. Ignored when it isn't a JSON object.");
 
         let ntsc_defaults = ntsc_default_values();
         Table {
@@ -803,6 +857,8 @@ impl Table {
             ntsc_paths: b.ntsc_paths,
             shader_pool,
             shader_preset_of,
+            shader_groups,
+            shader_gate_sources,
         }
     }
 }
