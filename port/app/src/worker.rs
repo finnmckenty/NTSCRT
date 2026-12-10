@@ -48,6 +48,9 @@ pub enum Request {
 
 pub enum Event {
     Adapter(String),
+    /// No graphics adapter here can run the effects: what each one found
+    /// did instead. The render thread has ended; nothing will be drawn.
+    NoDevice(Vec<String>),
     /// The render thread failed (a panic, in the graphics driver's hands as
     /// a rule). Not `fatal`: it has started again with a new engine, and
     /// wants the picture and the last request sent again. `fatal`: it has
@@ -168,7 +171,10 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         Ok(e) => e,
         Err(e) => {
             crate::crash::log(&format!("no graphics device: {e:#}"));
-            send(Event::Adapter(format!("No graphics device: {e}")));
+            // (The engine's list, one adapter to an entry: "… Found: a; b".)
+            let text = format!("{e}");
+            let found: Vec<String> = text.split_once("Found: ").map(|(_, list)| list.split("; ").filter(|f| *f != "none").map(str::to_string).collect()).unwrap_or_default();
+            send(Event::NoDevice(found));
             return Outcome::Done;
         }
     };
@@ -191,6 +197,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         format!("{} ({:?}) — software rendering, slow: this PC's graphics driver can't run the effects", a.name, a.backend)
     } else {
         format!("{} ({:?})", a.name, a.backend)
+    };
+    // (A driver that reads pictures back too bright, put right by the
+    // engine: said, because nothing here could try it on such a driver.)
+    let adapter = if engine.corrects_readback() {
+        crate::crash::log("this graphics driver reads pictures back sRGB-encoded; the engine decodes them (Engine::self_test)");
+        format!("{adapter} — old driver: its colors are corrected")
+    } else {
+        adapter
     };
     crate::crash::note("gpu", format!("{} ({:?}, {:?}, driver {} {})", a.name, a.backend, a.device_type, a.driver, a.driver_info));
     send(Event::Adapter(adapter));
