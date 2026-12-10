@@ -1,6 +1,6 @@
 # NTSCRT for Windows. The Mac app doesn't use anything here.
 [workspace]
-members = ["engine", "media", "codec", "spike", "app", "ae-glitch"]
+members = ["engine", "media", "codec", "spike", "app", "ae-glitch", "ofx-plugin"]
 # librashader (port/fetch-librashader.sh) is its own workspace.
 exclude = ["vendor"]
 resolver = "2"
