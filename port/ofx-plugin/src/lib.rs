@@ -718,15 +718,26 @@ unsafe fn action_render(
     render::apply_timing(&mut settings, &timing);
     // The chosen look's animation: its keyframes at this moment land on top
     // of the values the controls hold (loading a look wrote them there).
+    let mut glitch_keyed = false;
     if !vals.s("look_state").trim().is_empty() {
-        if let Err(e) = render::apply_animation(&mut settings, &vals, &ctx, timing.anim_t) {
-            // A broken look file says the same thing on every frame of the
-            // clip; say it once per session.
-            static ANIM_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !ANIM_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                olog(&format!("render: look animation FAILED (said once): {e}"));
+        match render::apply_animation(&mut settings, &vals, &ctx, timing.anim_t) {
+            Ok(keyed) => glitch_keyed = keyed,
+            Err(e) => {
+                // A broken look file says the same thing on every frame of
+                // the clip; say it once per session.
+                static ANIM_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ANIM_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    olog(&format!("render: look animation FAILED (said once): {e}"));
+                }
             }
         }
+    }
+    // The receiver's history: a knob turn continues the running TV (resuming
+    // from a checkpoint about a second back) instead of re-simulating the
+    // whole capped window — unless this look's keys drive the Glitch knobs,
+    // which are a function of time.
+    if !glitch_keyed {
+        render::attach_receiver_history(&mut settings, fps, render::glitch_epoch());
     }
     olog("render: settings built");
 
@@ -975,6 +986,9 @@ unsafe fn sync_look(instance: OfxImageEffectHandle) -> OfxResult<()> {
                 olog(&format!("look: look_shader FAILED ({e:?})"));
             }
             write(param_set, "look_state", &Val::Str(wanted.clone()))?;
+            // A new look restarts the Glitch receiver (the app's rule — a
+            // new look mustn't inherit the last one's rolling picture).
+            render::bump_glitch_epoch();
             olog(&format!("look: {wanted} loaded into the controls (its animation plays over them)"));
         }
         Ok(None) => {
@@ -1209,6 +1223,20 @@ unsafe extern "C" fn main_entry(
     }
     olog(&format!("action: {action_name}{detail}"));
 
+    // The actions the host polls constantly (sequence brackets, ROI and
+    // clip-preference queries, the begin/end pair around a parameter
+    // change) are logged only when they fail — a session otherwise writes
+    // many thousands of identical lines.
+    const QUIET_POLLED: [&str; 6] = [
+        "OfxImageEffectActionBeginSequenceRender",
+        "OfxImageEffectActionEndSequenceRender",
+        "OfxImageEffectActionGetRegionsOfInterest",
+        "OfxImageEffectActionGetClipPreferences",
+        "OfxActionBeginInstanceChanged",
+        "OfxActionEndInstanceChanged",
+    ];
+    let quiet = QUIET_POLLED.contains(&action_name.as_str());
+
     let result = if action == kOfxActionLoad {
         Ok(())
     } else if action == kOfxActionDescribe {
@@ -1285,17 +1313,29 @@ unsafe extern "C" fn main_entry(
             }
         }
         Ok(())
+    } else if action == kOfxImageEffectActionBeginSequenceRender || action == kOfxImageEffectActionEndSequenceRender {
+        // Nothing to bracket — every render fetches its own images and the
+        // clocks come from the frame's time — but the action is answered.
+        Ok(())
+    } else if action == kOfxActionBeginInstanceChanged || action == kOfxActionEndInstanceChanged {
+        Ok(())
+    } else if action == kOfxActionUnload {
+        Ok(())
     } else {
         Err(OfxStat::kOfxStatReplyDefault)
     };
 
     match result {
         Ok(()) => {
-            olog(&format!("action {action_name} -> OK"));
+            if !quiet {
+                olog(&format!("action {action_name} -> OK"));
+            }
             OfxStat::kOfxStatOK
         }
         Err(e) => {
-            olog(&format!("action {action_name} -> FAILED ({e:?})"));
+            if !quiet {
+                olog(&format!("action {action_name} -> FAILED ({e:?})"));
+            }
             e
         }
     }

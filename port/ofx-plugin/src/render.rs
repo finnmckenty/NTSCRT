@@ -651,6 +651,40 @@ fn still_length(vals: &Vals, ctx: &FrameContext) -> (usize, f64) {
 /// worst case; a wrap is once a minute, hidden in the damage.
 pub(crate) const RECEIVER_WINDOW: f64 = 60.0;
 
+/// Bumped when a look loads: the receiver restarts for a new look (the
+/// app's rule — a new look mustn't inherit the last one's rolling picture),
+/// but a knob turn or a scrub must not reset it. The history's id carries
+/// this, so the stage's checkpoints survive everything else.
+static GLITCH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn glitch_epoch() -> u64 {
+    GLITCH_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn bump_glitch_epoch() {
+    GLITCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Give the Glitch receiver its history: the controls are the settings
+/// function (a knob turn continues the running TV instead of rewinding it —
+/// the checkpoints then resume about a second back, measured ~35 ms per
+/// simulated second at 720p against a full window's ~2 s), keyed by the
+/// look epoch. A look whose keys animate the glitch knobs keeps
+/// `history: None` — its settings are a function of time the engine would
+/// have to re-derive for each moment, and the capped clock bounds that.
+pub(crate) fn attach_receiver_history(s: &mut Settings, fps: f64, epoch: u64) {
+    let Some(g) = s.glitch.as_mut() else { return };
+    if g.history.is_some() {
+        return;
+    }
+    let snapshot = g.settings.clone();
+    g.history = Some(ntscrt_engine::glitch::GlitchHistory {
+        frame_duration: 1.0 / fps.max(1.0),
+        id: epoch,
+        settings_at: std::sync::Arc::new(move |_| snapshot.clone()),
+    });
+}
+
 pub(crate) fn timing(
     vals: &Vals,
     ctx: &FrameContext,
@@ -698,11 +732,13 @@ pub(crate) fn apply_timing(s: &mut Settings, t: &Timing) {
 
 /// Lay the chosen look's animation over the settings: its keyframes at `t`
 /// (0…1) land on top of the values the controls hold — only what a key
-/// names moves, exactly as the app's timeline does.
-pub(crate) fn apply_animation(s: &mut Settings, vals: &Vals, ctx: &FrameContext, t: f64) -> Result<(), String> {
-    let Some(look) = chosen_look(vals, ctx)? else { return Ok(()) };
+/// names moves, exactly as the app's timeline does. Returns whether the
+/// look's keys animate the Glitch knobs (they are a function of time, so
+/// the receiver's history must stay off).
+pub(crate) fn apply_animation(s: &mut Settings, vals: &Vals, ctx: &FrameContext, t: f64) -> Result<bool, String> {
+    let Some(look) = chosen_look(vals, ctx)? else { return Ok(false) };
     if look.keys.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut meta = HashMap::new();
     if let (Some(root), Some(id)) = (&ctx.shaders_root, &look.shader_preset) {
@@ -715,7 +751,7 @@ pub(crate) fn apply_animation(s: &mut Settings, vals: &Vals, ctx: &FrameContext,
         }
     }
     let Some(ev) = Evaluator::new(&look.keys, meta, &ntscrt_engine::ntsc_settings()) else {
-        return Ok(());
+        return Ok(false);
     };
     if let Some(shader) = s.shader.as_mut() {
         let mut values: HashMap<String, f32> = shader.params.iter().cloned().collect();
@@ -747,7 +783,7 @@ pub(crate) fn apply_animation(s: &mut Settings, vals: &Vals, ctx: &FrameContext,
             }
         }
     }
-    Ok(())
+    Ok(look.keys.iter().any(|k| !k.glitch.is_empty()))
 }
 
 // ---- Pixels ----
@@ -1453,5 +1489,82 @@ mod tests {
         let (w, h) = frame_for((640, 960), (1280, 720));
         assert_eq!(h, 720);
         assert_eq!(w, 480);
+    }
+
+    /// Measured costs of the Glitch receiver's re-simulations, as the
+    /// performance numbers for the receiver-history work: how long the stage
+    /// takes to reach each moment of a heavy VCR look's clip when it cannot
+    /// resume from a checkpoint (the kind of render a look load, a far scrub
+    /// or a knob move costs). Said to stderr with --nocapture; the last
+    /// number bounds what the plugin's exact-render worst case is.
+    #[test]
+    fn receiver_resimulation_costs() {
+        let mut engine = ntscrt_engine::Engine::new().expect("a graphics adapter for the test");
+        // Heavy VCR look: the whole tape panel worn, reception off.
+        let mut vals = default_vals();
+        vals.insert("ntsc_on".into(), Val::Bool(false));
+        vals.insert("gl_vcr".into(), Val::Bool(true));
+        vals.insert("gl_tape_wear".into(), Val::Double(0.8));
+        vals.insert("gl_tape_dropouts".into(), Val::Double(0.6));
+        vals.insert("gl_tape_mold".into(), Val::Double(0.5));
+        vals.insert("gl_head_switch".into(), Val::Double(6.0));
+        vals.insert("gl_tracking_offset".into(), Val::Double(0.3));
+        let ctx = FrameContext { fps: 25.0, scale: 1.0, shaders_root: None, presets_root: None };
+        for (w, h) in [(1280u32, 720u32), (1920, 1080)] {
+            let settings = build_settings(&vals, (w, h), 0.0, &ctx).expect("builds");
+            engine.set_source(ntscrt_engine::Image::new(
+                w,
+                h,
+                vec![128; (w as usize) * (h as usize) * 4],
+            ));
+            let mut total = 0.0f64;
+            let mut per_second = Vec::new();
+            for second in [0.0, 1.0, 3.0, 10.0, 30.0, 60.0, 120.0] {
+                let mut s = settings.clone();
+                apply_timing(&mut s, &timing(&vals, &ctx, false, 6000, second * ctx.fps, 0.0));
+                let t = std::time::Instant::now();
+                engine.render(&s, (w, h)).expect("renders");
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                per_second.push(format!("{}s={:.0}ms", second, ms));
+                if second > 0.0 {
+                    total += ms;
+                }
+            }
+            eprintln!("receiver at {w}x{h}: {}", per_second.join(" "));
+            eprintln!("  (each render re-simulates from the warm-up: ms ~= warmup + seconds*rate)");
+            let _ = total;
+        }
+    }
+
+    /// The receiver history pays for itself: after a checkpointed run, a
+    /// turned knob resumes about a second back instead of re-simulating the
+    /// whole capped window (measured ~35 ms per simulated second at 720p,
+    /// so a half-minute re-run costs about a second).
+    #[test]
+    fn receiver_history_resumes_after_a_knob_change() {
+        let mut engine = ntscrt_engine::Engine::new().expect("a graphics adapter for the test");
+        let (w, h) = (1280u32, 720u32);
+        engine.set_source(ntscrt_engine::Image::new(w, h, vec![128; w as usize * h as usize * 4]));
+        let ctx = FrameContext { fps: 25.0, scale: 1.0, shaders_root: None, presets_root: None };
+        let render_at = |engine: &mut ntscrt_engine::Engine, mold: f64| -> f64 {
+            let mut vals = default_vals();
+            vals.insert("ntsc_on".into(), Val::Bool(false));
+            vals.insert("gl_vcr".into(), Val::Bool(true));
+            vals.insert("gl_tape_wear".into(), Val::Double(0.8));
+            vals.insert("gl_tape_mold".into(), Val::Double(mold));
+            let mut s = build_settings(&vals, (w, h), 30.0 * ctx.fps, &ctx).expect("builds");
+            apply_timing(&mut s, &timing(&vals, &ctx, false, 6000, 30.0 * ctx.fps, 0.0));
+            attach_receiver_history(&mut s, ctx.fps, 7);
+            let t = std::time::Instant::now();
+            engine.render(&s, (w, h)).expect("renders");
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        let first = render_at(&mut engine, 0.5);
+        let after_knob = render_at(&mut engine, 0.8);
+        eprintln!("receiver history: first={first:.0} ms, after a knob change={after_knob:.0} ms");
+        assert!(
+            after_knob < 400.0,
+            "a knob change should resume from a checkpoint (took {after_knob:.0} ms)"
+        );
     }
 }
