@@ -231,10 +231,13 @@ socket also needs **RF input**, the tape and deck panels need **VCR (play
 from tape)**. Greyed controls say why in the tooltip.
 
 **Something renders wrong and you want to see why** — the plugin keeps a log
-at `%TEMP%\ntscrt_ofx_debug.log` (one line per step of every render: the
-images fetched, the parameters collected, what the engine did, how long it
-took). Delete the file, reproduce, and read the last lines. Errors also go
-to stderr: start Resolve from `cmd` to see them.
+at `%TEMP%\ntscrt_ofx_debug.log`. In an ordinary session it holds only what
+matters: failures (a render or look that didn't load, a control the host
+refused to grey out, a panic) and a few once-a-session lines (the engine
+and graphics adapter, which shader is in use). For the full trace — every
+action and every step of every render — start Resolve with
+`NTSCRT_OFX_LOG=1` set in its environment first. Delete the file, reproduce,
+and read the last lines.
 
 **To pick the GPU the engine uses** — set the environment variable
 `NTSCRT_BACKEND` to `dx12`, `vulkan` or `gl` before starting Resolve (the

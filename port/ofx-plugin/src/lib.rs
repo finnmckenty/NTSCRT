@@ -26,10 +26,23 @@ use ntscrt_engine::{backend_name, Engine, Image, CRT_SHADERS};
 use params::{table, Kind, StringMode};
 use render::{Components, Depth, Val, Vals, ValsExt};
 
-// ---- Debug logging (temporary diagnostics, safe to remove) ----
-// Hosts like Resolve run as GUI processes that often capture no stderr, so
-// plugin errors vanish. Every step of the render path therefore also appends
-// to a log file, so the last line shows the step that failed.
+// ---- Debug logging ----
+// Hosts like Resolve run as GUI processes that capture no stderr, so plugin
+// errors vanish. The plugin therefore also appends to a log file. Two levels:
+// `olog` says what is worth finding later — a failure, or a once-a-session
+// event — and is always written; `vlog` is the step-by-step trace (every
+// action, every render's path) and is written only when Resolve was started
+// with `NTSCRT_OFX_LOG=1`, so an ordinary session's log stays a few lines.
+
+/// Is the full trace on? Read once per process.
+fn verbose_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("NTSCRT_OFX_LOG").unwrap_or_default();
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
 fn olog(msg: &str) {
     use std::io::Write as _;
     let ts = std::time::SystemTime::now()
@@ -46,6 +59,12 @@ fn olog(msg: &str) {
     // One write per line: the host calls actions on several threads at once,
     // and a line written piece by piece comes out interleaved with another's.
     let _ = file.write_all(format!("[{ts}] [NTSCRT] {msg}\n").as_bytes());
+}
+
+fn vlog(msg: &str) {
+    if verbose_log() {
+        olog(msg);
+    }
 }
 
 /// This thread's Windows id, as Resolve's own debug log prints it on every
@@ -74,6 +93,9 @@ fn precreate_engine() {
 }
 
 static PLUGIN_INFO: OnceLock<OfxPlugin> = OnceLock::new();
+
+/// The plugin's version, as the host is told it.
+const PLUGIN_VERSION: (u32, u32) = (1, 1);
 // The plugin struct is a static table of function pointers and strings.
 unsafe impl Send for OfxPlugin {}
 unsafe impl Sync for OfxPlugin {}
@@ -166,6 +188,13 @@ unsafe extern "C" fn set_host_info(host: *mut OfxHost) {
         panic!("NTSCRT: host did not provide the required suites");
     }
     olog("setHost: suites fetched OK");
+    // One line a session: which plugin, and whether its trace is on.
+    olog(&format!(
+        "plugin {}.{}; full trace {} (start the host with NTSCRT_OFX_LOG=1 for it)",
+        PLUGIN_VERSION.0,
+        PLUGIN_VERSION.1,
+        if verbose_log() { "on" } else { "off" }
+    ));
     // Said the once, at the top of the log: which render path this session takes.
     render::null_render();
 }
@@ -497,17 +526,17 @@ unsafe fn action_render(
 
     let mut time: OfxTime = 0.0;
     propGetDouble(inArgs, kOfxPropTime.as_ptr(), 0, &mut time).ofx_ok()?;
-    olog(&format!("render: enter, time={time}"));
+    vlog(&format!("render: enter, time={time}"));
     let started = std::time::Instant::now();
     if render::null_render() {
-        olog("null-render path ACTIVE (NTSCRT_NULL_RENDER=1)");
+        vlog("null-render path ACTIVE (NTSCRT_NULL_RENDER=1)");
     }
 
     let mut outputClip: OfxImageClipHandle = ptr::null_mut();
     clipGetHandle(descriptor, c"Output".as_ptr(), &mut outputClip, ptr::null_mut()).ofx_ok()?;
     let mut sourceClip: OfxImageClipHandle = ptr::null_mut();
     clipGetHandle(descriptor, c"Source".as_ptr(), &mut sourceClip, ptr::null_mut()).ofx_ok()?;
-    olog("render: clips resolved");
+    vlog("render: clips resolved");
 
     let mut outputImg: OfxPropertySetHandle = ptr::null_mut();
     clipGetImage(outputClip, time, ptr::null_mut(), &mut outputImg).ofx_ok()?;
@@ -515,7 +544,7 @@ unsafe fn action_render(
     clipGetImage(sourceClip, time, ptr::null_mut(), &mut sourceImg).ofx_ok()?;
     let outputImg = OfxClipImage(outputImg);
     let sourceImg = OfxClipImage(sourceImg);
-    olog("render: images fetched");
+    vlog("render: images fetched");
 
     // The Glitch receiver's clock, the Digital camera's counter and the
     // NTSC noise seed all run from the clip's own first frame, as the app's
@@ -543,14 +572,14 @@ unsafe fn action_render(
                 // A still reports one frame, or Resolve's "forever" sentinel
                 // (the output clip's range can run to millions of frames).
                 let still = frames <= 2 || frames > 1_000_000;
-                olog(&format!(
+                vlog(&format!(
                     "render: source clip range [{first}, {last}] = {frames} frames ({})",
                     if still { "still" } else { "video" }
                 ));
                 (still, frames, first)
             }
             None => {
-                olog("render: no clip frame range; treating the source as a still");
+                vlog("render: no clip frame range; treating the source as a still");
                 (true, 1, 0.0)
             }
         }
@@ -583,7 +612,7 @@ unsafe fn action_render(
         Components::Rgb => "rgb",
         Components::Rgba => "rgba",
     };
-    olog(&format!(
+    vlog(&format!(
         "render: src={}/{} out={}/{} src_premult={}",
         depth_name(source_depth),
         comps_name(source_comps),
@@ -600,14 +629,14 @@ unsafe fn action_render(
     let dst_h = (dst_bounds.3 - dst_bounds.1) as usize;
     if src_ptr.is_null() || dst_ptr.is_null() || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0
     {
-        olog(&format!(
+        vlog(&format!(
             "render: FAILED - null pointer or zero-size image (src={src_w}x{src_h} dst={dst_w}x{dst_h}, src_ptr null: {}, dst_ptr null: {})",
             src_ptr.is_null(),
             dst_ptr.is_null()
         ));
         return Err(OfxStat::kOfxStatFailed);
     }
-    olog(&format!(
+    vlog(&format!(
         "render: src bounds={src_bounds:?} row_bytes={src_row_bytes}, dst bounds={dst_bounds:?} row_bytes={dst_row_bytes}"
     ));
 
@@ -622,19 +651,19 @@ unsafe fn action_render(
             (fps > 0.0).then_some(fps)
         })
         .unwrap_or(30.0);
-    olog(&format!("render: fps={fps}"));
+    vlog(&format!("render: fps={fps}"));
 
     // Proxy scale: previews render smaller, so the carrier width follows.
     let mut scale_x = 1.0;
     propGetDouble(sourceImg.0, kOfxImageEffectPropRenderScale.as_ptr(), 0, &mut scale_x)
         .ofx_ok()
         .ok();
-    olog(&format!("render: render_scale={scale_x}"));
+    vlog(&format!("render: render_scale={scale_x}"));
 
     let mut param_set: OfxParamSetHandle = ptr::null_mut();
     getParamSet(descriptor, &mut param_set).ofx_ok()?;
     let vals = collect_values(param_set, time)?;
-    olog(&format!(
+    vlog(&format!(
         "render: parameter values collected; off-default: [{}]",
         render::off_defaults(&vals)
     ));
@@ -664,7 +693,7 @@ unsafe fn action_render(
             output_depth,
             output_comps,
         );
-        olog(&format!("null-render copy OK {w}x{h}"));
+        vlog(&format!("null-render copy OK {w}x{h}"));
         return Ok(());
     }
     if let Some(crop) = render::crop_for(&vals) {
@@ -682,7 +711,7 @@ unsafe fn action_render(
             h = ch;
         }
     }
-    olog(&format!("render: source gathered {w}x{h}"));
+    vlog(&format!("render: source gathered {w}x{h}"));
 
     // Skip re-uploading identical pixels: the engine keeps its CPU stages
     // (Digital video, NTSC — the expensive part) keyed on the source, and
@@ -697,7 +726,7 @@ unsafe fn action_render(
             .is_some_and(|last| last.width == w as u32 && last.height == h as u32 && last.rgba == rgba)
     };
     let same_picture = if same_picture {
-        olog("render: source unchanged; the engine keeps its prepared picture");
+        vlog("render: source unchanged; the engine keeps its prepared picture");
         true
     } else {
         false
@@ -739,7 +768,7 @@ unsafe fn action_render(
     if !glitch_keyed {
         render::attach_receiver_history(&mut settings, fps, render::glitch_epoch());
     }
-    olog("render: settings built");
+    vlog("render: settings built");
 
     // The picture as the chain receives it (the Downscale's size; a line of
     // One field stands for two rows), and the frame it is drawn into.
@@ -765,7 +794,7 @@ unsafe fn action_render(
         eprintln!("NTSCRT render failed: {e:#}");
         OfxStat::kOfxStatFailed
     })?;
-    olog(&format!(
+    vlog(&format!(
         "render: engine rendered {}x{} (picture {}x{}, frame {}x{}, output {}x{})",
         result.width, result.height, picture.0, picture.1, frame_w, frame_h, dst_w, dst_h
     ));
@@ -780,7 +809,7 @@ unsafe fn action_render(
         output_depth,
         output_comps,
     );
-    olog(&format!(
+    vlog(&format!(
         "render: output written OK in {:.1} ms (tid=0x{:04x})",
         started.elapsed().as_secs_f64() * 1000.0,
         tid()
@@ -1221,7 +1250,7 @@ unsafe extern "C" fn main_entry(
         // Said in full, so one session's log shows what the host sends.
         detail.push_str(&format!(" reason={}", change_reason(inArgs)));
     }
-    olog(&format!("action: {action_name}{detail}"));
+    vlog(&format!("action: {action_name}{detail}"));
 
     // The actions the host polls constantly (sequence brackets, ROI and
     // clip-preference queries, the begin/end pair around a parameter
@@ -1248,18 +1277,14 @@ unsafe extern "C" fn main_entry(
     } else if action == kOfxImageEffectActionGetClipPreferences {
         action_get_clip_preferences(outArgs)
     } else if action == kOfxActionInstanceChanged {
-        // Our own writes (a look landing in the controls) come back as
-        // instance changes too: synchronous ones are swallowed by the sync's
-        // guard, delayed ones by the host's reason. A host that says nothing
-        // is taken to mean the user: nothing must depend on its saying.
-        let changed = changed_param(inArgs).unwrap_or_default();
         // Everything acts, whatever the host says the reason is: the grey-out
         // follows the gate switches, a look choice loads into the controls, a
         // format sets its width. (The reason is only logged — hosts disagree
         // on what it says for a user edit, and nothing here may depend on it
-        // saying.) Our own writes during a sync come back as instance changes
-        // too: the guard swallows those, and the sync's caller re-greys once
-        // after its burst.
+        // saying.) Our own writes during a look sync come back as instance
+        // changes too: the guard swallows those, and the sync's caller
+        // re-greys once after its burst.
+        let changed = changed_param(inArgs).unwrap_or_default();
         if !IN_SYNC.with(|c| c.get()) {
             if changed == "look_builtin" || changed == "look_file" {
                 let _syncing = Syncing::enter();
@@ -1267,7 +1292,7 @@ unsafe extern "C" fn main_entry(
                     olog(&format!("action: look sync FAILED ({e:?})"));
                 }
                 match update_enabled_states(effect) {
-                    Ok(()) => olog("action: controls re-greyed after the look"),
+                    Ok(()) => vlog("action: controls re-greyed after the look"),
                     Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
                 }
             } else {
@@ -1281,14 +1306,14 @@ unsafe extern "C" fn main_entry(
                             if let Err(e) = set_int_param(effect, "ds_width", f.width as i32) {
                                 olog(&format!("action: ds_width <- {} FAILED ({e:?})", f.width));
                             } else {
-                                olog(&format!("action: {} sets ds_width={}", f.name, f.width));
+                                vlog(&format!("action: {} sets ds_width={}", f.name, f.width));
                             }
                         }
                     }
                 }
                 if is_gate(&changed) {
                     match update_enabled_states(effect) {
-                        Ok(()) => olog("action: controls re-greyed to the gates"),
+                        Ok(()) => vlog("action: controls re-greyed to the gates"),
                         Err(e) => olog(&format!("action: grey-out FAILED ({e:?})")),
                     }
                 }
@@ -1328,13 +1353,13 @@ unsafe extern "C" fn main_entry(
     match result {
         Ok(()) => {
             if !quiet {
-                olog(&format!("action {action_name} -> OK"));
+                vlog(&format!("action {action_name} -> OK"));
             }
             OfxStat::kOfxStatOK
         }
         Err(e) => {
             if !quiet {
-                olog(&format!("action {action_name} -> FAILED ({e:?})"));
+                vlog(&format!("action {action_name} -> FAILED ({e:?})"));
             }
             e
         }
@@ -1362,8 +1387,8 @@ pub extern "C" fn OfxGetPlugin(nth: c_int) -> *const OfxPlugin {
         pluginApi: kOfxImageEffectPluginApi.as_ptr(),
         apiVersion: 1,
         pluginIdentifier: c"dev.ntscrt:NTSCRT".as_ptr(),
-        pluginVersionMajor: 1,
-        pluginVersionMinor: 1,
+        pluginVersionMajor: PLUGIN_VERSION.0,
+        pluginVersionMinor: PLUGIN_VERSION.1,
         setHost: Some(set_host_info),
         mainEntry: Some(main_entry),
     });
