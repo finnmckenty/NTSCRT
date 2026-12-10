@@ -159,11 +159,29 @@ NTSCRT.ofx.bundle
    **Filters** as **NTSCRT** (group "Filter"). Drop it on a clip in the Edit
    page's Inspector or the Color page's OpenFX panel.
 
-3. The Inspector shows NTSCRT's groups: **Look** (a whole saved look from a
-   file), **Crop**, **Digital video**, **NTSC (VHS)**, **Downscale**, **Glitch
-   (TV)** with the VCR tape and deck panels, and **CRT display**. Defaults
-   match the app's house defaults, so adding the effect with NTSC on and
-   nothing else touched gives the app's "new defaults" VHS look.
+3. The Inspector shows NTSCRT's groups: **Look**, **Crop**, **Digital video**,
+   **NTSC (VHS)**, **Downscale**, **Glitch (TV)** with the VCR tape and deck
+   panels, and **CRT display**. Defaults match the app's house defaults, so
+   adding the effect with NTSC on and nothing else touched gives the app's
+   "new defaults" VHS look. Controls that can't do anything right now are
+   greyed, with the reason in the tooltip (a stage that's off, the antenna
+   socket without RF in, a CRT parameter its own gate turns off — the same
+   rules the app's panels use).
+
+   - **Look** — pick a built-in look from the popup (the app's presets, found
+     next to the plugin) or point **Look file** at any look .json. A look
+     loads its values **into** the controls, which stay editable — tweak
+     freely from there — and plays its keyframe animation over the clip
+     (a still loops it on the look's own clock). Setting it back to None
+     keeps the values and stops the animation.
+   - **Digital video** — picking a **Format** also sets **Downscale width**
+     (as the app's picker does), which you can change freely afterwards; the
+     picture comes back up to the frame size on its own.
+   - **CRT display** — choosing a **Preset** opens that preset's own named
+     parameter group (sections like the app's shader panel: Mask, Geometry,
+     Beam ...), live and gated the same way. The **Raw shader params** group
+     (sixteen slots plus a JSON field) is for **Custom preset file** — a
+     .slangp of your own, whose parameters the plugin can't name in advance.
 
 4. Every parameter can be keyframed in Resolve; between keys, values blend
    the way the app's keyframe timeline blends them. Tape/deck "conditions"
@@ -204,8 +222,19 @@ and that the file is a `.dll` renamed to `NTSCRT.ofx` (not still named
 
 **The effect renders black, or errors appear in the timeline** — the CRT
 stage couldn't find the shaders folder. In the Inspector, set **CRT display →
-Shaders folder** to the `shaders` folder (the one containing `crt/`). Errors
-from the render print to stderr: start Resolve from `cmd` to see them.
+Shaders folder** to the `shaders` folder (the one containing `crt/`).
+
+**Nothing happens when I turn a knob** — most Glitch and Digital video
+controls are gated by their stage's switch, the way the app's panels are:
+**Digital video → Stage on**, **Glitch → Stage on (reception)**, the antenna
+socket also needs **RF input**, the tape and deck panels need **VCR (play
+from tape)**. Greyed controls say why in the tooltip.
+
+**Something renders wrong and you want to see why** — the plugin keeps a log
+at `%TEMP%\ntscrt_ofx_debug.log` (one line per step of every render: the
+images fetched, the parameters collected, what the engine did, how long it
+took). Delete the file, reproduce, and read the last lines. Errors also go
+to stderr: start Resolve from `cmd` to see them.
 
 **To pick the GPU the engine uses** — set the environment variable
 `NTSCRT_BACKEND` to `dx12`, `vulkan` or `gl` before starting Resolve (the
@@ -215,24 +244,44 @@ engine picks the high-performance adapter by default).
 
 ## What's different from the app (known limitations)
 
-- **Per-frame determinism.** The plugin renders each frame on its own, seeded
-  by the frame number — that's what makes scrubbing and stills work. The VCR
-  stages that *accumulate* over time (dirt building up on the heads, sticky
-  patches coming around) reset every frame in this version: the tape's static
-  condition (wear, scratches, dropouts, tracking...) is exactly the app's,
-  but evolving conditions don't evolve yet.
+- **Evolving tape damage.** The Glitch stage simulates a TV receiver over
+  time, and the plugin keeps that receiver running across frames: playback
+  builds up the accumulating damage (dirt on the heads, sticky tape coming
+  around) exactly like the app's preview, and a knob turn or a scrub
+  continues from about a second back instead of starting over. Two edges
+  differ from the app: the receiver's clock loops within each minute of
+  clip time (harmless — it's hidden in the damage), and a look's keyframes
+  that animate the **Glitch** knobs re-derive the receiver per moment rather
+  than through the animation.
 - **The Digital video stage's datamosh** propagates from frame to frame in
   the app's video exporter; in the plugin each frame is its own keyframe, so
   the mosh shows within the frame but doesn't smear *across* frames.
-- **The Screen Loop stage** (the camera feedback) isn't part of the plugin.
-- **The Built-in look popup** lists the looks found in the default looks
-  folder when the plugin loads. If you point **Looks folder** somewhere else,
-  reopen the plugin in Resolve (or restart it) to refresh the popup — or just
-  use **Look file**, which reads any look .json straight away.
+- **The Screen Loop stage** (the camera pointed at its own TV) isn't part of
+  the plugin.
+- **The panel is built once.** An OpenFX host builds its parameter panel
+  from the plugin's description when the effect loads, so all seven CRT
+  presets' parameter groups are always in it (closed until chosen) — a host
+  can't add and remove controls per preset. Controls that don't apply are
+  greyed with the reason. The **Built-in look** popup is the same: it lists
+  the looks found in the default looks folder when the plugin loads; a
+  different **Looks folder** needs a reopen (or use **Look file**, which
+  reads any look .json straight away).
 - **Audio** stays on the original clip, as with any OFX effect.
 
 Everything else — every slider, toggle, choice, format, tape and deck
-condition, CRT preset, look file, and keyframing — behaves like the app.
+condition, CRT preset with its own named parameters, look file, look
+animation, and keyframing — behaves like the app.
+
+### Measured performance (Ryzen 5 4600G + RTX 5060, Resolve 21.1.1, 720p)
+
+- A typical render: under 50 ms (1043 of 1355 renders in a real editing
+  session; median well under). With the Glitch stage running a heavy VCR
+  look: ~35 ms per simulated second when the receiver must catch up —
+  playback itself is incremental, and after a knob turn or a scrub it
+  resumes from about a second back (~54 ms measured).
+- The graphics device is created once, when the effect is applied (~0.4-0.9
+  s, once per Resolve session); a render's worst case is bounded by the
+  receiver's one-minute clock window.
 
 ## Licenses
 

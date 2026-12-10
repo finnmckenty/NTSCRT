@@ -1363,7 +1363,7 @@ pub extern "C" fn OfxGetPlugin(nth: c_int) -> *const OfxPlugin {
         apiVersion: 1,
         pluginIdentifier: c"dev.ntscrt:NTSCRT".as_ptr(),
         pluginVersionMajor: 1,
-        pluginVersionMinor: 0,
+        pluginVersionMinor: 1,
         setHost: Some(set_host_info),
         mainEntry: Some(main_entry),
     });
