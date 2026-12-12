@@ -1,6 +1,6 @@
 # NTSCRT
 
-![NTSCRT — the full NTSC + CRT pipeline on the left of the compare split, untouched source on the right, with a keyframed animation on the timeline below](docs/header.webp)
+![NTSCRT — the full NTSC + CRT pipeline on the left of the compare split, untouched source on the right, with a keyframed animation on the timeline below](Windows-Mac/docs/header.webp)
 
 **Run video and images through simulated video gear, on Mac and Windows.** NTSCRT passes your media through a digital camera and its compression (webcam, video call, MiniDV), the TV signal ([ntsc-rs](https://github.com/ntsc-rs/ntsc-rs): composite artifacts, chroma bleed, noise), a VHS tape in a VCR, a TV set for the dramatic glitches, and a CRT screen (the shaders RetroArch uses, via [librashader](https://github.com/SnowflakePowered/librashader): scanlines, phosphor masks, glow). Each piece is simulated, so the effects combine the way real gear's did.
 
@@ -208,7 +208,9 @@ NTSCRT can act as an MCP server: a background helper that gives an AI app new to
 
 ## Building from source
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for the full developer setup (Swift + Rust toolchains, vendored dependencies, CLI tools, release pipeline).
+Run desktop build commands from `Windows-Mac/`. The `Android/` directory is reserved for the Android app.
+
+See [DEVELOPMENT.md](Windows-Mac/DEVELOPMENT.md) for the full developer setup (Swift + Rust toolchains, vendored dependencies, CLI tools, release pipeline).
 
 ## Credits
 
@@ -222,4 +224,4 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for the full developer setup (Swift + Rust 
 
 NTSCRT is released under the [MIT License](LICENSE): use it, change it, and share it, including commercially, as long as the copyright notice comes along.
 
-The bundled ntsc-rs, librashader and RetroArch shaders keep their own licenses. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them, and the full texts ship inside the app.
+The bundled ntsc-rs, librashader and RetroArch shaders keep their own licenses. [THIRD_PARTY_NOTICES.md](Windows-Mac/THIRD_PARTY_NOTICES.md) lists them, and the full texts ship inside the app.

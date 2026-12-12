@@ -6,17 +6,20 @@ name: Windows port
 on:
   push:
     branches: ["**"]
-    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["Windows-Mac/**", "LICENSE", ".github/workflows/windows-port.yml"]
     # A release tag always builds (path filters don't apply to tags): that
     # build is the release's Windows download, stamped with its version.
     tags: ["v*"]
   pull_request:
-    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["Windows-Mac/**", "LICENSE", ".github/workflows/windows-port.yml"]
   workflow_dispatch:
 
 jobs:
   spike:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Windows-Mac
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,8 +36,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            port/target
-          key: windows-port-${{ hashFiles('port/Cargo.lock', 'port/librashader-wgpu-push-constants.patch') }}
+            Windows-Mac/port/target
+          key: windows-port-${{ hashFiles('Windows-Mac/port/Cargo.lock', 'Windows-Mac/port/librashader-wgpu-push-constants.patch') }}
       - name: Version (from the release tag, as the Mac's wrap-app.sh)
         shell: bash
         run: |
@@ -42,10 +45,10 @@ jobs:
           echo "NTSCRT_VERSION=$v" >> "$GITHUB_ENV"
           echo "version $v"
       - name: Build (engine, spike, app)
-        working-directory: port
+        working-directory: Windows-Mac/port
         run: cargo build --release
       - name: Tests (Mac parity of defaults, panel rules)
-        working-directory: port
+        working-directory: Windows-Mac/port
         run: cargo test --release
       - name: Update check against GitHub (Windows TLS)
         shell: bash
@@ -103,7 +106,7 @@ jobs:
         if: always()
         with:
           name: windows-spike-output
-          path: out/
+          path: Windows-Mac/out/
       - name: Package
         shell: bash
         run: |
@@ -117,7 +120,7 @@ jobs:
           cp presets/*.json "$d/presets/"
           mkdir -p "$d/presets/Screen Loop"
           cp "presets/Screen Loop/"*.json "$d/presets/Screen Loop/"
-          cp LICENSE THIRD_PARTY_NOTICES.md "$d/"
+          cp ../LICENSE THIRD_PARTY_NOTICES.md "$d/"
           cp licenses/* port/licenses/rust-crates-windows.txt "$d/licenses/"
           cp port/package-readme.txt "$d/README.txt"
       - name: Check the package loads every CRT shader
@@ -151,8 +154,8 @@ jobs:
         if: always()
         with:
           name: windows-cli-output
-          path: out/cli/
+          path: Windows-Mac/out/cli/
       - uses: actions/upload-artifact@v4
         with:
           name: NTSCRT-windows-x64
-          path: package/
+          path: Windows-Mac/package/

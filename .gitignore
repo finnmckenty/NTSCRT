@@ -7,18 +7,18 @@ xcuserdata/
 *.xcuserstate
 
 # librashader dylib + headers are built locally per-machine, not checked in.
-Vendor/librashader/*.dylib
-Vendor/librashader/librashader.h
-Vendor/librashader/librashader_ld.h
+Windows-Mac/Vendor/librashader/*.dylib
+Windows-Mac/Vendor/librashader/librashader.h
+Windows-Mac/Vendor/librashader/librashader_ld.h
 
 # Wrapped .app output (regenerable via scripts/wrap-app.sh)
 build/
-Vendor/ntscrs-capi/ntscrs_capi.dylib
-Vendor/ntscrs-capi/target/
+Windows-Mac/Vendor/ntscrs-capi/ntscrs_capi.dylib
+Windows-Mac/Vendor/ntscrs-capi/target/
 dist/
 .build-x86/
 .build-tests/
 
 # Windows port: librashader checkout (port/fetch-librashader.sh) and Rust builds
-port/vendor/
-port/**/target/
+Windows-Mac/port/vendor/
+Windows-Mac/port/**/target/

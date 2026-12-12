@@ -109,7 +109,7 @@ cp -R Vendor/slang-shaders/include "$APP/Contents/Resources/slang-shaders/"
 cp -R Vendor/slang-shaders/blurs/shaders/royale "$APP/Contents/Resources/slang-shaders/blurs/shaders/"
 # Licenses: the app's own (MIT) and the notices the bundled libraries and
 # shaders require to travel with binary copies (THIRD_PARTY_NOTICES.md).
-cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+cp ../LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 cp -R licenses "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
