@@ -43,31 +43,16 @@ into the repo (`src/pregenerated.rs`), so a normal build never touches them.
 
 ---
 
-## 2. Get the code (about 10 minutes)
+## 2. Get the code (about 2 minutes)
 
-1. On GitHub, open <https://github.com/finnmckenty/NTSCRT> and click **Fork**.
-2. In your fork, click **Code**, copy the HTTPS URL, then in a terminal:
+1. In a terminal:
+```
+git clone https://github.com/finnmckenty/NTSCRT.gitcd NTSCRT
+git submodule update --init --recursive
+```
 
-   ```bat
-   git clone https://github.com/<you>/NTSCRT.git
-   cd NTSCRT
-   git submodule update --init --recursive
-   ```
-
-   The submodules pull in the vendored `ntsc-rs` and the RetroArch shader
-   collection — both are needed to build.
-
-3. Add the plugin code:
-
-   - **If you have a patch file** (from the wrapper author): `git apply NTSCRT-ofx-plugin.patch`
-   - **If you have a folder** (`ofx-plugin/`): copy it into `port/`, then open
-     `port/Cargo.toml` and add `"ofx-plugin"` to the members line so it reads:
-
-     ```toml
-     members = ["engine", "media", "codec", "spike", "app", "ofx-plugin"]
-     ```
-
----
+The submodules pull in the vendored ntsc-rs and the RetroArch shader
+collection — both are needed to build.
 
 ## 3. Build (5–15 minutes the first time)
 
