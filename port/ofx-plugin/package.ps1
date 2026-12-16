@@ -19,6 +19,10 @@ if (-not (Test-Path (Join-Path $port "vendor\librashader\Cargo.toml"))) {
     if ($LASTEXITCODE -ne 0) { throw "fetch-librashader.sh failed - run it from Git Bash and check its error" }
 }
 
+# cargo must run from the port folder (where Cargo.toml lives), no matter
+# which folder the script was started from.
+Set-Location $port
+
 cargo build --release -p ntscrt-ofx-plugin
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed - see the errors above" }
 
