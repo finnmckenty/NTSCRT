@@ -1595,10 +1595,21 @@ mod tests {
         };
         let first = render_at(&mut engine, 0.5);
         let after_knob = render_at(&mut engine, 0.8);
-        eprintln!("receiver history: first={first:.0} ms, after a knob change={after_knob:.0} ms");
+        // Same knobs again: nothing needs re-simulating, so this is one
+        // idle frame's cost on this machine (a knob change adds the
+        // re-simulation on top of it).
+        let knob_idle = render_at(&mut engine, 0.8);
+        eprintln!(
+            "receiver history: first={first:.0} ms, after a knob change={after_knob:.0} ms, knob-idle={knob_idle:.0} ms"
+        );
+        // A resumed knob change re-simulates about a second; a broken one
+        // re-simulates the whole capped window (30 of this look's seconds,
+        // which `first` includes). Judged against this machine's own
+        // numbers, so the check holds on CI's software renderer too.
         assert!(
-            after_knob < 400.0,
-            "a knob change should resume from a checkpoint (took {after_knob:.0} ms)"
+            after_knob - knob_idle < first * 0.5,
+            "a knob change should resume from a checkpoint (the re-simulation took {:.0} ms; a full re-run was {first:.0} ms)",
+            (after_knob - knob_idle).max(0.0)
         );
     }
 }
