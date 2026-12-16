@@ -58,23 +58,34 @@ fn olog(msg: &str) {
     };
     // One write per line: the host calls actions on several threads at once,
     // and a line written piece by piece comes out interleaved with another's.
-    let _ = file.write_all(format!("[{ts}] [NTSCRT] {msg}\n").as_bytes());
-}
-
-fn vlog(msg: &str) {
-    if verbose_log() {
-        olog(msg);
-    }
+    writeln!(file, "[{ts}] {msg}").ok();
 }
 
 /// This thread's Windows id, as Resolve's own debug log prints it on every
 /// line (`[0x0000abcd]`), so the two logs can be read side by side.
+#[cfg(windows)]
 fn tid() -> u32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadId() -> u32;
     }
     unsafe { GetCurrentThreadId() }
+}
+
+/// Other systems (and the tests) have no Windows thread id, and none is
+/// needed — the value only ever meets the log.
+#[cfg(not(windows))]
+fn tid() -> u32 {
+    0
+}
+
+/// The step-by-step trace: every action, every render's path. Only written
+/// when the host was started with NTSCRT_OFX_LOG=1, so an ordinary
+/// session's log stays a few lines.
+fn vlog(msg: &str) {
+    if verbose_log() {
+        olog(msg);
+    }
 }
 
 /// E4: make the wgpu device during instance creation, not at the first
@@ -714,23 +725,11 @@ unsafe fn action_render(
     vlog(&format!("render: source gathered {w}x{h}"));
 
     // Skip re-uploading identical pixels: the engine keeps its CPU stages
-    // (Digital video, NTSC — the expensive part) keyed on the source, and
-    // re-setting the same picture throws that away every render. On the Edit
-    // page, where every parameter nudge re-renders at once, that was most of
-    // the wait between moving a slider and seeing it.
+    // (Digital video, NTSC — the expensive part) keyed on the source. The
+    // comparison happens INSIDE with_engine, under the same lock as
+    // set_source and the render itself — two clips rendering at once must
+    // not skip each other's set_source.
     static LAST_SOURCE: Mutex<Option<Image>> = Mutex::new(None);
-    let same_picture = {
-        let guard = LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .as_ref()
-            .is_some_and(|last| last.width == w as u32 && last.height == h as u32 && last.rgba == rgba)
-    };
-    let same_picture = if same_picture {
-        vlog("render: source unchanged; the engine keeps its prepared picture");
-        true
-    } else {
-        false
-    };
 
     let ctx = render::FrameContext {
         fps,
@@ -766,7 +765,7 @@ unsafe fn action_render(
     // whole capped window — unless this look's keys drive the Glitch knobs,
     // which are a function of time.
     if !glitch_keyed {
-        render::attach_receiver_history(&mut settings, fps, render::glitch_epoch());
+        render::attach_receiver_history(&mut settings, fps, render::glitch_epoch_for(descriptor as usize));
     }
     vlog("render: settings built");
 
@@ -778,10 +777,17 @@ unsafe fn action_render(
     };
     let (frame_w, frame_h) = render::frame_for(picture, (dst_w as u32, dst_h as u32));
     let result = with_engine(|engine| {
-        if !same_picture {
+        let mut last_source = LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
+        let same_picture = last_source
+            .as_ref()
+            .is_some_and(|last| last.width == w as u32 && last.height == h as u32 && last.rgba == rgba);
+        if same_picture {
+            vlog("render: source unchanged; the engine keeps its prepared picture");
+        } else {
             engine.set_source(Image::new(w as u32, h as u32, rgba.clone()));
-            *LAST_SOURCE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Image::new(w as u32, h as u32, rgba));
+            *last_source = Some(Image::new(w as u32, h as u32, rgba));
         }
+        drop(last_source);
         // The app's frame renderer, exact and synchronous: the picture comes
         // out filling the frame — downscaled, then scaled back up with hard
         // pixels — not small in the middle of black. (Background re-runs
@@ -923,7 +929,7 @@ fn is_gate(name: &str) -> bool {
 /// the parameters — which stay editable — and its keyframes play over them
 /// at render time. `look_state` remembers what the controls hold, so a
 /// project reload doesn't rewrite a tweaked look.
-unsafe fn sync_look(instance: OfxImageEffectHandle) -> OfxResult<()> {
+unsafe fn sync_look(instance: OfxImageEffectHandle, create: bool) -> OfxResult<()> {
     let sh = suites();
     let getParamSet = sh.image_effect_suite.getParamSet.ok_or(OfxStat::kOfxStatFailed)?;
     let paramGetHandle = sh.parameter_suite.paramGetHandle.ok_or(OfxStat::kOfxStatFailed)?;
@@ -973,6 +979,30 @@ unsafe fn sync_look(instance: OfxImageEffectHandle) -> OfxResult<()> {
     let look_file = read_string(param_set, "look_file")?;
     let builtin = read_int(param_set, "look_builtin")?;
     let state = read_string(param_set, "look_state")?;
+    // On instance creation the saved look's NAME is the truth: the popup's
+    // value is a position in an alphabetical list that shifts whenever a look
+    // is added upstream, so a reopened project must not load whatever that
+    // position now names. Point the popup back at the saved name and touch
+    // nothing else — only a real change to the popup or the file loads a look.
+    if create && look_file.trim().is_empty() && !state.trim().is_empty() {
+        match params::table().look_names.iter().position(|n| n == &state) {
+            Some(i) if builtin != i as i32 + 1 => {
+                write(param_set, "look_builtin", &Val::Int(i as i32 + 1))?;
+                olog(&format!(
+                    "look: popup realigned to the saved look '{state}' (position {builtin} -> {}); controls untouched",
+                    i + 1
+                ));
+                return Ok(());
+            }
+            Some(_) => return Ok(()),
+            None => {
+                olog(&format!(
+                    "look: saved look '{state}' is no longer in the looks folder; nothing loaded, controls untouched"
+                ));
+                return Ok(());
+            }
+        }
+    }
     let wanted = if !look_file.trim().is_empty() {
         look_file.clone()
     } else if builtin > 0 {
@@ -1015,9 +1045,10 @@ unsafe fn sync_look(instance: OfxImageEffectHandle) -> OfxResult<()> {
                 olog(&format!("look: look_shader FAILED ({e:?})"));
             }
             write(param_set, "look_state", &Val::Str(wanted.clone()))?;
-            // A new look restarts the Glitch receiver (the app's rule — a
-            // new look mustn't inherit the last one's rolling picture).
-            render::bump_glitch_epoch();
+            // A new look restarts the Glitch receiver on THIS instance (the
+            // app's rule — a new look mustn't inherit the last one's rolling
+            // picture).
+            render::bump_glitch_epoch_for(instance as usize);
             olog(&format!("look: {wanted} loaded into the controls (its animation plays over them)"));
         }
         Ok(None) => {
@@ -1288,7 +1319,7 @@ unsafe extern "C" fn main_entry(
         if !IN_SYNC.with(|c| c.get()) {
             if changed == "look_builtin" || changed == "look_file" {
                 let _syncing = Syncing::enter();
-                if let Err(e) = sync_look(effect) {
+                if let Err(e) = sync_look(effect, false) {
                     olog(&format!("action: look sync FAILED ({e:?})"));
                 }
                 match update_enabled_states(effect) {
@@ -1330,12 +1361,14 @@ unsafe extern "C" fn main_entry(
                 precreate_engine();
             }
             let _syncing = Syncing::enter();
-            if let Err(e) = sync_look(effect) {
+            if let Err(e) = sync_look(effect, true) {
                 olog(&format!("create-instance: look sync FAILED ({e:?})"));
             }
             if let Err(e) = update_enabled_states(effect) {
                 olog(&format!("create-instance: initial grey-out FAILED ({e:?})"));
             }
+        } else {
+            render::forget_glitch_epoch(effect as usize);
         }
         Ok(())
     } else if action == kOfxImageEffectActionBeginSequenceRender || action == kOfxImageEffectActionEndSequenceRender {

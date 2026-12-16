@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use ntscrt_engine::codec::{DigitalFormat, DigitalParam, DigitalSettings};
 use ntscrt_engine::crop::{Crop, Ratio};
@@ -114,13 +115,30 @@ pub(crate) fn off_defaults(vals: &Vals) -> String {
     out.join(", ")
 }
 
-/// The chosen look's file: 'Look file' when set, else the built-in popup's
-/// name in the looks folder.
+/// The chosen look's file: 'Look file' when set, else the saved look's NAME
+/// found in the looks folder, else the built-in popup's position. The name
+/// beats the position: positions shift whenever a look is added upstream,
+/// names don't — a reopened project must keep playing the look it saved.
 pub(crate) fn look_path(vals: &Vals, ctx: &FrameContext) -> Result<Option<PathBuf>, String> {
     let t = crate::params::table();
     let custom = vals.s("look_file");
     if !custom.trim().is_empty() {
         return Ok(Some(PathBuf::from(custom)));
+    }
+    let state = vals.s("look_state");
+    if !state.trim().is_empty() {
+        return match t.look_names.iter().position(|n| n == &state) {
+            Some(i) => {
+                let Some(dir) = &ctx.presets_root else {
+                    return Err("A look is chosen but no looks folder found — set 'Looks folder'".into());
+                };
+                Ok(Some(dir.join(format!("{}.json", t.look_names[i]))))
+            }
+            // The saved look no longer exists (removed upstream): the
+            // controls keep their values and the animation detaches — the
+            // least surprising recovery, and nothing is silently swapped.
+            None => Ok(None),
+        };
     }
     let builtin = vals.i("look_builtin").max(0) as usize;
     if builtin == 0 {
@@ -651,18 +669,34 @@ fn still_length(vals: &Vals, ctx: &FrameContext) -> (usize, f64) {
 /// worst case; a wrap is once a minute, hidden in the damage.
 pub(crate) const RECEIVER_WINDOW: f64 = 60.0;
 
-/// Bumped when a look loads: the receiver restarts for a new look (the
-/// app's rule — a new look mustn't inherit the last one's rolling picture),
-/// but a knob turn or a scrub must not reset it. The history's id carries
-/// this, so the stage's checkpoints survive everything else.
-static GLITCH_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Per-instance Glitch epochs. A look load restarts the receiver for THAT
+/// clip only (a new look mustn't inherit the last one's rolling picture); a
+/// knob turn or a scrub must not reset it; and another clip rendering at the
+/// same time must never share the checkpoints. The instance handle is mixed
+/// into the history id — the engine clears its checkpoints whenever an id
+/// changes, so two instances at the same epoch still can't collide.
+static INSTANCE_GLITCH_EPOCHS: std::sync::LazyLock<Mutex<HashMap<usize, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn glitch_epoch() -> u64 {
-    GLITCH_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+/// This instance's Glitch epoch, mixed with its handle.
+pub(crate) fn glitch_epoch_for(instance: usize) -> u64 {
+    let epochs = INSTANCE_GLITCH_EPOCHS.lock().unwrap_or_else(|p| p.into_inner());
+    let epoch = epochs.get(&instance).copied().unwrap_or(1);
+    epoch ^ (instance as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-pub(crate) fn bump_glitch_epoch() {
-    GLITCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// A look loaded on this instance: its receiver restarts.
+pub(crate) fn bump_glitch_epoch_for(instance: usize) {
+    let mut epochs = INSTANCE_GLITCH_EPOCHS.lock().unwrap_or_else(|p| p.into_inner());
+    *epochs.entry(instance).or_insert(1) += 1;
+}
+
+/// The instance is gone: forget its epoch.
+pub(crate) fn forget_glitch_epoch(instance: usize) {
+    INSTANCE_GLITCH_EPOCHS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&instance);
 }
 
 /// Give the Glitch receiver its history: the controls are the settings
