@@ -264,9 +264,11 @@ public struct CompositeSignal: Equatable, Sendable {
     /// Here the color in the signal is the picture's color as it was up to
     /// `smearSteps` whole subcarrier cycles back (0.28 µs each, 1.4 pixels
     /// at 256 wide), weighted 1, a, a², …: nothing at 0; at the top a is
-    /// 0.9 — on average 0.9 µs late (4.5 pixels at 256), still arriving
-    /// 2.2 µs on. a goes as the knob's square root, so the lateness grows
-    /// evenly along it (1.3 pixels at a quarter, 2.5 at half). Whole
+    /// 0.95 — on average 1.9 µs late (9 pixels at 256), still arriving
+    /// 4.5 µs on. a goes as the knob's square root (1.2 pixels at a
+    /// quarter, 2.8 at half, 5.4 at three quarters). (Until 2026-11-30 the
+    /// top was 0.9 over 8 cycles, 4.5 pixels; Finn: too weak on a picture
+    /// of pale colors.) Whole
     /// cycles, so the subcarrier's phase is the same at each and the sum
     /// is still one color on one subcarrier. It is done to the signal, so
     /// the dots beside a change of color (Edge crawl) trail with it.
@@ -280,8 +282,8 @@ public struct CompositeSignal: Equatable, Sendable {
         let sum = w.reduce(0, +)
         return w.map { $0 / sum }
     }
-    static let smearSteps = 8
-    static let smearMost = 0.9
+    static let smearSteps = 16
+    static let smearMost = 0.95
     /// How far back the smear reaches, samples.
     static let smearReach = smearSteps * samplesPerCycle
 

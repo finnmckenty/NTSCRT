@@ -26,8 +26,8 @@ final class CompositeSignalTests: XCTestCase {
         XCTAssertEqual(idle.burstGain, 1)
     }
 
-    /// Tuner smear: the color's lateness grows evenly along the knob, from
-    /// none to about 0.9 µs; the weights are one color's worth; and without
+    /// Tuner smear: the color's lateness grows along the knob, from none to
+    /// about 1.9 µs; the weights are one color's worth; and without
     /// it the signal's color is filtered exactly as its brightness is.
     func testTunerSmearMakesTheColorLate() {
         func late(_ k: Double) -> Double {
@@ -44,7 +44,7 @@ final class CompositeSignalTests: XCTestCase {
             XCTAssertGreaterThan(v, last + 0.12, "\(k)")
             last = v
         }
-        XCTAssertEqual(last, 0.92, accuracy: 0.05)
+        XCTAssertEqual(last, 1.89, accuracy: 0.08)
         // The table: brightness's two columns are the plain filters, with
         // or without smear; the color's two are the same without it, and
         // reach further back with it.

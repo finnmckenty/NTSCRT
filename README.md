@@ -64,6 +64,7 @@ The sidebar runs top to bottom in signal order. A section's checkbox or switch t
 - **Neighboring tracks bleed in**: the heads read their neighbors at the wrong azimuth, which mostly cancels the picture but not the color. The deck's comb filter cancels the color, at the cost of half its vertical detail.
 - **SP, LP and EP**: slower speeds give narrower tracks, a slightly noisier picture, more crosstalk and less tolerance for tracking errors and skew; flaws last longer, since the tape moves slower.
 - **Copies**: **Generation** dubs the picture from tape to tape up to three times, over a composite cable, recording and playing it back again each time.
+- **Rainbow noise**: the recording was made over a tape that wasn't erased, so the old recording's color shows through, as drifting stripes of changing color. **Intensity** goes from one narrow stripe to many of different widths; **Color** is how saturated they are. It stays for as long as it is on; switch it on and off at keyframes to have it only at a cut.
 
 ### Digital video
 

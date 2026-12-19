@@ -152,7 +152,7 @@ public enum VcrChannel {
 }
 
 /// One active line as the VCR reads it: where on the tape, by which head,
-/// in what state. Mirrors the GPU struct (11 × 4 bytes).
+/// in what state. Mirrors the GPU struct (13 × 4 bytes).
 public struct VcrLine: Equatable {
     /// The track's start on the tape (see `TapePosition`).
     public var originBase: Int32
@@ -174,6 +174,11 @@ public struct VcrLine: Equatable {
     public var colorBoost: Float
     /// And what the head's noise is raised by with it (`DeckParams.colorNoise`).
     public var colorNoise: Float
+    /// Rainbow noise (`RainbowNoise`): the old recording's line timing
+    /// against this line's, µs, and the share of its color that survives
+    /// here (0: the tape was erased).
+    public var oldShift: Float = 0
+    public var oldLevel: Float = 0
 
     public init(originBase: Int32, originOffset: Float, along0: Float, spacing: Float, grease: Float,
                 gain: Float, head: UInt32, delta0: Float = 0, deltaSlope: Float = 0, colorBoost: Float = 1,
@@ -201,6 +206,10 @@ public struct VcrFieldPlan {
     /// picture is recorded and played back through each in turn, then
     /// recorded onto this tape.
     public var earlier: [VcrFieldPlan] = []
+    /// Rainbow noise: how much of the old recordings is there (Intensity),
+    /// and the seconds since this recording started (they move).
+    public var oldAmount: Float = 0
+    public var oldTime: Float = 0
 
     public init(lines: [VcrLine], tape: TapeParams, deck: DeckParams, format: TapeFormat = .sp,
                 earlier: [VcrFieldPlan] = []) {
@@ -275,6 +284,7 @@ public final class VcrStage {
         var link: UInt32, lumaDelay: UInt32, nb0: Float, nb1: Float
         var nb2: Float, na1: Float, na2: Float, kb0: Float
         var kb1: Float, kb2: Float, ka1: Float, ka2: Float
+        var oldAmount: Float, oldTime: Float, oldPad0: Float, oldPad1: Float
     }
 
     /// A copying deck's composite input: a trap at the color subcarrier
@@ -393,7 +403,8 @@ public final class VcrStage {
             lumaDelay: UInt32(max(0, min(31, Self.inputChromaDelay - plan.ycMismatch))),
             nb0: Self.inputTrap[0], nb1: Self.inputTrap[1], nb2: Self.inputTrap[2],
             na1: Self.inputTrap[3], na2: Self.inputTrap[4],
-            kb0: ck[0], kb1: ck[1], kb2: ck[2], ka1: ck[3], ka2: ck[4])
+            kb0: ck[0], kb1: ck[1], kb2: ck[2], ka1: ck[3], ka2: ck[4],
+            oldAmount: plan.oldAmount, oldTime: plan.oldTime, oldPad0: 0, oldPad1: 0)
 
         let samples = rows * n
         let lineBytes = rows * MemoryLayout<VcrLine>.stride
@@ -491,7 +502,8 @@ public final class VcrStage {
                          roughness: t.roughness, pinhole: t.pinholeChance, flake: t.flakeChance,
                          burstAmp: 0, pitchUM: 0, headUM: 0, trackUM: 0, rowsPerTrack: 0,
                          azF: 0, azC: 0, headW: 0, pad1: 0, link: 0, lumaDelay: 0,
-                         nb0: 0, nb1: 0, nb2: 0, na1: 0, na2: 0, kb0: 0, kb1: 0, kb2: 0, ka1: 0, ka2: 0)
+                         nb0: 0, nb1: 0, nb2: 0, na1: 0, na2: 0, kb0: 0, kb1: 0, kb2: 0, ka1: 0, ka2: 0,
+                         oldAmount: 0, oldTime: 0, oldPad0: 0, oldPad1: 0)
         var raw: [Float] = []
         for p in points { raw += [Float(bitPattern: UInt32(bitPattern: p.base)), p.offset, p.y, 0] }
         let inBuf = device.makeBuffer(bytes: raw, length: raw.count * 4, options: .storageModeShared)!
@@ -535,6 +547,7 @@ public final class VcrStage {
         uint link, lumaDelay; float nb0, nb1;
         float nb2, na1, na2, kb0;
         float kb1, kb2, ka1, ka2;
+        float oldAmount, oldTime, oldPad0, oldPad1;
     };
     inline float bq(thread float4& s, float x, float b0, float b1, float b2, float a1, float a2) {
         float y = b0 * x + b1 * s.x + b2 * s.y - a1 * s.z - a2 * s.w;
@@ -545,6 +558,7 @@ public final class VcrStage {
         int originBase; float originOffset; float along0; float spacing;
         float grease; float gain; uint head; float delta0; float deltaSlope; float colorBoost;
         float colorNoise;
+        float oldShift; float oldLevel;
     };
 
     // (cos, sin) of an angle a turned on by q quarter turns.
@@ -910,6 +924,70 @@ public final class VcrStage {
         seg[i + 1u] = float4(gF[1], gC[1], gF[2], gC[2]);
     }
 
+    // ---- rainbow noise: the recordings that were there before ----
+    // What is left of them comes as bands (RainbowNoise.swift): band `k`'s
+    // color at the old timing `tx` (µs), `v` of the way down the picture.
+    // Returns the color (xy), where in its own line that is (z, µs: also its
+    // carrier's phase) and how many lines along (w). As Intensity rises
+    // more of them are there:
+    //   0     the last recording's burst: the stripe, 2.5 µs wide;
+    //   1-3   the bursts of recordings before that one, fainter, each at
+    //         its own timing, drifting and wandering on its own (smooth
+    //         noise);
+    //   4-5   things in the old picture with strong color, 3.5-8 µs wide;
+    //   6-7   and large ones, 9-20 µs.
+    // The picture's things have soft, uneven edges (two octaves of noise
+    // down the picture), don't fill the height, sway a little, and change
+    // place, size and hue when the old recording cuts to another shot
+    // (held values, each for 1.5-5 s).
+    constant uint OLD_BANDS = 8u;
+    inline float4 oldBand(uint k, float tx, float v, constant VcrU& U) {
+        uint s = U.seed ^ 0x52414eu;
+        uint key = 300u + 16u * k;
+        float amt = U.oldAmount, t = U.oldTime;
+        float start = BURST_S, width = BURST_E - BURST_S, off = 0.0, soft = 0.0, gate;
+        float2 c = BURST_DIR * U.burstAmp;
+        if (k == 0u) {
+            gate = saturate(amt / 0.08);
+        } else if (k < 4u) {
+            gate = saturate((amt - (0.2 + 0.25 * float(k - 1u))) / 0.12);
+            if (gate <= 0.0) return float4(0.0);
+            gate *= 0.35 + 0.45 * tuni(s, key, 0, 0);
+            float tw = t * 0.35;
+            int ti = int(floor(tw));
+            off = U.lineUS * tuni(s, key + 1u, 0, 0) + t * 90.0 * (tuni(s, key + 2u, 0, 0) - 0.5)
+                + 8.0 * (2.0 * noise1(s, key + 3u, ti, tw - float(ti)) - 1.0);
+        } else {
+            bool wide = k >= 6u;
+            float th = wide ? (k == 6u ? 0.78 : 0.9) : (k == 4u ? 0.35 : 0.6);
+            gate = saturate((amt - th) / 0.12);
+            if (gate <= 0.0) return float4(0.0);
+            float te = t / (1.5 + 3.5 * tuni(s, key, 0, 0)) + tuni(s, key + 1u, 0, 0);
+            int e = int(floor(te));
+            width = wide ? 9.0 + 11.0 * tuni(s, key + 2u, e, 0) : 3.5 + 4.5 * tuni(s, key + 2u, e, 0);
+            float tw = t * 0.5;
+            int ti = int(floor(tw));
+            float y1 = v * 3.0, y2 = v * 9.0, y3 = v * 2.5;
+            int i1 = int(floor(y1)), i2 = int(floor(y2)), i3 = int(floor(y3));
+            float wob = (2.0 * noise1(s, key + 5u, i1 + e * 37, y1 - float(i1)) - 1.0)
+                + 0.5 * (2.0 * noise1(s, key + 6u, i2 + e * 53, y2 - float(i2)) - 1.0);
+            start = ACT_S + (ACT_L - width) * tuni(s, key + 3u, e, 0)
+                + (wide ? 3.0 : 1.5) * (2.0 * noise1(s, key + 4u, ti, tw - float(ti)) - 1.0)
+                + (wide ? 2.5 : 1.0) * wob;
+            gate *= smoothstep(0.3, 0.5, noise1(s, key + 7u, i3 + e * 71, y3 - float(i3)));
+            float ph = 6.2831853 * tuni(s, key + 8u, e, 0);
+            c = (1.1 + 0.7 * tuni(s, key + 9u, e, 0)) * U.burstAmp * float2(cos(ph), sin(ph));
+            soft = 0.6;
+        }
+        float w = (tx + off) / U.lineUS;
+        float wl = floor(w);
+        float uo = (w - wl) * U.lineUS;
+        float in = soft > 0.0
+            ? smoothstep(start - soft, start + soft, uo) * (1.0 - smoothstep(start + width - soft, start + width + soft, uo))
+            : float(uo >= start && uo < start + width);
+        return float4(c * (gate * in), uo, wl);
+    }
+
     // ---- 3: what is magnetized under the head, and how far away ----
     // Each track's FM, and its chroma turned the way its own head turned
     // it, mixed in the head's shares of them. A neighbor's lines sit 1.5
@@ -951,6 +1029,27 @@ public final class VcrStage {
             float2 c2 = iq[s];
             float under = U.chromaLevel * (c2.x * cs.x - c2.y * cs.y);
             acc += gF[k3] * rf[s] + gC[k3] * under;
+        }
+        // Rainbow noise: what is left of the recording before this one,
+        // where the tape wasn't erased. Its color-under at its own timing:
+        // the same carrier (40 cycles a line), so the old timing is also
+        // its phase. Of its tracks, those of this head's azimuth come back
+        // turned the way this head's own are; the others' color the comb
+        // filter cancels, so they are left out.
+        float old = lines[gid.y].oldLevel;
+        if (old > 0.0) {
+            float tx = (float(gid.x) + 0.5) * U.dt + lines[gid.y].oldShift;
+            float v = float(gid.y) / float(U.rows);
+            float sum = 0.0;
+            for (uint k = 0u; k < OLD_BANDS; k++) {
+                float4 b = oldBand(k, tx, v, U);
+                if (b.x != 0.0 || b.y != 0.0) {
+                    float ao = U.cuStep * b.z / U.dt;
+                    float2 cs = quarter(cos(ao), sin(ao), turns(own, int(gid.y) + int(b.w)));
+                    sum += b.x * cs.x - b.y * cs.y;
+                }
+            }
+            acc += (gC[0] + gC[1] + gC[2]) * old * U.chromaLevel * sum;
         }
         mag[gid.y * U.n + gid.x] = float2(acc, a.x);
     }

@@ -234,6 +234,10 @@ public final class ReceiverSimulator {
     private var foldCache: [(field: Int64, folds: [TapeSurface.Fold])] = []
     /// Each deck's drum shape (drumLumps), by its seed.
     private var lumpCache: [(seed: UInt64, lumps: [(size: Double, phase: Double)])] = []
+    /// When the recording with rainbow noise started (seconds): the moment
+    /// Rainbow noise was switched on, so a keyframe can start it at a cut.
+    private var rainbowStart: Double?
+    private var rainbowTable: (noise: RainbowNoise, table: [Double])?
     /// Within-field line where a healthy, locked set's vertical oscillator
     /// fires; the picture's vertical framing is relative to it.
     public let nominalTrigger: Int
@@ -269,6 +273,7 @@ public final class ReceiverSimulator {
         deck.reset(atField: 0)
         transport.reset()
         foldCache = []
+        rainbowStart = nil
     }
 
     /// Complete simulation state at a moment — small enough to keep one per
@@ -288,6 +293,7 @@ public final class ReceiverSimulator {
         fileprivate let thetaLog: [Double]
         fileprivate let deck: DeckSimulator.Snapshot
         fileprivate let transport: TransportSimulator.Snapshot
+        fileprivate let rainbowStart: Double?
     }
 
     /// `at`: the moment the set was advanced to, when the snapshot should
@@ -297,7 +303,7 @@ public final class ReceiverSimulator {
         Snapshot(time: moment ?? time, r: r, theta: theta, integ: integ, vPhase: vPhase, vInteg: vInteg,
                  vAbove: vAbove, gateErr: gateErr, gateLog: gateLog,
                  triggers: triggers, thetaLog: thetaLog, deck: deck.snapshot(),
-                 transport: transport.snapshot())
+                 transport: transport.snapshot(), rainbowStart: rainbowStart)
     }
 
     public func restore(_ s: Snapshot) {
@@ -307,6 +313,7 @@ public final class ReceiverSimulator {
         deck.restore(s.deck)
         transport.restore(s.transport)
         foldCache = []
+        rainbowStart = s.rainbowStart
     }
 
     /// Run the set forward to `time` with `settings` in force since the
@@ -315,6 +322,10 @@ public final class ReceiverSimulator {
         let k = Knobs(settings, raster: raster)
         if k.tape != knobs.tape || k.transport.format != knobs.transport.format { foldCache = [] }
         knobs = k
+        // The recording starts when Rainbow noise is switched on (at time
+        // zero, if it was on from the start).
+        if k.rainbow == nil { rainbowStart = nil }
+        else if rainbowStart == nil { rainbowStart = max(0, self.time) }
         deck.update(settings)
         transport.update(settings)
         let target = (time + Self.warmup) * usPerSecond
@@ -868,6 +879,15 @@ public final class ReceiverSimulator {
         let fmt = k.transport.format
         var lines: [VcrLine] = []
         lines.reserveCapacity(raster.activeLines)
+        var old: (noise: RainbowNoise, table: [Double], start: Double)?
+        if let noise = k.rainbow, let start = rainbowStart {
+            if rainbowTable?.noise != noise { rainbowTable = (noise, noise.timingTable()) }
+            let need = fieldTime((f + 1) * Int64(L)) - Self.warmup - start
+            if need * 1000 > Double(rainbowTable!.table.count - 3) {
+                noise.extend(&rainbowTable!.table, seconds: need * 2)
+            }
+            old = (noise, rainbowTable!.table, start)
+        }
         for y in 0..<raster.activeLines {
             let j = f * Int64(L) + Int64(raster.vbiLines + y)
             let read = trackPlace(j, u: 0)
@@ -886,8 +906,19 @@ public final class ReceiverSimulator {
                 head: UInt32(h),
                 delta0: Float(d0), deltaSlope: Float(d1 - d0),
                 colorBoost: k.deck.colorBoost(h, tape: k.tape), colorNoise: k.deck.colorNoise(h)))
+            if let old {
+                let o = old.noise.line(t: fieldTime(j) - Self.warmup - old.start,
+                                       down: read.along / TapeGeometry.trackLength, field: read.field,
+                                       table: old.table)
+                lines[y].oldShift = o.shift
+                lines[y].oldLevel = o.level
+            }
         }
         var plan = VcrFieldPlan(lines: lines, tape: k.tape, deck: k.deck, format: fmt)
+        if let old {
+            plan.oldAmount = old.noise.amount
+            plan.oldTime = Float(fieldTime(f * Int64(L)) - Self.warmup - old.start)
+        }
         if k.generations > 0 {
             plan.earlier = (1...k.generations).map { dubPlan(field: f, generation: $0) }
             plan.linked = true
@@ -1015,6 +1046,8 @@ struct Knobs {
     let headSwitch: Double
     /// The deck's dropout compensator is on.
     let dropoutCompensation: Bool
+    /// The recording was started over an un-erased tape.
+    let rainbow: RainbowNoise?
     let captions: Bool
     /// Burst-key loop rate per raster line (~6 NTSC lines).
     let gateAlpha: Double
@@ -1078,6 +1111,7 @@ struct Knobs {
         generations = min(3, max(0, Int(settings["tape_generation"].rounded())))
         headSwitch = settings["head_switch"]
         dropoutCompensation = settings.flag("dropout_compensation")
+        rainbow = RainbowNoise(settings)
         captions = settings.flag("closed_captions")
         gateAlpha = 1 - exp(-1 / (6 * s))
         chromaAlpha = 1 - exp(-1 / (4 * s))

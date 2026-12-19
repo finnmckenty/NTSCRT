@@ -79,7 +79,11 @@ private struct VcrSection: View {
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.leading, 12).padding(.top, i == 0 ? 0 : 4)
                     }
+                    // Intensity and Color act on the rainbow noise.
+                    let idle = (param.id == "rainbow_intensity" || param.id == "rainbow_color")
+                        && !state.glitchSettings.flag("rainbow_noise")
                     GlitchControl(param: param)
+                        .opacity(idle ? 0.4 : 1)
                 }
             }
         }

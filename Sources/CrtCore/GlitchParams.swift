@@ -186,6 +186,22 @@ public struct GlitchParam: Identifiable, Sendable {
             kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
             help: "A film smeared on the tape, holding the heads off it. Spacing costs the short-wavelength picture signal far more than the long-wavelength color, so the picture breaks into noise while color survives and smears. It rubs off onto the heads, too."),
 
+        // What it was recorded over (RainbowNoise.swift).
+        GlitchParam(
+            id: "rainbow_noise", label: "Rainbow noise", group: .tape, kind: .toggle, defaultValue: 0,
+            help: "The recording was made over a tape that already had something on it, and the old recording's color shows through the new picture: a stripe of color that leans and races across for the first second while the deck gets up to speed, then stands upright and drifts, its hue changing down the picture and from moment to moment. It is there for as long as this is on, and starts with the picture; switch it on and off at keyframes to have it start at a cut or come and go.",
+            section: "Recorded over"),
+        GlitchParam(
+            id: "rainbow_intensity", label: "Intensity", group: .tape,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0.5,
+            help: "How much of what was on the tape before comes through. Low, it is the one narrow stripe. Turn it up and more join it: more narrow stripes that drift on their own, then wider bands of the old picture's color that shift and change. Needs Rainbow noise.",
+            section: "Recorded over"),
+        GlitchParam(
+            id: "rainbow_color", label: "Color", group: .tape,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0.5,
+            help: "How strong the stripes' color is: how much of the old color survived under the new recording. Needs Rainbow noise.",
+            section: "Recorded over"),
+
         // The deck: its heads...
         GlitchParam(
             id: "head_wear", label: "Head wear", group: .deck,
