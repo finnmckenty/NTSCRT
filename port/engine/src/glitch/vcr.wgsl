@@ -26,11 +26,13 @@ struct VcrU {
     // high-pass's step per sample.
     l2b0: f32, l2b1: f32, l2b2: f32, l2a1: f32,
     l2a2: f32, docStep: f32, ncClip: f32, ncStep: f32,
+    // Rainbow noise (rainbow.rs): Intensity, and seconds since it began.
+    oldAmount: f32, oldTime: f32, oldPad0: f32, oldPad1: f32,
 };
 struct VcrLine {
     originBase: i32, originOffset: f32, along0: f32, spacing: f32,
     grease: f32, gain: f32, head: u32, delta0: f32, deltaSlope: f32, colorBoost: f32,
-    colorNoise: f32,
+    colorNoise: f32, oldShift: f32, oldLevel: f32,
 };
 
 @group(0) @binding(0) var<uniform> U: VcrU;
@@ -472,7 +474,99 @@ fn vcr_magnet(@builtin(global_invocation_id) gid: vec3<u32>) {
         let under = U.chromaLevel * (c2.x * cs.x - c2.y * cs.y);
         acc += gF[k3] * rf[s] + gC[k3] * under;
     }
+    // Rainbow noise: what is left of the recordings before this one. Their
+    // color-under at their own timing: the same carrier (40 cycles a line),
+    // so the old timing is also its phase. Of their tracks, those of this
+    // head's azimuth come back turned the way this head's own are; the
+    // others' color the comb filter cancels, so they are left out.
+    let old = lines[gid.y].oldLevel;
+    if (old > 0.0) {
+        let tx = (f32(gid.x) + 0.5) * U.dt + lines[gid.y].oldShift;
+        let v = f32(gid.y) / f32(U.rows);
+        var sum = 0.0;
+        for (var kb = 0u; kb < OLD_BANDS; kb++) {
+            let b = oldBand(kb, tx, v);
+            if (b.x != 0.0 || b.y != 0.0) {
+                let ao = U.cuStep * b.z / U.dt;
+                let cs = quarter(cos(ao), sin(ao), turns(own, i32(gid.y) + i32(b.w)));
+                sum += b.x * cs.x - b.y * cs.y;
+            }
+        }
+        acc += (gC[0] + gC[1] + gC[2]) * old * U.chromaLevel * sum;
+    }
     mag[gid.y * U.n + gid.x] = vec2<f32>(acc, a.x);
+}
+
+// ---- rainbow noise: the recordings that were there before ----
+// What is left of them comes as bands (the Mac's oldBand; rainbow.rs): band
+// `k`'s color at the old timing `tx` (µs), `v` of the way down the picture.
+// Returns the color (xy), where in its own line that is (z, µs: also its
+// carrier's phase) and how many lines along (w). As Intensity rises more of
+// them are there: 0 the last recording's burst (the stripe, 2.5 µs); 1-3 the
+// bursts of recordings before it, fainter, each at its own timing, drifting
+// and wandering on its own; 4-5 things in the old picture with strong color,
+// 3.5-8 µs wide; 6-7 large ones, 9-20 µs. The picture's things have soft,
+// uneven edges, don't fill the height, sway a little, and change place, size
+// and hue when the old recording cuts to another shot.
+const OLD_BANDS: u32 = 8u;
+fn oldBand(k: u32, tx: f32, v: f32) -> vec4<f32> {
+    let s = U.seed ^ 0x52414eu;
+    let key = 300u + 16u * k;
+    let amt = U.oldAmount;
+    let t = U.oldTime;
+    var start = BURST_S;
+    var width = BURST_E - BURST_S;
+    var off = 0.0;
+    var soft = 0.0;
+    var gate = 0.0;
+    var c = BURST_DIR * U.burstAmp;
+    if (k == 0u) {
+        gate = saturate(amt / 0.08);
+    } else if (k < 4u) {
+        gate = saturate((amt - (0.2 + 0.25 * f32(k - 1u))) / 0.12);
+        if (gate <= 0.0) { return vec4<f32>(0.0); }
+        gate *= 0.35 + 0.45 * tuni(s, key, 0, 0);
+        let tw = t * 0.35;
+        let ti = i32(floor(tw));
+        off = U.lineUS * tuni(s, key + 1u, 0, 0) + t * 90.0 * (tuni(s, key + 2u, 0, 0) - 0.5)
+            + 8.0 * (2.0 * noise1(s, key + 3u, ti, tw - f32(ti)) - 1.0);
+    } else {
+        let wide = k >= 6u;
+        var th = 0.35;
+        if (k == 5u) { th = 0.6; }
+        if (k == 6u) { th = 0.78; }
+        if (k == 7u) { th = 0.9; }
+        gate = saturate((amt - th) / 0.12);
+        if (gate <= 0.0) { return vec4<f32>(0.0); }
+        let te = t / (1.5 + 3.5 * tuni(s, key, 0, 0)) + tuni(s, key + 1u, 0, 0);
+        let e = i32(floor(te));
+        width = select(3.5 + 4.5 * tuni(s, key + 2u, e, 0), 9.0 + 11.0 * tuni(s, key + 2u, e, 0), wide);
+        let tw = t * 0.5;
+        let ti = i32(floor(tw));
+        let y1 = v * 3.0;
+        let y2 = v * 9.0;
+        let y3 = v * 2.5;
+        let i1 = i32(floor(y1));
+        let i2 = i32(floor(y2));
+        let i3 = i32(floor(y3));
+        let wob = (2.0 * noise1(s, key + 5u, i1 + e * 37, y1 - f32(i1)) - 1.0)
+            + 0.5 * (2.0 * noise1(s, key + 6u, i2 + e * 53, y2 - f32(i2)) - 1.0);
+        start = ACT_S + (ACT_L - width) * tuni(s, key + 3u, e, 0)
+            + select(1.5, 3.0, wide) * (2.0 * noise1(s, key + 4u, ti, tw - f32(ti)) - 1.0)
+            + select(1.0, 2.5, wide) * wob;
+        gate *= smoothstep(0.3, 0.5, noise1(s, key + 7u, i3 + e * 71, y3 - f32(i3)));
+        let ph = 6.2831853 * tuni(s, key + 8u, e, 0);
+        c = (1.1 + 0.7 * tuni(s, key + 9u, e, 0)) * U.burstAmp * vec2<f32>(cos(ph), sin(ph));
+        soft = 0.6;
+    }
+    let w = (tx + off) / U.lineUS;
+    let wl = floor(w);
+    let uo = (w - wl) * U.lineUS;
+    var inside = select(0.0, 1.0, uo >= start && uo < start + width);
+    if (soft > 0.0) {
+        inside = smoothstep(start - soft, start + soft, uo) * (1.0 - smoothstep(start + width - soft, start + width + soft, uo));
+    }
+    return vec4<f32>(c * (gate * inside), uo, wl);
 }
 
 // ---- 4: the head reads it: spacing and gap losses, plus noise ----

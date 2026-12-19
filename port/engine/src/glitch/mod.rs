@@ -8,6 +8,7 @@
 pub mod composite;
 pub mod deck;
 pub mod params;
+pub mod rainbow;
 pub mod receiver;
 pub mod stage;
 pub mod tape;

@@ -61,11 +61,12 @@ fn field_plans_match_the_mac() {
             assert_eq!(m.len(), lines.len(), "{name}: {what} lines");
             for (y, (m, l)) in m.iter().zip(lines).enumerate() {
                 let ours = [l.origin_base as f64, l.origin_offset as f64, l.along0 as f64, l.spacing as f64, l.grease as f64, l.gain as f64, l.head as f64,
-                            l.delta0 as f64, l.delta_slope as f64, l.color_boost as f64, l.color_noise as f64];
+                            l.delta0 as f64, l.delta_slope as f64, l.color_boost as f64, l.color_noise as f64, l.old_shift as f64, l.old_level as f64];
                 assert_eq!(m.as_array().unwrap().len(), ours.len(), "{name}: {what} line {y}: fields");
                 for (i, (a, b)) in m.as_array().unwrap().iter().zip(ours).enumerate() {
                     // The head's offset is a difference of tape positions: f32 on both sides.
-                    let ok = if i >= 7 { (a.as_f64().unwrap() - b).abs() <= 1e-5 } else { close(a.as_f64().unwrap(), b) };
+                    // (Rainbow noise's timing, µs: summed over the seconds before.)
+                    let ok = if i == 11 { (a.as_f64().unwrap() - b).abs() <= 1e-3 } else if i >= 7 { (a.as_f64().unwrap() - b).abs() <= 1e-5 } else { close(a.as_f64().unwrap(), b) };
                     assert!(ok, "{name}: {what} line {y} field {i}: Mac {a}, ours {b}");
                 }
             }
@@ -75,6 +76,7 @@ fn field_plans_match_the_mac() {
         if let Some(v) = &plan.vcr {
             let m = &mac["vcrInfo"];
             assert_eq!([m["linked"].as_i64().unwrap(), m["ycMismatch"].as_i64().unwrap(), m["speed"].as_i64().unwrap()], info(v.linked, v.yc_mismatch, v.format.speed), "{name}: VCR");
+            assert!(close(m["oldAmount"].as_f64().unwrap(), v.old_amount as f64) && (m["oldTime"].as_f64().unwrap() - v.old_time as f64).abs() < 1e-4, "{name}: rainbow noise");
         }
         let earlier = mac["earlier"].as_array().unwrap();
         let ours = plan.vcr.as_ref().map(|v| v.earlier.as_slice()).unwrap_or(&[]);

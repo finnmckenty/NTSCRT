@@ -13,6 +13,7 @@ use std::f64::consts::PI;
 
 use super::deck::{DeckParams, DeckSimulator, DeckSnapshot};
 use super::params::GlitchSettings;
+use super::rainbow::RainbowNoise;
 use super::tape::{as_before, folds, smoothstep, tape_at_with, Fold, TapeGeometry, TapeParams, TapePosition};
 use super::transport::{TransportParams, TransportSimulator, TransportSnapshot};
 use super::vcr::{carrier_to_noise_db, channel_gain, color_under_mhz, VcrFieldPlan, VcrLine, SYNC_TIP_MHZ};
@@ -157,7 +158,7 @@ fn uni(seed: u64, purpose: u64, a: i64) -> f64 {
 }
 
 #[inline(always)]
-fn gauss(seed: u64, purpose: u64, a: i64, b: i64) -> f64 {
+pub(crate) fn gauss(seed: u64, purpose: u64, a: i64, b: i64) -> f64 {
     let u1 = uniform(seed, purpose, a, b).max(1e-12);
     let u2 = uniform(seed, purpose.wrapping_add(0x51), a, b);
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
@@ -214,6 +215,8 @@ struct Knobs {
     transport: TransportParams,
     /// Copies the tape was dubbed through before this one (0: the original).
     generations: i64,
+    /// Rainbow noise, when it is on (rainbow.rs).
+    rainbow: Option<RainbowNoise>,
     head_switch: f64,
     /// The deck's dropout compensator is on.
     dropout_compensation: bool,
@@ -266,6 +269,7 @@ impl Knobs {
             deck: DeckParams::new(settings),
             transport: TransportParams::new(settings),
             generations: (settings.get("tape_generation").round() as i64).clamp(0, 3),
+            rainbow: RainbowNoise::new(settings),
             head_switch: settings.get("head_switch"),
             dropout_compensation: settings.flag("dropout_compensation"),
             captions: settings.flag("closed_captions"),
@@ -344,6 +348,7 @@ pub struct Snapshot {
     theta_log: Vec<f64>,
     deck: DeckSnapshot,
     transport: TransportSnapshot,
+    rainbow_start: Option<f64>,
 }
 
 pub struct Simulator {
@@ -372,6 +377,10 @@ pub struct Simulator {
     fold_cache: std::cell::RefCell<Vec<(i64, Vec<Fold>)>>,
     /// Each deck's drum shape (drum_lumps), by its seed.
     lump_cache: std::cell::RefCell<Vec<(u64, [(f64, f64); 11])>>,
+    /// When the recording with rainbow noise started (seconds): the moment
+    /// Rainbow noise was switched on, so a keyframe can start it at a cut.
+    rainbow_start: Option<f64>,
+    rainbow_table: std::sync::Mutex<Option<(RainbowNoise, Vec<f64>)>>,
     /// Within-field line where a healthy, locked set's vertical oscillator fires.
     pub nominal_trigger: usize,
 }
@@ -418,6 +427,8 @@ impl Simulator {
             transport: TransportSimulator::new(l, seed, &GlitchSettings::default()),
             fold_cache: Default::default(),
             lump_cache: Default::default(),
+            rainbow_start: None,
+            rainbow_table: Default::default(),
             nominal_trigger: 0,
         }
     }
@@ -450,6 +461,7 @@ impl Simulator {
         self.deck.reset(0);
         self.transport.reset();
         self.fold_cache.borrow_mut().clear();
+        self.rainbow_start = None;
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -474,6 +486,7 @@ impl Simulator {
             theta_log: self.theta_log.clone(),
             deck: self.deck.snapshot(),
             transport: self.transport.snapshot(),
+            rainbow_start: self.rainbow_start,
         }
     }
 
@@ -490,6 +503,7 @@ impl Simulator {
         self.theta_log = s.theta_log.clone();
         self.deck.restore(&s.deck);
         self.transport.restore(&s.transport);
+        self.rainbow_start = s.rainbow_start;
         self.fold_cache.borrow_mut().clear();
     }
 
@@ -500,6 +514,13 @@ impl Simulator {
             self.fold_cache.borrow_mut().clear();
         }
         self.knobs = k;
+        // The recording starts when Rainbow noise is switched on (at time
+        // zero, if it was on from the start).
+        if self.knobs.rainbow.is_none() {
+            self.rainbow_start = None;
+        } else if self.rainbow_start.is_none() {
+            self.rainbow_start = Some(self.time().max(0.0));
+        }
         self.deck.update(settings);
         self.transport.update(settings);
         let target = (time + Self::WARMUP) * self.us_per_second;
@@ -1100,6 +1121,23 @@ impl Simulator {
         let k = &self.knobs;
         let l = self.l as i64;
         let fmt = k.transport.format;
+        // Rainbow noise: the old recording's timing table, long enough for
+        // this field.
+        let mut cache = self.rainbow_table.lock().expect("rainbow table");
+        let old = match (k.rainbow, self.rainbow_start) {
+            (Some(noise), Some(start)) => {
+                if cache.as_ref().map(|c| c.0) != Some(noise) {
+                    *cache = Some((noise, noise.timing_table(30.0)));
+                }
+                let table = &mut cache.as_mut().expect("just set").1;
+                let need = self.field_time((f + 1) * l) - Self::WARMUP - start;
+                if need * 1000.0 > table.len() as f64 - 3.0 {
+                    noise.extend(table, need * 2.0);
+                }
+                Some((noise, &*table, start))
+            }
+            _ => None,
+        };
         let lines = (0..self.raster.active_lines as i64)
             .map(|y| {
                 let j = f * l + self.raster.vbi_lines as i64 + y;
@@ -1109,6 +1147,10 @@ impl Simulator {
                 let origin = TapePosition::new(TapeGeometry::track_origin(field, fmt), 0.0);
                 let d0 = self.head_delta(j, along, field);
                 let d1 = self.head_delta(j, along + 1.0, field);
+                let (shift, level) = match &old {
+                    Some((noise, table, start)) => noise.line(self.field_time(j) - Self::WARMUP - start, along / TapeGeometry::track_length(), field, table),
+                    None => (0.0, 0.0),
+                };
                 VcrLine {
                     origin_base: origin.base,
                     origin_offset: origin.offset,
@@ -1121,10 +1163,16 @@ impl Simulator {
                     delta_slope: (d1 - d0) as f32,
                     color_boost: k.deck.color_boost(h, &k.tape),
                     color_noise: k.deck.color_noise(h),
+                    old_shift: shift,
+                    old_level: level,
                 }
             })
             .collect();
         let mut plan = VcrFieldPlan::new(lines, k.tape, k.deck, fmt);
+        if let Some((noise, _, start)) = old {
+            plan.old_amount = noise.amount;
+            plan.old_time = (self.field_time(f * l) - Self::WARMUP - start) as f32;
+        }
         if k.generations > 0 {
             plan.earlier = (1..=k.generations).map(|g| self.dub_plan(f, g)).collect();
             plan.linked = true;

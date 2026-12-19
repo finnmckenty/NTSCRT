@@ -25,7 +25,7 @@ func lines(_ p: VcrFieldPlan?) -> [[Double]] {
     (p?.lines ?? []).map {
         [Double($0.originBase), Double($0.originOffset), Double($0.along0), Double($0.spacing),
          Double($0.grease), Double($0.gain), Double($0.head), Double($0.delta0), Double($0.deltaSlope), Double($0.colorBoost),
-         Double($0.colorNoise)]
+         Double($0.colorNoise), Double($0.oldShift), Double($0.oldLevel)]
     }
 }
 let vcr = lines(plan.vcr)
@@ -34,7 +34,8 @@ let earlier = (plan.vcr?.earlier ?? []).map { g -> [String: Any] in
     ["lines": lines(g), "linked": g.linked ? 1 : 0, "ycMismatch": g.ycMismatch, "speed": g.format.speed]
 }
 let vcrInfo: [String: Any] = plan.vcr.map {
-    ["linked": $0.linked ? 1 : 0, "ycMismatch": $0.ycMismatch, "speed": $0.format.speed]
+    ["linked": $0.linked ? 1 : 0, "ycMismatch": $0.ycMismatch, "speed": $0.format.speed,
+     "oldAmount": Double($0.oldAmount), "oldTime": Double($0.oldTime)]
 } ?? [:]
 let out: [String: Any] = [
     "time": sim.time, "nominalTrigger": sim.nominalTrigger, "rows": rows, "vcr": vcr,

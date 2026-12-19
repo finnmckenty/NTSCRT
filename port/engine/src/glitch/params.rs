@@ -70,7 +70,7 @@ const fn slider(min: f64, max: f64, percent: bool, unit: &'static str) -> Kind {
     Kind::Slider { min, max, percent, unit }
 }
 
-pub const PARAMS: [GlitchParam; 37] = [
+pub const PARAMS: [GlitchParam; 40] = [
     // The antenna socket (composite.rs).
     GlitchParam { id: "rf", label: "RF input", group: Group::Reception, kind: Kind::Toggle, default: 0.0,
         help: "The picture reaches the TV on channel 3 through its antenna socket, as a game console or VCR sent it: one signal carrying brightness and color together, through the tuner, which the set has to pull apart again. Hard edges get colored fringes that differ from line to line and crawl, the finest detail goes, and the tuner's noise is in it. Signal strength, Ghost and Hum below act on that signal: the snow comes out colored and ragged, the ghost in whatever color its delay gives it. Boldest on a low Downscale (256 or 320 wide).", section: Some("Antenna socket") },
@@ -126,6 +126,13 @@ pub const PARAMS: [GlitchParam; 37] = [
         help: "The binder holding the oxide on has soaked up moisture and gone gummy in patches. The tape plays clean until a patch reaches the guides; then it sticks — edges shiver as it squeals, the top of the picture leans and noise creeps in as the tape drags — and tears loose with a sideways lurch. Turn it up for patches that come more often and hold harder. The gummy oxide also clogs the heads.", section: None },
     GlitchParam { id: "tape_vaseline", label: "Vaseline", group: Group::Tape, kind: slider(0.0, 1.0, true, ""), default: 0.0,
         help: "A film smeared on the tape, holding the heads off it. Spacing costs the short-wavelength picture signal far more than the long-wavelength color, so the picture breaks into noise while color survives and smears. It rubs off onto the heads, too.", section: None },
+    // What it was recorded over (rainbow.rs).
+    GlitchParam { id: "rainbow_noise", label: "Rainbow noise", group: Group::Tape, kind: Kind::Toggle, default: 0.0,
+        help: "The recording was made over a tape that already had something on it, and the old recording's color shows through the new picture: a stripe of color that leans and races across for the first second while the deck gets up to speed, then stands upright and drifts, its hue changing down the picture and from moment to moment. It is there for as long as this is on, and starts with the picture; switch it on and off at keyframes to have it start at a cut or come and go.", section: Some("Recorded over") },
+    GlitchParam { id: "rainbow_intensity", label: "Intensity", group: Group::Tape, kind: slider(0.0, 1.0, true, ""), default: 0.5,
+        help: "How much of what was on the tape before comes through. Low, it is the one narrow stripe. Turn it up and more join it: more narrow stripes that drift on their own, then wider bands of the old picture's color that shift and change. Needs Rainbow noise.", section: Some("Recorded over") },
+    GlitchParam { id: "rainbow_color", label: "Color", group: Group::Tape, kind: slider(0.0, 1.0, true, ""), default: 0.5,
+        help: "How strong the stripes' color is: how much of the old color survived under the new recording. Needs Rainbow noise.", section: Some("Recorded over") },
     GlitchParam { id: "head_wear", label: "Head wear", group: Group::Deck, kind: slider(0.0, 1.0, true, ""), default: 0.0,
         help: "Worn heads stand less proud of the drum and lose their grip on the tape. Black streaks trail bright edges first; then bands of snow and tearing drift through the picture and come and go, worst at the top and bottom, and the color gets noisy.", section: Some("Heads") },
     GlitchParam { id: "head_dirt", label: "Head dirt", group: Group::Deck, kind: slider(0.0, 1.0, true, ""), default: 0.0,

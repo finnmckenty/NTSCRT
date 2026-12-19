@@ -34,7 +34,16 @@ pub fn controls(ui: &mut egui::Ui, values: &mut GlitchSettings) -> bool {
                     ui.label(egui::RichText::new(p.section.unwrap_or_default()).small().weak());
                 }
                 section = p.section;
-                changed |= control(ui, p, values);
+                // Intensity and Color act on the rainbow noise.
+                let idle = matches!(p.id, "rainbow_intensity" | "rainbow_color") && !values.flag("rainbow_noise");
+                changed |= ui
+                    .scope(|ui| {
+                        if idle {
+                            ui.set_opacity(0.4);
+                        }
+                        control(ui, p, values)
+                    })
+                    .inner;
             }
         });
     }

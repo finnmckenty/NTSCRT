@@ -153,8 +153,8 @@ fn signalAt(line: i32, u: f32) -> Sig {
 // (composite.rs's TAP_RADIUS, TAP_LEFT, TAP_SPAN and SAMPLES_PER_CYCLE: a
 // test there holds these to them.)
 const SIG_AFTER: i32 = 27;   // the filter table's reach after the pixel
-const SIG_LEFT: i32 = 75;    // and before it, at its longest
-const SIG_SPAN: i32 = 103;
+const SIG_LEFT: i32 = 123;   // and before it, at its longest
+const SIG_SPAN: i32 = 151;
 const SIG_CYCLE: i32 = 6;    // samples in a subcarrier cycle
 
 // The signal at time t (µs) on a line, in its two parts: the brightness

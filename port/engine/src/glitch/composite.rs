@@ -42,8 +42,8 @@ const OFFSET_TILT: f64 = 2.0;
 const OFFSET_FADE: f64 = 0.5;
 /// Tuner smear: how many whole subcarrier cycles back the color comes from,
 /// and the weights' ratio at the top of the knob.
-const SMEAR_STEPS: usize = 8;
-const SMEAR_MOST: f64 = 0.9;
+const SMEAR_STEPS: usize = 16;
+const SMEAR_MOST: f64 = 0.95;
 const SMEAR_REACH: usize = SMEAR_STEPS * SAMPLES_PER_CYCLE;
 /// The filter table: from `TAP_LEFT` samples before the pixel to
 /// `TAP_RADIUS` after it.
@@ -307,7 +307,7 @@ mod tests {
         assert!((last_fringe - 2.2).abs() < 0.01);
     }
 
-    /// Tuner smear: the lateness grows evenly to about 0.9 µs; the table's
+    /// Tuner smear: the lateness grows to about 1.9 µs; the table's
     /// brightness columns never change and its color columns match them
     /// without smear.
     #[test]
@@ -324,7 +324,7 @@ mod tests {
             assert!(v > last + 0.12, "{k}");
             last = v;
         }
-        assert!((last - 0.92).abs() < 0.05);
+        assert!((last - 1.89).abs() < 0.08);
         let plain = signal(&[("rf", 1.0)]);
         let smeared = signal(&[("rf", 1.0), ("rf_smear", 1.0)]);
         let (p, q) = (plain.signal_taps(), smeared.signal_taps());

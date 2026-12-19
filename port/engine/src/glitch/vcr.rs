@@ -160,7 +160,7 @@ fn shelf(zero: f64, pole: f64) -> [f32; 3] {
     [((1.0 + a) / (1.0 + b)) as f32, ((1.0 - a) / (1.0 + b)) as f32, ((1.0 - b) / (1.0 + b)) as f32]
 }
 
-/// One active line as the VCR reads it (mirrors the GPU struct, 44 bytes).
+/// One active line as the VCR reads it (mirrors the GPU struct, 52 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VcrLine {
@@ -181,12 +181,16 @@ pub struct VcrLine {
     pub color_boost: f32,
     /// And what the head's noise is raised by with it (DeckParams::color_noise).
     pub color_noise: f32,
+    /// Rainbow noise (rainbow.rs): the old recording's line timing against
+    /// this one's, µs, and how much of its color survives here.
+    pub old_shift: f32,
+    pub old_level: f32,
 }
 
 impl Default for VcrLine {
     fn default() -> Self {
         Self { origin_base: 0, origin_offset: 0.0, along0: 0.0, spacing: 0.0, grease: 0.0, gain: 0.0, head: 0,
-               delta0: 0.0, delta_slope: 0.0, color_boost: 1.0, color_noise: 1.0 }
+               delta0: 0.0, delta_slope: 0.0, color_boost: 1.0, color_noise: 1.0, old_shift: 0.0, old_level: 0.0 }
     }
 }
 
@@ -207,11 +211,15 @@ pub struct VcrFieldPlan {
     /// picture is recorded and played back through each in turn, then
     /// recorded onto this tape.
     pub earlier: Vec<VcrFieldPlan>,
+    /// Rainbow noise: how much of the old recordings is there (Intensity),
+    /// and the seconds since this recording started (they move).
+    pub old_amount: f32,
+    pub old_time: f32,
 }
 
 impl VcrFieldPlan {
     pub fn new(lines: Vec<VcrLine>, tape: TapeParams, deck: DeckParams, format: TapeFormat) -> Self {
-        Self { lines, tape, deck, format, linked: false, yc_mismatch: 0, earlier: Vec::new() }
+        Self { lines, tape, deck, format, linked: false, yc_mismatch: 0, earlier: Vec::new(), old_amount: 0.0, old_time: 0.0 }
     }
 }
 
@@ -316,11 +324,12 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, raster: &Raster, width: u32, 
         0.0,
     ];
     let link: [u32; 2] = [plan.linked as u32, (input_chroma_delay() - plan.yc_mismatch).clamp(0, 31) as u32];
-    let tail: [f32; 18] = [
+    let tail: [f32; 22] = [
         trap[0], trap[1], trap[2], trap[3], trap[4], ck[0], ck[1], ck[2], ck[3], ck[4],
         lp2[0], lp2[1], lp2[2], lp2[3], lp2[4], doc_step, CANCELLER_IRE, nc_step,
+        plan.old_amount, plan.old_time, 0.0, 0.0,
     ];
-    let mut out = Vec::with_capacity(336);
+    let mut out = Vec::with_capacity(352);
     u32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     f32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     link.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
