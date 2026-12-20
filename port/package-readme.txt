@@ -29,5 +29,5 @@ Graphics... switches between DirectX 12, Vulkan and OpenGL. If something
 goes wrong, the details are in %LOCALAPPDATA%\NTSCRT\crash.log.
 
 This is an early build of the Windows port: every feature of the Mac app
-except ProRes export. NTSCRT is MIT-licensed (LICENSE); the shaders and libraries
+except ProRes export. NTSCRT is free software under the GNU GPL, version 3 or later (LICENSE); the shaders and libraries
 it carries keep their own licenses (THIRD_PARTY_NOTICES.md, licenses\).

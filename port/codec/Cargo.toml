@@ -3,7 +3,7 @@ name = "ntscrt-codec"
 version = "0.1.0"
 edition = "2021"
 description = "NTSCRT's Digital video stage for Windows: a port of the Mac's CrtCodec (camera + DCT / Video 1 codec)"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

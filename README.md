@@ -221,6 +221,10 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for the full developer setup (Swift + Rust 
 
 ## License
 
-NTSCRT is released under the [MIT License](LICENSE): use it, change it, and share it, including commercially, as long as the copyright notice comes along.
+NTSCRT is free software under the [GNU General Public License, version 3 or later](LICENSE). Copyright © 2026 Finn McKenty.
+
+- Use it for anything, including paid work. What you make with it is yours; the license doesn't cover your videos and pictures.
+- Change it and share it, including commercially. If you share a changed version, or software built on NTSCRT's code, share its source under the same license.
+- Versions up to 0.31.0 were released under the MIT License and stay under it.
 
 The bundled ntsc-rs, librashader and RetroArch shaders keep their own licenses. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them, and the full texts ship inside the app.

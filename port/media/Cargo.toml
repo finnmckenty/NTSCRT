@@ -3,7 +3,7 @@ name = "ntscrt-media"
 version = "0.1.0"
 edition = "2021"
 description = "Video in and out for NTSCRT on Windows (Media Foundation)"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

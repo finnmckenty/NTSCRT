@@ -79,7 +79,7 @@
     "vcr",
     "gif"
   ],
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "compatibility": {
     "platforms": [
       "darwin",

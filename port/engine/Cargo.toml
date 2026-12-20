@@ -3,7 +3,7 @@ name = "ntscrt-engine"
 version = "0.1.0"
 edition = "2021"
 description = "NTSCRT's pipeline for Windows: ntsc-rs, downscale and librashader on wgpu"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

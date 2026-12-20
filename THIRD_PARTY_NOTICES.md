@@ -1,6 +1,6 @@
 # Third-party notices
 
-NTSCRT's own code is MIT-licensed (see [LICENSE](LICENSE)). The app bundles the third-party software below, which keeps its own licenses. None of them requires NTSCRT itself to use a different license. The full texts are in [`licenses/`](licenses/), and the same folder ships inside the app (`NTSCRT.app/Contents/Resources/licenses`).
+NTSCRT's own code is licensed under the GNU General Public License, version 3 or later (see [LICENSE](LICENSE); versions up to 0.31.0 were MIT). The app bundles the third-party software below, which keeps its own licenses. All of their licenses allow being distributed together with GPL-3.0 software. The full texts are in [`licenses/`](licenses/), and the same folder ships inside the app (`NTSCRT.app/Contents/Resources/licenses`).
 
 ## ntsc-rs (the NTSC stage)
 

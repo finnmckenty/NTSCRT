@@ -3,7 +3,7 @@ name = "ntscrt-spike"
 version = "0.1.0"
 edition = "2021"
 description = "Windows-port spike: a still through ntscrt-engine, mirroring the Mac's crt-smoke"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

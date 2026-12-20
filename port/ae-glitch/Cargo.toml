@@ -3,7 +3,7 @@ name = "ntscrt-ae-glitch"
 version = "0.1.0"
 edition = "2021"
 description = "Spike: NTSCRT's Glitch + VCR stages as an After Effects / Premiere effect"
-license = "MIT"
+license = "GPL-3.0-or-later"
 publish = false
 
 [lib]
