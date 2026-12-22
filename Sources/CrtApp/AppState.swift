@@ -933,6 +933,15 @@ final class AppState {
         noteChainInputEdited()
     }
 
+    /// Fixed bitrate has no slider any more (Bitrate limit does its job):
+    /// off, at every keyframe too.
+    func clearFixedBitrate() {
+        for i in timelineKeys.indices where timelineKeys[i].digitalValues["fixed_bitrate"] != nil {
+            timelineKeys[i].digitalValues["fixed_bitrate"] = 0
+        }
+        setDigitalValue("fixed_bitrate", 0)
+    }
+
     func setDigitalEnabled(_ on: Bool) {
         // Switched on for the first time, the stage runs with the settings
         // it started with (`DigitalParam.startingValues`, the MiniDV tape
@@ -1011,6 +1020,7 @@ final class AppState {
         guard digitalEnabled else { return nil }
         var earlier: DigitalFrameVisitor?
         var makeEarlier: (() -> DigitalFrameVisitor?)?
+        var clip: Int?
         if let vs = videoSource {
             let key = "\(ObjectIdentifier(vs).hashValue)-\(String(describing: activeCrop))"
             if digitalClipFrames?.key != key {
@@ -1019,12 +1029,13 @@ final class AppState {
             earlier = digitalClipFrames?.frames.visitor
             let crop = activeCrop
             makeEarlier = { DigitalClipFrames(source: vs, crop: crop).visitor }
+            clip = key.hashValue
         }
         let input = DigitalFrameInput(
             frameIndex: digitalFrameIndex,
             captureSize: DigitalFrameInput.captureSize(width: width, height: height, downscale: downscaleSpec),
             sourceFPS: digitalSourceFPS, settings: digitalSettings, history: digitalHistory,
-            earlier: earlier, makeEarlier: makeEarlier)
+            earlier: earlier, makeEarlier: makeEarlier, source: clip)
         return (digitalStage, input)
     }
 

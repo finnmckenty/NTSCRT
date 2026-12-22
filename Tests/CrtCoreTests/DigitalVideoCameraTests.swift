@@ -272,6 +272,7 @@ extension DigitalVideoTests {
             switch p.kind {
             case .slider(let lo, let hi, _, _): XCTAssertTrue((lo...hi).contains(v), p.id)
             case .choice(let names): XCTAssertTrue((0..<names.count).contains(Int(v)), p.id)
+            case .seed: XCTAssertEqual(v, 1, p.id)
             }
         }
         // The controls' own defaults are something else: formats build on those.

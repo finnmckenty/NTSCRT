@@ -6,8 +6,10 @@ import Foundation
 // - Pictures are Y′CbCr (BT.601) with subsampled color, coded in 8×8 DCT
 //   blocks against the JPEG reference quantization tables.
 // - Keyframes are coded alone; between them each 16×16 macroblock is
-//   predicted from the previous picture by a motion vector, and only the
-//   quantized difference is sent.
+//   predicted from the previous picture by a motion vector (to half a
+//   pixel), and only the quantized difference is sent — or, where the
+//   previous picture has nothing like it, the block is sent whole.
+// - A cut gets a keyframe of its own, wherever it falls.
 // - The Block size control scales that whole structure: 4×4 or 16×16
 //   transforms, with macroblocks always twice the transform's size.
 // - The encoder and decoder each keep their own reference picture. They
@@ -115,10 +117,22 @@ enum CodecFrameKind: Equatable {
     case predicted
 }
 
-/// Motion vector of one macroblock, in luma pixels.
+/// Motion vector of one macroblock, in half luma pixels.
 struct MotionVector: Equatable, Hashable {
     var dx: Int32 = 0
     var dy: Int32 = 0
+}
+
+/// What a decoder gets of a predicted frame. Never changed once made, so
+/// copies of the state share it.
+struct CodedFrame {
+    let vectors: [MotionVector]
+    let whole: [Bool]
+    let residual: CodecPicture
+    /// The quantizer step (for the deblocking filter).
+    let step: Float
+    /// Enough of the picture moves for it to be worth repeating.
+    let moves: Bool
 }
 
 /// The codec's state between frames.
@@ -138,6 +152,13 @@ final class CodecState {
     /// The quantizer step of the picture the decoder shows (it stays the
     /// same picture through frames the encoder skips).
     var shownStep: Float = 0
+    /// Repeat motion: the frame the decoder is stuck on, and how many times
+    /// it has been given it again.
+    var repeated: (frame: CodedFrame, times: Int)?
+    /// The last keyframe or cut (repeats start over there), and how many
+    /// predicted frames have come since.
+    var restartedAt = 0
+    var sinceRestart = 0
 
     init(geometry: CodecGeometry) {
         self.geometry = geometry
@@ -152,6 +173,9 @@ final class CodecState {
         s.diverged = diverged
         s.bufferFill = bufferFill
         s.shownStep = shownStep
+        s.repeated = repeated
+        s.restartedAt = restartedAt
+        s.sinceRestart = sinceRestart
         return s
     }
 }
@@ -214,18 +238,55 @@ enum DigitalCodec {
         let block: Int
         /// The multiple of the reference tables.
         let scale: Float
+        /// Block averages kept fine whatever the scale (a stream with
+        /// keyframes), or quantized along with the rest (JPEG).
+        let fineAverages: Bool
 
-        init(quality: Double, squeeze: Float, block: Int = 8) {
-            self.init(scale: tableScale(quality: quality) * squeeze, block: block)
+        init(quality: Double, squeeze: Float, block: Int = 8, fineAverages: Bool = false) {
+            self.init(scale: tableScale(quality: quality) * squeeze, block: block, fineAverages: fineAverages)
         }
 
-        init(scale s: Float, block: Int = 8) {
+        init(scale s: Float, block: Int = 8, fineAverages: Bool = false) {
             self.block = block
+            self.fineAverages = fineAverages
             scale = s
             luma = table(lumaTable, block: block).map { max(1, ($0 * s).rounded()) }
             chroma = table(chromaTable, block: block).map { max(1, ($0 * s).rounded()) }
             inter = max(1, 16 * s * blockGain(block))
+            if fineAverages {
+                let average = averageStep(scale: s) * blockGain(block)
+                luma[0] = max(1, average.rounded()); chroma[0] = luma[0]
+            }
         }
+
+        /// The same kind of steps at another scale.
+        func at(scale s: Float) -> Steps { Steps(scale: s, block: block, fineAverages: fineAverages) }
+    }
+
+    /// The scale of a real encoder's coarsest quantizer (MPEG and H.263's
+    /// 31: a difference step of 62) — Quality 65%.
+    static let coarsestRealScale: Float = 62.0 / 16
+    /// The step of a block's average in a stream with keyframes. MPEG-1,
+    /// H.263 and MPEG-4 all send it in steps of 8 (one brightness level)
+    /// however coarse everything else gets, which is why starved video goes
+    /// soft and blocky but keeps its colors. Below Quality 65%, past where
+    /// real encoders stop, it coarsens too, slowly at first and by the
+    /// bottom as far as JPEG's would: flat slabs of the wrong color. (With
+    /// it held fine, everything under 45% looked the same.)
+    static func averageStep(scale: Float) -> Float {
+        8 * pow(max(1, scale / coarsestRealScale), 2.1)
+    }
+
+    /// A difference coefficient's level, as H.263 quantizes: nothing until
+    /// it passes 1.25 steps, so small changes and noise send nothing and
+    /// blocks go stale instead of filling with stray patterns.
+    @inline(__always) static func differenceLevel(_ c: Float, _ step: Float) -> Float {
+        let q = abs(c) / step - 0.25
+        return q < 1 ? 0 : (c < 0 ? -q.rounded(.down) : q.rounded(.down))
+    }
+    /// The value it decodes to: the middle of what rounds to that level.
+    @inline(__always) static func differenceValue(_ level: Float, _ step: Float) -> Float {
+        level == 0 ? 0 : (level < 0 ? level - 0.5 : level + 0.5) * step
     }
 
     /// A reference table for an n×n transform: each coefficient takes the
@@ -410,86 +471,239 @@ enum DigitalCodec {
 
     static let searchRange = 24
 
+    /// As `sad`, against the reference displaced by half pixels: between
+    /// pixels, the mean of the two (or four) around.
+    @inline(__always)
+    static func halfSAD(_ src: CodecPlane, _ ref: CodecPlane, bx: Int, by: Int,
+                        hx: Int, hy: Int, limit: Float, size m: Int) -> Float {
+        let fx = hx & 1, fy = hy & 1
+        let rx = bx + (hx >> 1), ry = by + (hy >> 1)
+        if fx == 0 && fy == 0 { return sad(src, ref, bx: bx, by: by, dx: hx >> 1, dy: hy >> 1, limit: limit, size: m) }
+        let w = src.width
+        var total: Float = 0
+        let inside = rx >= 0 && ry >= 0 && rx + m + 1 <= ref.width && ry + m + 1 <= ref.height
+        for y in 0..<m {
+            let s = src.data + (by + y) * w + bx
+            if inside {
+                let a = ref.data + (ry + y) * w + rx, b = a + fy * w
+                for x in 0..<m { total += abs(s[x] - (a[x] + a[x + fx] + b[x] + b[x + fx]) / 4) }
+            } else {
+                for x in 0..<m {
+                    let v = ref.clamped(rx + x, ry + y) + ref.clamped(rx + x + fx, ry + y)
+                        + ref.clamped(rx + x, ry + y + fy) + ref.clamped(rx + x + fx, ry + y + fy)
+                    total += abs(s[x] - v / 4)
+                }
+            }
+            if total >= limit { return total }
+        }
+        return total
+    }
+
+    /// Bits one part of a vector costs, sent as its change from the one
+    /// before (half pixels).
+    @inline(__always) static func vectorPartBits(_ d: Int) -> Int {
+        1 + 2 * (Int.bitWidth - abs(d).leadingZeroBitCount)
+    }
+
+    /// How a predicted frame codes each macroblock.
+    struct Motion {
+        var vectors: [MotionVector]
+        /// Sent whole, with no prediction: the last picture has nothing
+        /// close enough to start from.
+        var whole: [Bool]
+        /// The mean absolute error of the best prediction, per pixel.
+        var error: Float
+        /// How much of the picture has to be sent whole.
+        var wholeShare: Float
+    }
+
     /// Motion search for every macroblock: the colocated vector from the
     /// last frame, the left neighbor's and zero as starting points, then a
-    /// shrinking diamond. Rows run in parallel (each only uses its own left
+    /// shrinking diamond of whole pixels, then the half pixels around the
+    /// best. A vector unlike the one before it has to earn the bits it
+    /// costs (more so the coarser the quantizer), which keeps plain areas
+    /// moving together. Rows run in parallel (each only uses its own left
     /// neighbor), so the result doesn't depend on the core count.
-    /// Returns the vectors and the mean absolute prediction error.
     static func searchMotion(_ source: CodecPicture, reference: CodecPicture,
-                             previous: [MotionVector], geometry g: CodecGeometry)
-        -> (vectors: [MotionVector], error: Float) {
+                             previous: [MotionVector], geometry g: CodecGeometry, step: Float) -> Motion {
         var vectors = [MotionVector](repeating: MotionVector(), count: g.mbCount)
+        var whole = [Bool](repeating: false, count: g.mbCount)
         var rowError = [Float](repeating: 0, count: g.mbRows)
         let src = source.y, ref = reference.y
         let m = g.mb
+        let area = Float(m * m) / 256
         // A small bias keeps still areas still (48 for a 16×16 block).
-        let stillBias = Float(-48 * m * m / 256)
+        let stillBias = -48 * area
+        let bitCost = min(12, max(1, step / 5)) * area
+        // MPEG-2's reference encoder's rule (Test Model 5): a block is sent
+        // whole when the prediction is bad (a mean square error over 64)
+        // and worse than the block's own spread around its average.
+        let badError = 64 * Float(m * m)
+        // 4:1:1's color blocks are two macroblocks wide, so those pair up.
+        let pair = max(1, g.sx * g.block / m)
         vectors.withUnsafeMutableBufferPointer { vp in
-            rowError.withUnsafeMutableBufferPointer { ep in
-                let out = vp.baseAddress!, err = ep.baseAddress!
-                DispatchQueue.concurrentPerform(iterations: g.mbRows) { my in
-                    var left = MotionVector()
-                    var sum: Float = 0
-                    for mx in 0..<g.mbCols {
-                        let bx = mx * m, by = my * m
-                        let r = searchRange
-                        func cost(_ v: (Int, Int), _ limit: Float) -> Float {
-                            guard abs(v.0) <= r, abs(v.1) <= r else { return .infinity }
-                            let bias: Float = (v.0 == 0 && v.1 == 0) ? stillBias : 0
-                            return sad(src, ref, bx: bx, by: by, dx: v.0, dy: v.1, limit: limit - bias, size: m) + bias
-                        }
-                        var best = (0, 0)
-                        var bestCost = cost(best, .infinity)
-                        for cand in [previous[my * g.mbCols + mx], left] {
-                            let v = (Int(cand.dx), Int(cand.dy))
-                            if v == best { continue }
-                            let cst = cost(v, bestCost)
-                            if cst < bestCost { bestCost = cst; best = v }
-                        }
-                        var step = 8
-                        while step >= 1 {
-                            var moved = true
-                            var guardCount = 0
-                            while moved && guardCount < 8 {
-                                moved = false
-                                guardCount += 1
-                                for d in [(step, 0), (-step, 0), (0, step), (0, -step)] {
-                                    let v = (best.0 + d.0, best.1 + d.1)
-                                    let cst = cost(v, bestCost)
-                                    if cst < bestCost { bestCost = cst; best = v; moved = true }
+            whole.withUnsafeMutableBufferPointer { wp in
+                rowError.withUnsafeMutableBufferPointer { ep in
+                    let out = vp.baseAddress!, modes = wp.baseAddress!, err = ep.baseAddress!
+                    DispatchQueue.concurrentPerform(iterations: g.mbRows) { my in
+                        var left = MotionVector()
+                        var sum: Float = 0
+                        var pairPredicted: Float = 0, pairOwn: Float = 0, pairSize: Float = 0
+                        for mx in 0..<g.mbCols {
+                            let bx = mx * m, by = my * m
+                            let r = searchRange
+                            func bias(_ hx: Int, _ hy: Int) -> Float {
+                                (hx == 0 && hy == 0 ? stillBias : 0)
+                                    + bitCost * Float(vectorPartBits(hx - Int(left.dx)) + vectorPartBits(hy - Int(left.dy)))
+                            }
+                            func cost(_ v: (Int, Int), _ limit: Float) -> Float {
+                                guard abs(v.0) <= r, abs(v.1) <= r else { return .infinity }
+                                let b = bias(2 * v.0, 2 * v.1)
+                                return sad(src, ref, bx: bx, by: by, dx: v.0, dy: v.1, limit: limit - b, size: m) + b
+                            }
+                            var best = (0, 0)
+                            var bestCost = cost(best, .infinity)
+                            for cand in [previous[my * g.mbCols + mx], left] {
+                                let v = (Int(cand.dx) >> 1, Int(cand.dy) >> 1)
+                                if v == best { continue }
+                                let cst = cost(v, bestCost)
+                                if cst < bestCost { bestCost = cst; best = v }
+                            }
+                            var step = 8
+                            while step >= 1 {
+                                var moved = true
+                                var guardCount = 0
+                                while moved && guardCount < 8 {
+                                    moved = false
+                                    guardCount += 1
+                                    for d in [(step, 0), (-step, 0), (0, step), (0, -step)] {
+                                        let v = (best.0 + d.0, best.1 + d.1)
+                                        let cst = cost(v, bestCost)
+                                        if cst < bestCost { bestCost = cst; best = v; moved = true }
+                                    }
+                                }
+                                step /= 2
+                            }
+                            let center = (2 * best.0, 2 * best.1)
+                            var half = center
+                            for dy in -1...1 {
+                                for dx in -1...1 where dx != 0 || dy != 0 {
+                                    let v = (center.0 + dx, center.1 + dy)
+                                    let b = bias(v.0, v.1)
+                                    let cst = halfSAD(src, ref, bx: bx, by: by, hx: v.0, hy: v.1,
+                                                      limit: bestCost - b, size: m) + b
+                                    if cst < bestCost { bestCost = cst; half = v }
                                 }
                             }
-                            step /= 2
+                            let mv = MotionVector(dx: Int32(half.0), dy: Int32(half.1))
+                            out[my * g.mbCols + mx] = mv
+                            left = mv
+                            let judged = judge(src, ref, bx: bx, by: by, hx: half.0, hy: half.1, size: m)
+                            sum += judged.error
+                            pairPredicted += judged.predicted; pairOwn += judged.own; pairSize += 1
+                            if (mx + 1) % pair == 0 || mx == g.mbCols - 1 {
+                                let isWhole = pairPredicted > badError * pairSize && pairOwn < pairPredicted
+                                for k in (mx + 1 - Int(pairSize))...mx { modes[my * g.mbCols + k] = isWhole }
+                                pairPredicted = 0; pairOwn = 0; pairSize = 0
+                            }
                         }
-                        let mv = MotionVector(dx: Int32(best.0), dy: Int32(best.1))
-                        out[my * g.mbCols + mx] = mv
-                        left = mv
-                        sum += sad(src, ref, bx: bx, by: by, dx: best.0, dy: best.1, limit: .infinity, size: m)
+                        err[my] = sum
                     }
-                    err[my] = sum
                 }
             }
         }
         let total = rowError.reduce(0, +)
-        return (vectors, total / Float(g.lumaW * g.lumaH))
+        return Motion(vectors: vectors, whole: whole, error: total / Float(g.lumaW * g.lumaH),
+                      wholeShare: Float(whole.lazy.filter { $0 }.count) / Float(max(1, g.mbCount)))
     }
 
-    /// Fill `prediction` with `reference` moved by each macroblock's vector.
-    static func compensate(_ reference: CodecPicture, vectors: [MotionVector],
+    /// A macroblock against its best prediction: the sum of absolute
+    /// errors, the sum of their squares, and the squares of the block's own
+    /// spread around its average.
+    private static func judge(_ src: CodecPlane, _ ref: CodecPlane, bx: Int, by: Int, hx: Int, hy: Int,
+                              size m: Int) -> (error: Float, predicted: Float, own: Float) {
+        let fx = hx & 1, fy = hy & 1, rx = bx + (hx >> 1), ry = by + (hy >> 1)
+        let w = src.width
+        var error: Float = 0, predicted: Float = 0, total: Float = 0, squares: Float = 0
+        let inside = rx >= 0 && ry >= 0 && rx + m + 1 <= ref.width && ry + m + 1 <= ref.height
+        for y in 0..<m {
+            let s = src.data + (by + y) * w + bx
+            for x in 0..<m {
+                let v: Float
+                if inside {
+                    let a = ref.data + (ry + y) * w + rx + x, b = a + fy * w
+                    v = (a[0] + a[fx] + b[0] + b[fx]) / 4
+                } else {
+                    v = (ref.clamped(rx + x, ry + y) + ref.clamped(rx + x + fx, ry + y)
+                         + ref.clamped(rx + x, ry + y + fy) + ref.clamped(rx + x + fx, ry + y + fy)) / 4
+                }
+                let d = s[x] - v
+                error += abs(d); predicted += d * d
+                total += s[x]; squares += s[x] * s[x]
+            }
+        }
+        return (error, predicted, max(0, squares - total * total / Float(m * m)))
+    }
+
+    /// A luma vector's part as half pixels of a plane `f` times smaller. In
+    /// between, it goes to the half pixel, as H.263 does.
+    @inline(__always) static func scaledVector(_ v: Int32, by f: Int) -> Int {
+        guard f > 1 else { return Int(v) }
+        let v = Int(v)
+        let lo = Int((Double(v) / Double(f)).rounded(.down)), rest = v - lo * f
+        if rest * 2 == f { return lo & 1 == 0 ? lo + 1 : lo }
+        return rest * 2 > f ? lo + 1 : lo
+    }
+
+    /// Fill `prediction` with `reference` moved by each macroblock's
+    /// vector; mid-gray (what a whole block's coefficients are taken from)
+    /// for the ones sent whole. Between pixels the prediction is the mean
+    /// of its neighbors, rounded up on even frames and down on odd ones, as
+    /// MPEG-4 alternates it: always up would brighten a picture that is
+    /// passed along for hundreds of frames, which a datamosh's is.
+    static func compensate(_ reference: CodecPicture, vectors: [MotionVector], whole: [Bool], index: Int,
                            geometry g: CodecGeometry, into prediction: CodecPicture) {
+        let down: Float = index & 1 == 0 ? 0 : 1
         for (i, (ref, dst)) in zip(reference.planes, prediction.planes).enumerated() {
             let fx = i == 0 ? 1 : g.sx, fy = i == 0 ? 1 : g.sy
             let bw = g.mb / fx, bh = g.mb / fy
             let w = dst.width
             DispatchQueue.concurrentPerform(iterations: g.mbRows) { my in
                 for mx in 0..<g.mbCols {
-                    let v = vectors[my * g.mbCols + mx]
-                    let dx = Int((Float(v.dx) / Float(fx)).rounded())
-                    let dy = Int((Float(v.dy) / Float(fy)).rounded())
+                    let k = my * g.mbCols + mx
                     let x0 = mx * bw, y0 = my * bh
-                    for y in y0..<min(dst.height, y0 + bh) {
-                        for x in x0..<min(w, x0 + bw) {
-                            dst.data[y * w + x] = ref.clamped(x + dx, y + dy)
+                    let y1 = min(dst.height, y0 + bh), n = min(w, x0 + bw) - x0
+                    guard n > 0, y0 < y1 else { continue }
+                    if whole[k] {
+                        for y in y0..<y1 { (dst.data + y * w + x0).update(repeating: 128, count: n) }
+                        continue
+                    }
+                    let hx = scaledVector(vectors[k].dx, by: fx), hy = scaledVector(vectors[k].dy, by: fy)
+                    let px = hx & 1, py = hy & 1, dx = hx >> 1, dy = hy >> 1
+                    let inside = x0 + dx >= 0 && x0 + dx + n + 1 <= w && y0 + dy >= 0 && y1 + dy + 1 <= ref.height
+                    for y in y0..<y1 {
+                        let out = dst.data + y * w + x0
+                        if inside {
+                            let a = ref.data + (y + dy) * w + x0 + dx, b = a + py * w
+                            switch (px, py) {
+                            case (0, 0): out.update(from: a, count: n)
+                            case (1, 0): for x in 0..<n { out[x] = ((a[x] + a[x + 1] + 1 - down) / 2).rounded(.down) }
+                            case (0, _): for x in 0..<n { out[x] = ((a[x] + b[x] + 1 - down) / 2).rounded(.down) }
+                            default:
+                                for x in 0..<n {
+                                    out[x] = ((a[x] + a[x + 1] + b[x] + b[x + 1] + 2 - down) / 4).rounded(.down)
+                                }
+                            }
+                        } else {
+                            for x in 0..<n {
+                                let sx = x0 + x + dx, sy = y + dy
+                                if px == 0 && py == 0 { out[x] = ref.clamped(sx, sy); continue }
+                                let v = ref.clamped(sx, sy) + ref.clamped(sx + px, sy)
+                                    + ref.clamped(sx, sy + py) + ref.clamped(sx + px, sy + py)
+                                // (One way between, each pixel counts twice.)
+                                out[x] = px == 1 && py == 1 ? ((v + 2 - down) / 4).rounded(.down)
+                                    : ((v / 2 + 1 - down) / 2).rounded(.down)
+                            }
                         }
                     }
                 }
@@ -505,42 +719,58 @@ enum DigitalCodec {
         }
     }
 
+    /// The macroblock a tile belongs to, in plane `plane`.
+    @inline(__always)
+    static func macroblock(ofTile tx: Int, _ ty: Int, plane: Int, geometry g: CodecGeometry) -> Int {
+        let fx = plane == 0 ? 1 : g.sx, fy = plane == 0 ? 1 : g.sy
+        return min(g.mbRows - 1, ty * g.block * fy / g.mb) * g.mbCols + min(g.mbCols - 1, tx * g.block * fx / g.mb)
+    }
+
     /// Quantize the difference between `source` and `prediction`, writing
-    /// the difference the decoder reconstructs into `residual`.
-    static func codeResidual(_ source: CodecPicture, prediction: CodecPicture,
-                             step: Float, block n: Int = 8, into residual: CodecPicture) {
-        let nn = n * n
+    /// the difference the decoder reconstructs into `residual`. Blocks sent
+    /// whole go through a keyframe's tables.
+    static func codeResidual(_ source: CodecPicture, prediction: CodecPicture, steps: Steps, whole: [Bool],
+                             geometry g: CodecGeometry, into residual: CodecPicture) {
+        let n = steps.block, nn = n * n, step = steps.inter
         basis(n).withUnsafeBufferPointer { cb in
             let c = cb.baseAddress!
-            for (src, (pred, dst)) in zip(source.planes, zip(prediction.planes, residual.planes)) {
+            for (i, (src, (pred, dst))) in zip(source.planes, zip(prediction.planes, residual.planes)).enumerated() {
                 let w = src.width
-                forEachTileRow(src.height / n, block: n) { ty, scratch in
-                    let block = scratch, coef = scratch + nn, tmp = scratch + 2 * nn
-                    for tx in 0..<(w / n) {
-                        let origin = ty * n * w + tx * n
-                        for y in 0..<n {
-                            for x in 0..<n {
-                                let i = origin + y * w + x
-                                block[y * n + x] = src.data[i] - pred.data[i]
-                            }
-                        }
-                        if n == 8 { forwardDCT(block, stride: 8, coef, tmp, c, n: 8) }
-                        else { forwardDCT(block, stride: n, coef, tmp, c, n: n) }
-                        var any = false
-                        for k in 0..<nn {
-                            // A dead zone, as encoders use: small changes
-                            // round to nothing, so blocks stay stale.
-                            let q = coef[k] / step
-                            let level = q < 0 ? -(-q + 0.2).rounded(.down) : (q + 0.2).rounded(.down)
-                            coef[k] = level * step
-                            if level != 0 { any = true }
-                        }
-                        if any {
-                            if n == 8 { inverseDCT(coef, dst.data + origin, stride: w, tmp, c, n: 8) }
-                            else { inverseDCT(coef, dst.data + origin, stride: w, tmp, c, n: n) }
-                        } else {
+                (i == 0 ? steps.luma : steps.chroma).withUnsafeBufferPointer { tp in
+                    let t = tp.baseAddress!
+                    forEachTileRow(src.height / n, block: n) { ty, scratch in
+                        let block = scratch, coef = scratch + nn, tmp = scratch + 2 * nn
+                        for tx in 0..<(w / n) {
+                            let origin = ty * n * w + tx * n
                             for y in 0..<n {
-                                (dst.data + origin + y * w).update(repeating: 0, count: n)
+                                for x in 0..<n {
+                                    let k = origin + y * w + x
+                                    block[y * n + x] = src.data[k] - pred.data[k]
+                                }
+                            }
+                            if n == 8 { forwardDCT(block, stride: 8, coef, tmp, c, n: 8) }
+                            else { forwardDCT(block, stride: n, coef, tmp, c, n: n) }
+                            var any = false
+                            if whole[macroblock(ofTile: tx, ty, plane: i, geometry: g)] {
+                                for k in 0..<nn {
+                                    let level = (coef[k] / t[k]).rounded()
+                                    coef[k] = level * t[k]
+                                    if level != 0 { any = true }
+                                }
+                            } else {
+                                for k in 0..<nn {
+                                    let level = differenceLevel(coef[k], step)
+                                    coef[k] = differenceValue(level, step)
+                                    if level != 0 { any = true }
+                                }
+                            }
+                            if any {
+                                if n == 8 { inverseDCT(coef, dst.data + origin, stride: w, tmp, c, n: 8) }
+                                else { inverseDCT(coef, dst.data + origin, stride: w, tmp, c, n: n) }
+                            } else {
+                                for y in 0..<n {
+                                    (dst.data + origin + y * w).update(repeating: 0, count: n)
+                                }
                             }
                         }
                     }
@@ -550,9 +780,11 @@ enum DigitalCodec {
     }
 
     /// recon = clamp(round(prediction + residual)), skipping lost macroblocks'
-    /// residual when `lost` is given.
+    /// residual when `lost` is given. `fade` weakens the residual, except in
+    /// the macroblocks sent `whole` (theirs is the picture itself).
     static func reconstruct(prediction: CodecPicture, residual: CodecPicture,
-                            lost: [Bool]?, geometry g: CodecGeometry, into recon: CodecPicture) {
+                            lost: [Bool]?, fade: (amount: Float, whole: [Bool])? = nil,
+                            geometry g: CodecGeometry, into recon: CodecPicture) {
         for (i, (pred, (res, dst))) in zip(prediction.planes, zip(residual.planes, recon.planes)).enumerated() {
             let fx = i == 0 ? 1 : g.sx, fy = i == 0 ? 1 : g.sy
             let w = dst.width
@@ -562,8 +794,10 @@ enum DigitalCodec {
                 for x in 0..<w {
                     let k = y * w + x
                     var v = pred.data[k]
-                    let mx = min(g.mbCols - 1, x * fx / m)
-                    if lost?[my * g.mbCols + mx] != true { v += res.data[k] }
+                    let mb = my * g.mbCols + min(g.mbCols - 1, x * fx / m)
+                    if lost?[mb] != true {
+                        if let fade, !fade.whole[mb] { v += res.data[k] * fade.amount } else { v += res.data[k] }
+                    }
                     dst.data[k] = v.rounded().clamped(0, 255)
                 }
             }
@@ -571,6 +805,14 @@ enum DigitalCodec {
     }
 
     // MARK: - errors
+
+    /// The seed of something random under the Pattern control: pattern 1 is
+    /// the seed itself, every other number another draw altogether.
+    static func seed(_ base: UInt64, pattern: Int) -> UInt64 {
+        guard pattern > 1 else { return base }
+        var mix = SplitMix(seed: base ^ UInt64(pattern) &* 0xA076_1D64_78BD_642F)
+        return mix.next()
+    }
 
     /// Where Data loss falls (the Loss pattern control).
     enum LossPattern: Int {
@@ -585,16 +827,17 @@ enum DigitalCodec {
 
     /// Which macroblocks frame `index` loses: runs of blocks (a lost packet
     /// or a damaged stretch of tape), mostly short, sometimes a row or more.
+    /// `draw` is the Pattern control.
     static func lostBlocks(amount: Double, index: Int, geometry g: CodecGeometry,
-                           pattern: LossPattern = .packets) -> [Bool]? {
+                           pattern: LossPattern = .packets, draw: Int = 1) -> [Bool]? {
         guard amount > 0 else { return nil }
         switch pattern {
         case .packets: break
-        case .dvTape: return dvTapeLoss(amount: amount, index: index, geometry: g)
-        case .cloggedHead: return cloggedHeadLoss(amount: amount, index: index, geometry: g)
+        case .dvTape: return dvTapeLoss(amount: amount, index: index, geometry: g, draw: draw)
+        case .cloggedHead: return cloggedHeadLoss(amount: amount, index: index, geometry: g, draw: draw)
         }
         var lost = [Bool](repeating: false, count: g.mbCount)
-        var rng = SplitMix(seed: UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0x10C5)
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0x10C5, pattern: draw))
         let meanRun = 1 + Double(g.mbCols) * 2 / 3
         let start = min(1, amount * 0.3 / meanRun)
         var i = 0
@@ -660,11 +903,11 @@ enum DigitalCodec {
     /// DV tape dropouts: short stretches of single tracks, now and then a
     /// whole track, and scratches along the tape, which cross every track
     /// at the same place and stay for a while.
-    static func dvTapeLoss(amount: Double, index: Int, geometry g: CodecGeometry) -> [Bool]? {
+    static func dvTapeLoss(amount: Double, index: Int, geometry g: CodecGeometry, draw: Int = 1) -> [Bool]? {
         guard index % tapeRefresh != 0 else { return nil }
         var lost = [Bool](repeating: false, count: g.mbCount)
         var any = false
-        var rng = SplitMix(seed: UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0xD7A9E)
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0xD7A9E, pattern: draw))
         for track in 0..<dvRows where rng.unit() < amount * 0.6 {
             let u = rng.unit()
             if u > 1 - 0.25 * amount {
@@ -678,7 +921,7 @@ enum DigitalCodec {
         }
         // A scratch: the same few blocks of every track, for about half a
         // second of tape.
-        var slow = SplitMix(seed: UInt64(bitPattern: Int64(index / 14)) &* 0xC2B2_AE3D ^ 0x5C4A7C)
+        var slow = SplitMix(seed: seed(UInt64(bitPattern: Int64(index / 14)) &* 0xC2B2_AE3D ^ 0x5C4A7C, pattern: draw))
         if slow.unit() < amount * 0.7 {
             let start = slow.unit() * 0.94, width = 0.04 + 0.1 * slow.unit() * amount
             for track in 0..<dvRows {
@@ -691,13 +934,13 @@ enum DigitalCodec {
 
     /// A clogged head: the odd tracks read badly, more or less so as the
     /// dirt shifts. Their bands lose runs of blocks; badly clogged, all.
-    static func cloggedHeadLoss(amount: Double, index: Int, geometry g: CodecGeometry) -> [Bool]? {
+    static func cloggedHeadLoss(amount: Double, index: Int, geometry g: CodecGeometry, draw: Int = 1) -> [Bool]? {
         guard index % tapeRefresh != 0 else { return nil }
         var lost = [Bool](repeating: false, count: g.mbCount)
         var any = false
         // How bad it is right now: drifting over a second or so.
         func level(_ step: Int) -> Double {
-            var r = SplitMix(seed: UInt64(bitPattern: Int64(step)) &* 0xA24B_AED4 ^ 0xC106)
+            var r = SplitMix(seed: seed(UInt64(bitPattern: Int64(step)) &* 0xA24B_AED4 ^ 0xC106, pattern: draw))
             return r.unit()
         }
         let t = Double(index) / 24
@@ -705,7 +948,7 @@ enum DigitalCodec {
         let drift = level(i0) + (level(i0 + 1) - level(i0)) * f * f * (3 - 2 * f)
         let clog = min(1, amount * (0.7 + 0.6 * drift))
         let chance = min(1, clog * clog * 1.6)
-        var rng = SplitMix(seed: UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0xC106_6ED)
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(index)) &* 0x9E37_79B9 ^ 0xC106_6ED, pattern: draw))
         let rows = min(dvRows, g.mbRows), cols = min(dvColumns, g.mbCols)
         for row in stride(from: 1, to: rows, by: 2) {
             for column in 0..<cols {
@@ -789,10 +1032,10 @@ enum DigitalCodec {
     }
 
     /// The damage frame `index` takes.
-    static func bitErrors(amount: Double, index: Int, geometry g: CodecGeometry) -> [BitError] {
+    static func bitErrors(amount: Double, index: Int, geometry g: CodecGeometry, draw: Int = 1) -> [BitError] {
         guard amount > 0 else { return [] }
         var out: [BitError] = []
-        var rng = SplitMix(seed: UInt64(bitPattern: Int64(index)) &* 0x8CB9_2BA7 ^ 0xB17E_44)
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(index)) &* 0x8CB9_2BA7 ^ 0xB17E_44, pattern: draw))
         let chance = 0.035 * pow(min(1, amount), 1.3)
         for my in 0..<g.mbRows {
             for mx in 0..<g.mbCols where rng.unit() < chance {
@@ -875,19 +1118,19 @@ enum DigitalCodec {
     // MARK: - added motion (vectors that never happened)
 
     /// The Added motion control's field for capture `index`: one vector a
-    /// macroblock, in whole pixels. A speed below a pixel a frame moves on
-    /// some frames and not others, so that on average it's right.
+    /// macroblock, in half pixels. A speed below half a pixel a frame moves
+    /// on some frames and not others, so that on average it's right.
     /// `speed` is the fraction of 1/40 of the picture's width its edge
     /// moves per frame. Vectors point where the prediction reads from, so
     /// the picture moves the other way.
     static func addedMotion(kind: Int, speed: Double, index: Int, geometry g: CodecGeometry) -> [MotionVector]? {
         guard kind != 0, speed != 0, index > 0 else { return nil }
-        let top = speed * Double(g.width) / 40
+        let top = 2 * speed * Double(g.width) / 40
         let cx = Double(g.width) / 2, cy = Double(g.height) / 2
         let reach = max(cx, cy)
         var out = [MotionVector](repeating: MotionVector(), count: g.mbCount)
         var any = false
-        /// This frame's whole-pixel share of a speed of `v` pixels a frame.
+        /// This frame's whole share of a speed of `v` half pixels a frame.
         func step(_ v: Double) -> Int32 {
             Int32((Double(index) * v).rounded() - (Double(index - 1) * v).rounded())
         }
@@ -910,9 +1153,9 @@ enum DigitalCodec {
     }
 
     /// Whether the keyframe numbered `keyIndex` is thrown away.
-    static func dropsKey(_ keyIndex: Int, amount: Double) -> Bool {
+    static func dropsKey(_ keyIndex: Int, amount: Double, draw: Int = 1) -> Bool {
         guard amount > 0, keyIndex > 0 else { return false }
-        var rng = SplitMix(seed: UInt64(keyIndex) &* 0xD1B5_4A32_D192_ED03 ^ 0xDA7A)
+        var rng = SplitMix(seed: seed(UInt64(keyIndex) &* 0xD1B5_4A32_D192_ED03 ^ 0xDA7A, pattern: draw))
         return rng.unit() < amount
     }
 
@@ -1000,7 +1243,10 @@ enum DigitalCodec {
     /// a keyframe's block averages as their change from the block before,
     /// and a little for every block sent. The same rounding as `codeIntra`
     /// and `codeResidual`, so it counts exactly what they will keep.
-    static func bits(_ coefficients: CodecPicture, steps: Steps, intra: Bool) -> Int {
+    /// `whole` marks a predicted frame's macroblocks that are coded as a
+    /// keyframe's are.
+    static func bits(_ coefficients: CodecPicture, steps: Steps, intra: Bool,
+                     whole: (modes: [Bool], geometry: CodecGeometry)? = nil) -> Int {
         let n = steps.block, nn = n * n
         var total = 0
         for (i, plane) in coefficients.planes.enumerated() {
@@ -1016,9 +1262,15 @@ enum DigitalCodec {
                         for tx in 0..<(w / n) {
                             let origin = plane.data + ty * n * w + tx * n
                             var block = 0
+                            let alone = intra || whole.map {
+                                $0.modes[macroblock(ofTile: tx, ty, plane: i, geometry: $0.geometry)]
+                            } ?? false
+                            // (The chain of averages starts over after a
+                            // block that has none.)
+                            if !alone { lastAverage = 0 }
                             for k in 0..<nn {
                                 let c = origin[(k / n) * w + k % n]
-                                if intra {
+                                if alone {
                                     let level = (c / t[k]).rounded()
                                     if k == 0 {
                                         block += 2 + levelBits(level - lastAverage)
@@ -1027,8 +1279,7 @@ enum DigitalCodec {
                                         block += levelBits(level)
                                     }
                                 } else {
-                                    let q = c / steps.inter
-                                    block += levelBits(q < 0 ? -(-q + 0.2).rounded(.down) : (q + 0.2).rounded(.down))
+                                    block += levelBits(differenceLevel(c, steps.inter))
                                 }
                             }
                             // The end-of-block mark; a difference block with
@@ -1052,9 +1303,7 @@ enum DigitalCodec {
             var left = MotionVector()
             for mx in 0..<g.mbCols {
                 let v = vectors[my * g.mbCols + mx]
-                for d in [v.dx - left.dx, v.dy - left.dy] {
-                    total += 1 + 2 * (Int.bitWidth - Int(abs(d)).leadingZeroBitCount)
-                }
+                total += vectorPartBits(Int(v.dx - left.dx)) + vectorPartBits(Int(v.dy - left.dy))
                 left = v
             }
         }
@@ -1064,18 +1313,19 @@ enum DigitalCodec {
     /// The finest quantizer, from `start` down to `coarsestScale`, at which
     /// the frame fits `budget` bits, and what it then costs.
     static func fit(_ coefficients: CodecPicture, start: Steps, intra: Bool,
+                    whole: (modes: [Bool], geometry: CodecGeometry)? = nil,
                     budget: Double) -> (steps: Steps, bits: Int) {
-        let first = bits(coefficients, steps: start, intra: intra)
+        let first = bits(coefficients, steps: start, intra: intra, whole: whole)
         guard Double(first) > budget, start.scale < coarsestScale else { return (start, first) }
-        let coarsest = Steps(scale: coarsestScale, block: start.block)
-        let most = bits(coefficients, steps: coarsest, intra: intra)
+        let coarsest = start.at(scale: coarsestScale)
+        let most = bits(coefficients, steps: coarsest, intra: intra, whole: whole)
         guard Double(most) <= budget else { return (coarsest, most) }
         var lo = log(start.scale), hi = log(coarsestScale)
         var best = (steps: coarsest, bits: most)
         for _ in 0..<8 {
             let mid = (lo + hi) / 2
-            let steps = Steps(scale: exp(mid), block: start.block)
-            let cost = bits(coefficients, steps: steps, intra: intra)
+            let steps = start.at(scale: exp(mid))
+            let cost = bits(coefficients, steps: steps, intra: intra, whole: whole)
             if Double(cost) <= budget { hi = mid; best = (steps, cost) } else { lo = mid }
         }
         return best
@@ -1098,6 +1348,142 @@ enum DigitalCodec {
         /// picture (0: no limit), and the buffer's size in frames' worth.
         var bitsPerPixel: Double = 0
         var bufferFrames: Double = 0
+        /// Datamosh: the chance that a keyframe at a cut is thrown away
+        /// (the renderer decides the timed ones).
+        var datamosh: Double = 0
+        /// Repeat motion: how many more times the decoder is given a frame
+        /// it gets stuck on (0: it never does).
+        var repeats: Int = 0
+        /// How much of the frame's differences each repeat adds again (the
+        /// Burn control, 0…1).
+        var burn: Double = 1
+        /// Which draw of everything random (the Pattern control).
+        var pattern: Int = 1
+    }
+
+    // MARK: - repeated motion (the decoder stuck on one frame)
+
+    /// What the decoder is given for a predicted frame: `fresh`, the one
+    /// the encoder sent (nil when it sent none), or with Repeat motion the
+    /// frame it is stuck on, once more. A datamosher does this by copying
+    /// one frame of the file many times over: each copy moves the picture
+    /// by the same vectors and adds the same differences again, so what was
+    /// moving streaks onward and its corrections burn in (`burn`). The encoder
+    /// never knows, so when the repeats end the clip's motion carries on
+    /// from the smeared picture.
+    ///
+    /// The first repeat starts with the first frame after a keyframe or a
+    /// cut (Pattern 1; other patterns wait up to one repeat's length, for
+    /// other moments), and only on a frame in which something moves: a
+    /// still moment repeated would just be a freeze.
+    static func arriving(_ state: CodecState, fresh: CodedFrame?, settings s: FrameSettings) -> CodedFrame? {
+        state.sinceRestart += 1
+        guard s.repeats > 0 else { state.repeated = nil; return fresh }
+        if let r = state.repeated, r.times < s.repeats {
+            state.repeated = (r.frame, r.times + 1)
+            return r.frame
+        }
+        state.repeated = nil
+        guard let fresh, fresh.moves, state.sinceRestart > repeatDelay(state.restartedAt, settings: s) else { return fresh }
+        state.repeated = (fresh, 0)
+        return fresh
+    }
+
+    static func repeatDelay(_ restart: Int, settings s: FrameSettings) -> Int {
+        guard s.pattern > 1 else { return 0 }
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(restart)) &* 0x9E37_79B9 ^ 0xB100, pattern: s.pattern))
+        return Int(rng.unit() * Double(s.repeats + 1))
+    }
+
+    /// How strongly the `times`th repeat adds the frame's differences
+    /// again. A real copied frame adds them in full every time (Burn 100%),
+    /// and a correction of three levels made thirty times is ninety: colors
+    /// run off to white, black or neon, and one small correction over a
+    /// whole sky turns the sky navy. Below that each repeat adds less than
+    /// the one before (a half comes to about ten times the correction in
+    /// all, however long it goes on), down to none: only the motion.
+    static func burn(_ amount: Double, times: Int) -> Float {
+        guard times > 0, amount < 1 else { return 1 }
+        return Float(pow(max(0, amount), 0.15 * Double(times)))
+    }
+
+    /// The share of the picture that has to move for a frame to be repeated.
+    static let movingShare = 0.02
+    static func moves(_ motion: Motion) -> Bool {
+        var n = 0
+        for (v, whole) in zip(motion.vectors, motion.whole) where whole || v.dx != 0 || v.dy != 0 { n += 1 }
+        return Double(n) >= max(1, movingShare * Double(motion.vectors.count))
+    }
+
+    /// The decoder's side of a predicted frame, when it can't just take the
+    /// encoder's picture: `frame` applied to whatever picture it holds.
+    private static func decode(_ state: CodecState, _ frame: CodedFrame, reference: CodecPicture, lost: [Bool]?,
+                               errors: [BitError], added: [MotionVector]?, index: Int, settings s: FrameSettings) {
+        let g = state.geometry
+        // The decoder moves its own picture: the encoder's vectors, except
+        // where they were lost — there it guesses from the block above, and
+        // gets no difference at all. Blocks sent whole don't need its
+        // picture: they land as they are.
+        var vectors = frame.vectors
+        var whole = frame.whole
+        if let lost {
+            for i in 0..<g.mbCount where lost[i] {
+                let above = i - g.mbCols
+                vectors[i] = above >= 0 && !lost[above] ? vectors[above] : MotionVector()
+                whole[i] = false
+            }
+        }
+        // Motion that never happened, on top of the real one: the
+        // differences were made for the real one, so nothing puts the
+        // picture back.
+        if let added {
+            for i in 0..<g.mbCount {
+                vectors[i].dx += added[i].dx
+                vectors[i].dy += added[i].dy
+            }
+        }
+        let prediction = CodecPicture(geometry: g)
+        compensate(state.decoder ?? reference, vectors: vectors, whole: whole, index: index, geometry: g, into: prediction)
+        let recon = CodecPicture(geometry: g)
+        let fade = burn(s.burn, times: state.repeated?.times ?? 0)
+        reconstruct(prediction: prediction, residual: frame.residual, lost: lost,
+                    fade: fade < 1 ? (fade, whole) : nil, geometry: g, into: recon)
+        damage(recon, with: errors, geometry: g)
+        if let lost { conceal(recon, lost: lost, mode: s.concealment, geometry: g) }
+        state.decoder = recon
+        state.diverged = true
+    }
+
+    /// A frame the encoder sent nothing for: the decoder shows what it has,
+    /// or carries on with the frame it is stuck on. Returns the quantizer
+    /// step of what it shows.
+    private static func decodeNothing(_ state: CodecState, held: CodecPicture, index: Int,
+                                      settings s: FrameSettings) -> (picture: CodecPicture, step: Float) {
+        guard let frame = arriving(state, fresh: nil, settings: s) else { return (held, state.shownStep) }
+        decode(state, frame, reference: held, lost: nil, errors: [],
+               added: addedMotion(kind: s.motion, speed: s.motionSpeed, index: index, geometry: state.geometry),
+               index: index, settings: s)
+        state.shownStep = frame.step
+        return (state.decoder!, frame.step)
+    }
+
+    /// A keyframe or a cut: Repeat motion starts over.
+    private static func restartRepeats(_ state: CodecState, index: Int) {
+        state.repeated = nil
+        state.restartedAt = index
+        state.sinceRestart = 0
+    }
+
+    /// How much of a frame has to be sent whole before the encoder calls it
+    /// a cut and sends a keyframe.
+    static let cutShare: Float = 0.6
+
+    /// Whether the keyframe the encoder puts at a cut, capture `index`, is
+    /// thrown away.
+    static func dropsCut(_ index: Int, amount: Double, draw: Int = 1) -> Bool {
+        guard amount > 0 else { return false }
+        var rng = SplitMix(seed: seed(UInt64(bitPattern: Int64(index)) &* 0xD1B5_4A32_D192_ED03 ^ 0xC07, pattern: draw))
+        return rng.unit() < amount
     }
 
     /// Code `source` as `kind`, advancing `state`. Returns the picture the
@@ -1107,13 +1493,15 @@ enum DigitalCodec {
     static func step(_ state: CodecState, source: CodecPicture, kind: CodecFrameKind,
                      index: Int, settings s: FrameSettings) -> (picture: CodecPicture, step: Float) {
         let g = state.geometry
-        let lost = lostBlocks(amount: s.dataLoss, index: index, geometry: g, pattern: s.lossPattern)
+        let lost = lostBlocks(amount: s.dataLoss, index: index, geometry: g, pattern: s.lossPattern,
+                              draw: s.pattern)
 
         switch kind {
         case .intraOnly, .key, .droppedKey:
             let squeeze = Self.squeeze(complexity: detail(source, geometry: g), typical: 14,
                                        strictness: s.fixedBitrate)
-            var steps = Steps(quality: s.quality, squeeze: squeeze, block: g.block)
+            var steps = Steps(quality: s.quality, squeeze: squeeze, block: g.block,
+                              fineAverages: kind != .intraOnly)
             if s.bitsPerPixel > 0 {
                 // A frame coded alone gets its own share and no more (DV:
                 // the same bits for every frame). A keyframe opens a fresh
@@ -1142,7 +1530,7 @@ enum DigitalCodec {
                 // Each frame stands alone; a lost block is patched from the
                 // previous frame (DV's error concealment) and the damage is
                 // gone by the next one.
-                let errors = bitErrors(amount: s.bitErrors, index: index, geometry: g)
+                let errors = bitErrors(amount: s.bitErrors, index: index, geometry: g, draw: s.pattern)
                 let patched = lost != nil && (previous != nil || s.concealment != .lastPicture)
                 if patched || !errors.isEmpty {
                     let shown = recon.copy()
@@ -1170,10 +1558,17 @@ enum DigitalCodec {
                 // Keyframes arrive whole (streams protect them).
                 state.decoder = recon
                 state.diverged = false
+                restartRepeats(state, index: index)
             default:
-                // Never arrives: the decoder holds its old picture.
-                if state.decoder == nil { state.decoder = recon.copy() }
-                state.diverged = state.decoder !== recon
+                // Never arrives: the decoder holds its old picture (or goes
+                // on with the frame it is stuck on).
+                if let held = state.decoder {
+                    state.diverged = true
+                    state.shownStep = steps.inter
+                    return decodeNothing(state, held: held, index: index, settings: s)
+                }
+                state.decoder = recon.copy()
+                state.diverged = true
             }
             state.shownStep = steps.inter
             return (state.decoder!, steps.inter)
@@ -1182,11 +1577,16 @@ enum DigitalCodec {
             guard let encRef = state.encoder else {
                 return step(state, source: source, kind: .key, index: index, settings: s)
             }
-            let motion = searchMotion(source, reference: encRef, previous: state.vectors, geometry: g)
+            let motion = searchMotion(source, reference: encRef, previous: state.vectors, geometry: g,
+                                      step: Steps(quality: s.quality, squeeze: 1, block: g.block).inter)
+            if motion.wholeShare > cutShare {
+                return stepCut(state, source: source, index: index, settings: s, lost: lost)
+            }
             let squeeze = Self.squeeze(complexity: motion.error, typical: 3, strictness: s.fixedBitrate)
-            var steps = Steps(quality: s.quality, squeeze: squeeze, block: g.block)
+            var steps = Steps(quality: s.quality, squeeze: squeeze, block: g.block, fineAverages: true)
             let prediction = CodecPicture(geometry: g)
-            compensate(encRef, vectors: motion.vectors, geometry: g, into: prediction)
+            compensate(encRef, vectors: motion.vectors, whole: motion.whole, index: index, geometry: g,
+                       into: prediction)
             if s.bitsPerPixel > 0 {
                 // Its share, plus whatever room the buffer has left. With
                 // the buffer full, a cut (a whole new picture to send as a
@@ -1197,13 +1597,13 @@ enum DigitalCodec {
                 let sent = Double(vectorBits(motion.vectors, geometry: g))
                 let room = share + max(0, buffer - state.bufferFill)
                 let fitted = fit(coefficients(of: source, minus: prediction, geometry: g), start: steps,
-                                 intra: false, budget: room - sent)
+                                 intra: false, whole: (motion.whole, g), budget: room - sent)
                 if Double(fitted.bits) + sent > room, state.bufferFill > 0, let held = state.decoder {
                     // Too much even at the coarsest: the encoder sends
                     // nothing and waits for the buffer to drain. The
                     // picture freezes — the stutter of a starved stream.
                     state.bufferFill = max(0, state.bufferFill - share)
-                    return (held, state.shownStep)
+                    return decodeNothing(state, held: held, index: index, settings: s)
                 }
                 steps = fitted.steps
                 state.bufferFill = min(buffer, max(0, state.bufferFill + Double(fitted.bits) + sent - share))
@@ -1211,50 +1611,82 @@ enum DigitalCodec {
                 state.bufferFill = 0
             }
             let residual = CodecPicture(geometry: g)
-            codeResidual(source, prediction: prediction, step: steps.inter, block: g.block, into: residual)
+            codeResidual(source, prediction: prediction, steps: steps, whole: motion.whole, geometry: g,
+                         into: residual)
             let encRecon = CodecPicture(geometry: g)
             reconstruct(prediction: prediction, residual: residual, lost: nil, geometry: g, into: encRecon)
 
-            let errors = bitErrors(amount: s.bitErrors, index: index, geometry: g)
+            let errors = bitErrors(amount: s.bitErrors, index: index, geometry: g, draw: s.pattern)
             let added = addedMotion(kind: s.motion, speed: s.motionSpeed, index: index, geometry: g)
-            if !state.diverged && lost == nil && errors.isEmpty && added == nil {
+            let sent = CodedFrame(vectors: motion.vectors, whole: motion.whole, residual: residual,
+                                  step: steps.inter, moves: s.repeats > 0 && moves(motion))
+            let frame = arriving(state, fresh: sent, settings: s) ?? sent
+            let stuck = (state.repeated?.times ?? 0) > 0
+            if !state.diverged && lost == nil && errors.isEmpty && added == nil && !stuck {
                 state.decoder = encRecon
             } else {
-                // The decoder moves its own picture: the encoder's vectors,
-                // except where they were lost — there it guesses from the
-                // block above, and gets no difference at all.
-                var vectors = motion.vectors
-                if let lost {
-                    for i in 0..<g.mbCount where lost[i] {
-                        let above = i - g.mbCols
-                        vectors[i] = above >= 0 && !lost[above] ? vectors[above] : MotionVector()
-                    }
-                }
-                // Motion that never happened, on top of the real one: the
-                // differences were made for the real one, so nothing puts
-                // the picture back.
-                if let added {
-                    for i in 0..<g.mbCount {
-                        vectors[i].dx += added[i].dx
-                        vectors[i].dy += added[i].dy
-                    }
-                }
-                let decRef = state.decoder ?? encRef
-                let decPrediction = CodecPicture(geometry: g)
-                compensate(decRef, vectors: vectors, geometry: g, into: decPrediction)
-                let decRecon = CodecPicture(geometry: g)
-                reconstruct(prediction: decPrediction, residual: residual, lost: lost,
-                            geometry: g, into: decRecon)
-                damage(decRecon, with: errors, geometry: g)
-                if let lost { conceal(decRecon, lost: lost, mode: s.concealment, geometry: g) }
-                state.decoder = decRecon
-                state.diverged = true
+                decode(state, frame, reference: encRef, lost: lost, errors: errors, added: added, index: index,
+                       settings: s)
             }
             state.encoder = encRecon
             state.vectors = motion.vectors
-            state.shownStep = steps.inter
-            return (state.decoder!, steps.inter)
+            state.shownStep = frame.step
+            return (state.decoder!, frame.step)
         }
+    }
+
+    /// A frame the last picture can't predict: a cut. The encoder sends a
+    /// keyframe there and then, as real ones do. It is a frame of the
+    /// stream like any other — unlike the timed keyframes it comes out of
+    /// the same buffer, it can lose data on the way, and Datamosh can throw
+    /// it away, which is a datamosh as people make them: the old scene
+    /// stays up and the new one's motion drags it around.
+    private static func stepCut(_ state: CodecState, source: CodecPicture, index: Int, settings s: FrameSettings,
+                                lost: [Bool]?) -> (picture: CodecPicture, step: Float) {
+        let g = state.geometry
+        let squeeze = Self.squeeze(complexity: detail(source, geometry: g), typical: 14, strictness: s.fixedBitrate)
+        var steps = Steps(quality: s.quality, squeeze: squeeze, block: g.block, fineAverages: true)
+        if s.bitsPerPixel > 0 {
+            let share = s.bitsPerPixel * Double(g.width * g.height)
+            let buffer = s.bufferFrames * share
+            let room = share + max(0, buffer - state.bufferFill)
+            let fitted = fit(coefficients(of: source, minus: nil, geometry: g), start: steps, intra: true, budget: room)
+            if Double(fitted.bits) > room, state.bufferFill > 0, let held = state.decoder {
+                // No room even at the coarsest: wait, as for any frame.
+                state.bufferFill = max(0, state.bufferFill - share)
+                return decodeNothing(state, held: held, index: index, settings: s)
+            }
+            steps = fitted.steps
+            state.bufferFill = min(buffer, max(0, state.bufferFill + Double(fitted.bits) - share))
+        } else {
+            state.bufferFill = 0
+        }
+        let before = state.decoder
+        let recon = CodecPicture(geometry: g)
+        codeIntra(source, into: recon, steps: steps)
+        state.encoder = recon
+        state.vectors = Array(repeating: MotionVector(), count: g.mbCount)
+        state.shownStep = steps.inter
+        restartRepeats(state, index: index)
+        if let before, dropsCut(index, amount: s.datamosh, draw: s.pattern) {
+            state.diverged = true
+            return (before, steps.inter)
+        }
+        let errors = bitErrors(amount: s.bitErrors, index: index, geometry: g, draw: s.pattern)
+        guard lost != nil || !errors.isEmpty else {
+            state.decoder = recon
+            state.diverged = false
+            return (recon, steps.inter)
+        }
+        let shown = recon.copy()
+        damage(shown, with: errors, geometry: g)
+        if let lost {
+            if let before { copyBlocks(from: before, into: shown, where: lost, geometry: g) }
+            conceal(shown, lost: lost, mode: s.concealment, geometry: g)
+        }
+        state.decoder = shown
+        state.diverged = true
+        return (shown, steps.inter)
     }
 
     /// Copy whole macroblocks of `source` over `target` where `mask` is set.

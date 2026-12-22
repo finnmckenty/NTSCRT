@@ -83,7 +83,8 @@ extension DigitalVideoTests {
         for f in DigitalFormat.all {
             let fs = DigitalSettings(values: f.values)
             XCTAssertEqual(fs.blockSize, 8, f.id)
-            XCTAssertEqual(fs.bitsPerPixel, 0, f.id)
+            // (The two streaming formats are the ones short of bits.)
+            XCTAssertEqual(fs.bitsPerPixel > 0, ["video_call", "early_web"].contains(f.id), f.id)
             XCTAssertEqual(fs.generations, 0, f.id)
             XCTAssertNotNil(DigitalFormat.matching(values: fs.values, width: f.width), f.id)
         }
@@ -93,10 +94,10 @@ extension DigitalVideoTests {
         for n in 0..<12 {
             XCTAssertTrue(render(a, n, base) == render(b, n, with(base.values, ["rate_buffer": 0])), "frame \(n)")
         }
-        // Video 1 has neither blocks to resize nor bits to count.
-        let v1 = with(clean, ["codec": 1, "block_size": 2, "bitrate_limit": 0.8])
+        // Video 1 has no blocks to resize, and its own range of bits.
+        let v1 = with(clean, ["codec": 1, "block_size": 2, "bitrate_limit": 1])
         XCTAssertEqual(v1.blockSize, 8)
-        XCTAssertEqual(v1.bitsPerPixel, 0)
+        XCTAssertEqual(v1.bitsPerPixel, 0.06, accuracy: 1e-9)
     }
 
     // MARK: - block size
@@ -339,8 +340,9 @@ extension DigitalVideoTests {
         XCTAssertLessThan(small[cut - 1], small[0] / 3, "\(small.map { ($0 * 10).rounded() / 10 })")
         XCTAssertLessThan(big[cut...].max()!, 1, "\(big.map { ($0 * 10).rounded() / 10 })")
         XCTAssertGreaterThan(small[cut], 4 * small[cut - 1], "\(small.map { ($0 * 10).rounded() / 10 })")
-        // And each frame after it is better than the one before.
-        for n in (cut + 1)..<(cut + 6) { XCTAssertLessThan(small[n], small[n - 1], "frame \(n)") }
+        // And the frames after it get better, until it has settled.
+        for n in (cut + 1)..<(cut + 6) { XCTAssertLessThan(small[n], small[n - 1] * 1.02, "frame \(n)") }
+        XCTAssertLessThan(small[cut + 3], small[cut] / 3)
     }
 
     /// Starved past the coarsest quantizer, the encoder sends nothing and

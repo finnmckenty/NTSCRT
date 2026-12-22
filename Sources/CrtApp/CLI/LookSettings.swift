@@ -215,7 +215,7 @@ struct LookSettings {
         guard let values = raw as? [String: Any] else { throw CLIError(message: "Digital video \"values\" is an object of control: value.") }
         for (key, raw) in values {
             guard let p = DigitalParam.byID[key] else {
-                throw CLIError(message: "No Digital video control \"\(key)\". Controls: \(DigitalParam.all.map(\.id).joined(separator: ", ")).")
+                throw CLIError(message: "No Digital video control \"\(key)\". Controls: \(DigitalParam.all.map(\.id).filter { !DigitalParam.retired.contains($0) }.joined(separator: ", ")).")
             }
             let value: Double
             switch p.kind {
@@ -223,6 +223,9 @@ struct LookSettings {
                 value = try Self.choiceIndex(raw, options, "digital \(key)")
             case .slider(let lo, let hi, _, _):
                 value = try clamped(raw, lo, hi, "digital \(key)")
+            case .seed:
+                guard let n = Self.number(raw), n >= 1 else { throw CLIError(message: "digital \(key) is a whole number, 1 or more.") }
+                value = n.rounded()
             }
             state.setDigitalValue(key, value)
         }

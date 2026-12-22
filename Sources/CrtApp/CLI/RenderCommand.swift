@@ -345,11 +345,15 @@ enum RenderCommand {
         if let vs = state.videoSource {
             let fps = Double(max(1, vs.frameRate))
             let frame = min(vs.totalFrames - 1, max(0, Int((t * fps).rounded())))
+            let version = state.sourceVersion, before = state.currentFrameIndex
             if state.timelineEnabled {
                 state.scrubTimeline(to: vs.totalFrames > 1 ? Double(frame) / Double(vs.totalFrames - 1) : 0)
-            } else if frame != state.currentFrameIndex {
-                let version = state.sourceVersion
+            } else {
                 state.currentFrameIndex = frame
+            }
+            // The frame loads in the background: wait for the new one, or a
+            // busy machine renders this time's look on the last time's frame.
+            if state.currentFrameIndex != before {
                 try await Session.waitUntil("frame \(frame)", seconds: 30) { state.sourceVersion != version && state.sourceTexture != nil }
             }
             try await Session.waitUntil("frame \(frame)", seconds: 30) { state.sourceTexture != nil }

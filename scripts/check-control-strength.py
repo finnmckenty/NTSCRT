@@ -111,6 +111,10 @@ REQUIRES = {
     'digital.mosh_speed': {'digital': {'values': {'keyframe_interval': 10, 'mosh_motion': 'Pan'}}},
     # (An interval of 2: the frame at 2 s is then a keyframe, which is what
     # the buffer's size decides the budget of.)
+    # (Repeats go on until the next keyframe, so none may fall before 2 s.)
+    'digital.repeat_motion': {'digital': {'values': {'keyframe_interval': 10}}},
+    'digital.repeat_burn': {'digital': {'values': {'keyframe_interval': 10, 'repeat_motion': 4}}},
+    'digital.pattern': {'digital': {'values': {'data_loss': 1, 'keyframe_interval': 10}}},
     'digital.rate_buffer': {'digital': {'values': {'bitrate_limit': 0.6, 'keyframe_interval': 2}}},
 }
 # (Still dead in some contexts, as they should be: Closed captions show only

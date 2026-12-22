@@ -16,12 +16,16 @@ public struct DigitalFrameInput {
     /// Makes another `earlier` with a reader of its own, for a re-run on
     /// another thread (the preview's background re-runs).
     public var makeEarlier: (() -> DigitalFrameVisitor?)?
+    /// Which clip and crop the frames are of (the preview's one renderer
+    /// sees them all).
+    public var source: Int?
 
     public init(frameIndex: Int, captureSize: (width: Int, height: Int), sourceFPS: Double,
                 settings: DigitalSettings, history: DigitalHistory? = nil,
                 earlier: DigitalFrameVisitor? = nil,
-                makeEarlier: (() -> DigitalFrameVisitor?)? = nil) {
+                makeEarlier: (() -> DigitalFrameVisitor?)? = nil, source: Int? = nil) {
         self.makeEarlier = makeEarlier
+        self.source = source
         self.frameIndex = frameIndex
         self.captureSize = captureSize
         self.sourceFPS = sourceFPS
@@ -47,7 +51,7 @@ public struct DigitalFrameInput {
                width: Int, height: Int, rowBytes: Int) {
         renderer.process(frame: frameIndex, pixels: pixels, width: width, height: height,
                          rowBytes: rowBytes, captureSize: captureSize, sourceFPS: sourceFPS,
-                         settings: settings, history: history, earlier: earlier)
+                         settings: settings, history: history, earlier: earlier, source: source)
     }
 }
 
@@ -143,7 +147,7 @@ public final class DigitalStage {
         renderer.process(frame: input.frameIndex, pixels: pixels, width: w, height: h, rowBytes: rb,
                          captureSize: input.captureSize, sourceFPS: input.sourceFPS,
                          settings: input.settings, history: input.history, earlier: input.earlier,
-                         deferRerunAbove: canDefer ? Self.backgroundRerunAbove : nil)
+                         source: input.source, deferRerunAbove: canDefer ? Self.backgroundRerunAbove : nil)
         guard let source = renderer.takeDeferredPixels() else { return }
         rerun?.cancel()
         let job = Rerun(request)
@@ -157,7 +161,8 @@ public final class DigitalStage {
             px.withUnsafeMutableBytes {
                 exact.process(frame: input.frameIndex, pixels: $0.baseAddress!, width: w, height: h,
                               rowBytes: rb, captureSize: input.captureSize, sourceFPS: input.sourceFPS,
-                              settings: input.settings, history: input.history, earlier: earlier)
+                              settings: input.settings, history: input.history, earlier: earlier,
+                              source: input.source)
             }
             exact.isCancelled = nil
             guard !job.cancelled else { return }

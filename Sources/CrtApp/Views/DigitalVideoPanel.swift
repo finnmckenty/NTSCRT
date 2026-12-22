@@ -61,12 +61,38 @@ private struct DigitalGroup: View {
             }
             if expanded {
                 // Only the controls the chosen codec has.
-                ForEach(DigitalParam.all.filter { $0.group == group && $0.applies(to: state.digitalSettings.codec) }) { param in
+                ForEach(DigitalParam.all.filter {
+                    $0.group == group && $0.applies(to: state.digitalSettings.codec) && !DigitalParam.retired.contains($0.id)
+                }) { param in
                     DigitalControl(param: param)
+                    if param.id == "bitrate_limit" { OldFixedBitrate() }
                 }
             }
         }
         .padding(.leading, 12)
+    }
+}
+
+/// Looks saved while there was a Fixed bitrate slider still use it, so they
+/// keep their picture; this says so, and turns it off.
+private struct OldFixedBitrate: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let amount = state.digitalSettings["fixed_bitrate"]
+        if amount > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("This look uses the old Fixed bitrate, at \(Int((amount * 100).rounded()))%. Bitrate limit replaces it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Turn it off") { state.clearFixedBitrate() }
+                    .controlSize(.small)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
+            .padding(.leading, 12)
+        }
     }
 }
 
@@ -97,6 +123,16 @@ private struct DigitalControl: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                }
+
+            case .seed:
+                HStack {
+                    Text(param.label).font(.callout).lineLimit(1)
+                    Text("#\(Int(value.wrappedValue.rounded()))").font(.callout).monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("New pattern") { value.wrappedValue = value.wrappedValue.rounded() + 1 }
+                        .buttonStyle(.borderless)
                 }
 
             case .slider(let min, let max, let percent, let unit):
@@ -151,6 +187,15 @@ private struct DigitalControl: View {
             return "Set a keyframe interval above 0 first — with every frame compressed on its own, each gets the same bits and there is nothing to borrow."
         case "mosh_motion" where s["keyframe_interval"] <= 0:
             return "Set a keyframe interval above 0 first — added motion acts on the frames between keyframes."
+        case "repeat_motion" where s["keyframe_interval"] <= 0:
+            return "Set a keyframe interval above 0 first — only the frames between keyframes carry motion to repeat."
+        case "repeat_burn" where s["keyframe_interval"] <= 0 || s["repeat_motion"] <= 0:
+            return "Turn up Repeat motion first (it needs a keyframe interval above 0) — this sets what it does to color."
+        case "pattern" where s.effective("data_loss") <= 0 && s.effective("bit_errors") <= 0
+            && (s["keyframe_interval"] <= 0 || (s.effective("datamosh") <= 0 && s.effective("repeat_motion") <= 0)):
+            return "Turn up Data loss, Bit errors, Datamosh or Repeat motion first — this picks where they strike."
+        case "exposure_lag" where state.videoSource == nil, "white_balance_lag" where state.videoSource == nil:
+            return "Needs a clip — a still picture's light never changes, so there is nothing for the camera to catch up with."
         case "mosh_speed" where s["keyframe_interval"] <= 0 || s["mosh_motion"] < 0.5:
             return "Choose an Added motion first (and a keyframe interval above 0) — this sets its speed."
         default:

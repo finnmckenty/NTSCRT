@@ -160,7 +160,7 @@ struct TimelineEvaluator: @unchecked Sendable {
         var out: [String: Double] = [:]
         for (id, va) in a.digitalValues where !DigitalParam.structureIDs.contains(id) {
             let vb = b.digitalValues[id] ?? va
-            out[id] = (u == 0 || (DigitalParam.byID[id]?.isChoice ?? false)) ? va : va + (vb - va) * u
+            out[id] = (u == 0 || (DigitalParam.byID[id]?.isDiscrete ?? false)) ? va : va + (vb - va) * u
         }
         return out
     }

@@ -444,15 +444,16 @@ extension DigitalVideoTests {
 
     // MARK: - added motion
 
-    func testAddedMotionAveragesItsSpeedInWholePixels() {
+    func testAddedMotionAveragesItsSpeedInHalfPixels() {
         let g = CodecGeometry(width: 320, height: 240, chroma: .halfBoth)
-        // Pan at 100%: a fortieth of the width (8 px) every frame, every block.
+        // Pan at 100%: a fortieth of the width (8 px, 16 halves) every
+        // frame, every block.
         let pan = DigitalCodec.addedMotion(kind: 1, speed: 1, index: 5, geometry: g)!
-        XCTAssertTrue(pan.allSatisfy { $0.dx == -8 && $0.dy == 0 })
+        XCTAssertTrue(pan.allSatisfy { $0.dx == -16 && $0.dy == 0 })
         // A slow one moves on some frames only, and adds up right.
         var moved = 0
         for k in 1...80 { moved += Int(DigitalCodec.addedMotion(kind: 1, speed: 0.05, index: k, geometry: g)?[0].dx ?? 0) }
-        XCTAssertEqual(moved, -32, "0.4 px a frame for 80 frames")
+        XCTAssertEqual(moved, -64, "0.4 px a frame for 80 frames")
         // Zoom: outward from the middle, nothing at the middle.
         let zoom = DigitalCodec.addedMotion(kind: 3, speed: 1, index: 5, geometry: g)!
         let left = zoom[7 * g.mbCols], right = zoom[7 * g.mbCols + g.mbCols - 1]
@@ -482,14 +483,15 @@ extension DigitalVideoTests {
         XCTAssertGreaterThan(meanDifference(calm[4], pushed[4]), 2)
         XCTAssertGreaterThan(meanDifference(calm[10], pushed[10]), meanDifference(calm[4], pushed[4]))
         // It's the picture moved, not noise: 10 frames at 1.6 px a frame is
-        // 16 px to the right (at the capture's 128 across).
+        // 16 px to the right (at the capture's 128 across). The bars' edges
+        // soften on the way, as anything moved by half pixels does.
         let moved = small(pushed[10]), orig = small(calm[10])
         var agree = 0, count = 0
         for x in 32..<120 {
             count += 1
             if abs(Int(moved[(40 * capture.width + x) * 4 + 1]) - Int(orig[(40 * capture.width + x - 16) * 4 + 1])) < 30 { agree += 1 }
         }
-        XCTAssertGreaterThan(Double(agree) / Double(count), 0.9)
+        XCTAssertGreaterThan(Double(agree) / Double(count), 0.85)
         // With the keyframes thrown away it never comes back.
         let mosh = DigitalSettings(values: pan.values.merging(["datamosh": 1]) { _, n in n })
         let c = DigitalVideoRenderer()

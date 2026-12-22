@@ -140,11 +140,6 @@
    0.0,
    1.0
   ],
-  "digital.fixed_bitrate": [
-   0.65,
-   0.81,
-   0.88
-  ],
   "digital.generations": [
    0.63,
    0.78,
@@ -152,6 +147,11 @@
   ],
   "digital.keyframe_interval": [
    1.0,
+   1.0,
+   1.0
+  ],
+  "digital.repeat_motion": [
+   0.96,
    1.0,
    1.0
   ],
@@ -287,20 +287,23 @@
   "digital.codec": 2.0,
   "digital.concealment": 30.42,
   "digital.data_loss": 0.52,
-  "digital.datamosh": 1.76,
+  "digital.datamosh": 1.54,
   "digital.deblocking": 0.3,
+  "digital.exposure_lag": 0.0,
   "digital.fields": 11.58,
-  "digital.fixed_bitrate": 2.39,
   "digital.frame_rate": 1.42,
   "digital.generations": 6.27,
-  "digital.keyframe_interval": 1.76,
+  "digital.keyframe_interval": 1.83,
   "digital.loss_pattern": 0.52,
   "digital.low_light_noise": 0.0,
-  "digital.mosh_motion": 81.76,
-  "digital.mosh_speed": 170.38,
+  "digital.mosh_motion": 83.46,
+  "digital.mosh_speed": 170.41,
   "digital.noise_reduction": 2.15,
+  "digital.pattern": 0.62,
   "digital.quality": 13.51,
-  "digital.rate_buffer": 4.86,
+  "digital.rate_buffer": 3.41,
+  "digital.repeat_burn": 7.57,
+  "digital.repeat_motion": 5.68,
   "digital.saturation": 30.33,
   "digital.sensor": 7.55,
   "digital.sensor_noise": 1.78,
@@ -309,6 +312,7 @@
   "digital.smear": 64.22,
   "digital.tint": 5.42,
   "digital.white_balance": 8.32,
+  "digital.white_balance_lag": 0.0,
   "glitch.afc_speed": 15.82,
   "glitch.brightness": 46.09,
   "glitch.closed_captions": 0.0,

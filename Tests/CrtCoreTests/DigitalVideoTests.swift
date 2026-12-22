@@ -290,6 +290,62 @@ final class DigitalVideoTests: XCTestCase {
         XCTAssertLessThan(meanDifference(b[20], oldScene), meanDifference(b[20], newScene))
     }
 
+    /// A cut gets a keyframe wherever it falls, so Datamosh works on cuts
+    /// between the timed ones too — and a frame jumped to past one is the
+    /// frame played to.
+    func testDatamoshCatchesACutBetweenTimedKeyframes() {
+        let cut = 20                                                                  // timed keys at 0, 15, 30
+        let normal = settings("datamosh", ["datamosh": 0, "keyframe_interval": 0.5])
+        let moshed = settings("datamosh", ["datamosh": 1, "keyframe_interval": 0.5])
+        let a = played(normal, frames: 40, cut: cut), b = played(moshed, frames: 40, cut: cut)
+        let newScene = frame(24, cut: cut), oldScene = frame(24)
+        XCTAssertLessThan(meanDifference(a[24], newScene), meanDifference(a[24], oldScene))
+        XCTAssertLessThan(meanDifference(b[24], oldScene), meanDifference(b[24], newScene))
+        for n in [20, 21, 27, 33, 39] {
+            XCTAssertTrue(render(DigitalVideoRenderer(), n, moshed, cut: cut) == b[n], "moshed, frame \(n)")
+            XCTAssertTrue(render(DigitalVideoRenderer(), n, normal, cut: cut) == a[n], "normal, frame \(n)")
+        }
+    }
+
+    /// Real encoders send a block's average finely however starved they
+    /// are, so a coarse stream loses detail, not color. Frames coded alone
+    /// (JPEG) do quantize it.
+    func testAStarvedStreamKeepsItsColors() {
+        for quality in [0.65, 0.8] {
+            let steps = DigitalCodec.Steps(quality: quality, squeeze: 1, fineAverages: true)
+            XCTAssertEqual(steps.luma[0], 8, "quality \(quality)"); XCTAssertEqual(steps.chroma[0], 8)
+        }
+        let coarse = DigitalCodec.Steps(quality: 0.5, squeeze: 1, fineAverages: true)
+        XCTAssertLessThan(coarse.luma[0], DigitalCodec.Steps(quality: 0.5, squeeze: 1).luma[0] / 2)
+        // Below where real encoders stop it goes on getting coarser, so the
+        // bottom of the slider does something.
+        let steps = [0.6, 0.45, 0.3, 0.15, 0].map {
+            DigitalCodec.Steps(quality: $0, squeeze: 1, fineAverages: true).luma[0]
+        }
+        for (a, b) in zip(steps, steps.dropFirst()) { XCTAssertGreaterThan(b, a * 1.2, "\(steps)") }
+    }
+
+    /// Motion of half a pixel is followed, not rounded: the prediction is
+    /// the mean of the pixels either side.
+    func testMotionIsFollowedToHalfAPixel() {
+        let g = CodecGeometry(width: 128, height: 96, chroma: .halfBoth)
+        let before = CodecPicture(geometry: g), after = CodecPicture(geometry: g)
+        for p in before.planes + after.planes { p.data.update(repeating: 128, count: p.width * p.height) }
+        func wave(_ x: Double, _ y: Double) -> Float { Float(128 + 60 * sin(x / 5) + 40 * cos(y / 7 + x / 11)) }
+        for y in 0..<g.lumaH {
+            for x in 0..<g.lumaW {
+                before.y.data[y * g.lumaW + x] = wave(Double(x), Double(y))
+                after.y.data[y * g.lumaW + x] = wave(Double(x) + 2.5, Double(y) - 1.5)
+            }
+        }
+        let still = [MotionVector](repeating: MotionVector(), count: g.mbCount)
+        let found = DigitalCodec.searchMotion(after, reference: before, previous: still, geometry: g, step: 8)
+        let middle = 2 * g.mbCols + 3
+        XCTAssertEqual(found.vectors[middle].dx, 5); XCTAssertEqual(found.vectors[middle].dy, -3)
+        XCTAssertFalse(found.whole[middle])
+        XCTAssertLessThan(found.wholeShare, DigitalCodec.cutShare)
+    }
+
     // MARK: - fitting into the chain
 
     func testNearestDownscaleGetsTheCapturePictureBack() {

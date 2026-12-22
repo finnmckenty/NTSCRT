@@ -884,6 +884,16 @@ struct ContentView: View {
             await fillCache("limit: ")
             checkJumps("limit: ", [75, 5, 119, 61, 62, 30])
 
+            // 2b″. Repeats running on through lost keyframes, another
+            // pattern, and a camera that reacts late: it reads seconds of
+            // the clip before the frame, which a jump has to go and get.
+            for (id, v) in [("block_size", 1), ("generations", 0), ("bitrate_limit", 0), ("repeat_motion", 0.6),
+                            ("repeat_burn", 1), ("pattern", 4), ("exposure_lag", 0.8), ("white_balance_lag", 0.6)] {
+                state.setDigitalValue(id, v)
+            }
+            await fillCache("repeat + lag: ")
+            checkJumps("repeat + lag: ", [75, 5, 119, 61, 62, 30])
+
             // 2c. Video 1: the same guarantees with block colors and loss —
             // skipped and lost blocks stay stale, coded blocks heal.
             state.applyDigitalFormat(DigitalFormat.byID["cd_rom"]!)
@@ -943,6 +953,7 @@ struct ContentView: View {
             // 5. The panel, as the sidebar shows it (the limit on, for its
             // kbps line).
             state.setDigitalValue("bitrate_limit", 0.6)
+            state.setDigitalValue("fixed_bitrate", 0.3)     // as an older look has it: the panel says so
             check("the limit reads as a real bitrate", state.digitalBitrateLabel?.contains("kbps") == true,
                   state.digitalBitrateLabel ?? "nil")
             let host = NSHostingView(rootView: DigitalVideoPanel().environment(state).frame(width: 300)
@@ -957,6 +968,9 @@ struct ContentView: View {
                 host.cacheDisplay(in: host.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("panel.png"))
             }
+            state.clearFixedBitrate()
+            check("the old Fixed bitrate turns off", state.digitalSettings["fixed_bitrate"] == 0
+                  && state.timelineKeys.allSatisfy { ($0.digitalValues["fixed_bitrate"] ?? 0) == 0 })
             print(failures == 0 ? "DIGITAL-PASS" : "DIGITAL-FAIL \(failures)")
             exit(failures == 0 ? 0 : 1)
         }

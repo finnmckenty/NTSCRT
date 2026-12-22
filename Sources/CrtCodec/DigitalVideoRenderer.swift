@@ -33,10 +33,10 @@ public struct DigitalTiming: Equatable, Hashable, Sendable {
 
     public var intraOnly: Bool { keyframeEvery == 1 }
 
-    func kind(ofCapture c: Int, datamosh: Double) -> CodecFrameKind {
+    func kind(ofCapture c: Int, datamosh: Double, pattern: Int = 1) -> CodecFrameKind {
         if intraOnly { return .intraOnly }
         guard c % keyframeEvery == 0 else { return .predicted }
-        return DigitalCodec.dropsKey(c / keyframeEvery, amount: datamosh) ? .droppedKey : .key
+        return DigitalCodec.dropsKey(c / keyframeEvery, amount: datamosh, draw: pattern) ? .droppedKey : .key
     }
 }
 
@@ -105,8 +105,13 @@ public final class DigitalVideoRenderer {
         let width: Int, height: Int
         let aliasing: Double, sensor: Double
     }
-    private var sensed: [(frame: Int, pixels: [UInt8])] = []
+    private var sensed: [(frame: Int, pixels: [UInt8], light: Light)] = []
     private var sensedFor: SensingKey?
+
+    /// What the camera's light meter read, by source frame: a few numbers a
+    /// frame, kept for the whole clip (`Reaction`).
+    private var lights: [Int: Light] = [:]
+    private var lightsOf: Int?
 
     private var checkpoints: [CheckpointKey: CodecState] = [:]
     private var checkpointOrder: [CheckpointKey] = []
@@ -150,6 +155,8 @@ public final class DigitalVideoRenderer {
     ///   - history: per-frame settings from keyframes, else nil.
     ///   - earlier: earlier frames for a re-run; nil means the picture never
     ///     changes (a still), so `pixels` stands in for every frame.
+    ///   - source: which clip (and crop) the frames are of, when one
+    ///     renderer may see more than one.
     public func process(frame n: Int,
                         pixels: UnsafeMutableRawPointer, width: Int, height: Int, rowBytes: Int,
                         captureSize: (width: Int, height: Int),
@@ -157,6 +164,7 @@ public final class DigitalVideoRenderer {
                         settings: DigitalSettings,
                         history: DigitalHistory? = nil,
                         earlier: DigitalFrameVisitor? = nil,
+                        source: Int? = nil,
                         deferRerunAbove: Int? = nil) {
         deferredPixels = nil
         let structure = settings
@@ -193,18 +201,27 @@ public final class DigitalVideoRenderer {
         // The same frame number reading differently is another clip (or
         // another crop of it): nothing remembered belongs to it.
         if let same = sensed.first(where: { $0.frame == n }), same.pixels != sensedNow { sensed.removeAll() }
+        let lightNow = Light(pixels, width: width, height: height, rowBytes: rowBytes)
+        if source != lightsOf || !(lights[n]?.isClose(to: lightNow) ?? true) { lights.removeAll() }
+        lightsOf = source
+        if earlier != nil && lights[n] == nil { lights[n] = lightNow }
         let fieldMode = structure.fields
         /// What the sensor read of source frame `f`: nil when it can't be had.
         func sensedFrame(_ f: Int) -> [UInt8]? {
             if f == n || earlier == nil { return sensedNow }
-            if let hit = sensed.first(where: { $0.frame == f }) { return hit.pixels }
-            var out: [UInt8]?
+            if let hit = sensed.first(where: { $0.frame == f }) {
+                if lights[f] == nil { lights[f] = hit.light }
+                return hit.pixels
+            }
+            var out: [UInt8]?, light = lightNow
             let ok = earlier!(f) { base, w, h, rb in
                 out = Self.sense(UnsafeMutableRawPointer(mutating: base), width: w, height: h, rowBytes: rb,
                                  to: captureSize, optics: structure)
+                light = Light(base, width: w, height: h, rowBytes: rb)
             }
             guard ok, let out else { return nil }
-            sensed.append((f, out))
+            if lights[f] == nil { lights[f] = light }
+            sensed.append((f, out, light))
             if sensed.count > 3 { sensed.removeFirst() }
             return out
         }
@@ -219,15 +236,43 @@ public final class DigitalVideoRenderer {
         defer {
             // Keep this frame (and the one before) for the next call.
             sensed.removeAll { $0.frame == n }
-            sensed.append((n, sensedNow))
+            sensed.append((n, sensedNow, lightNow))
             if sensed.count > 3 { sensed.removeFirst() }
+        }
+
+        /// The source frames before capture `first` whose light the camera
+        /// still remembers at captures `first`…`c`, and that aren't known.
+        func unmetered(before first: Int) -> [Int] {
+            guard earlier != nil else { return [] }
+            var from = first
+            for k in first...max(first, c) {
+                let s = k == c ? now : settingsFor(capture: k)
+                from = min(from, k - Reaction.memory(s, fps: timing.captureFPS))
+            }
+            guard from < first else { return [] }
+            return (max(0, from)..<first).map { timing.frame(ofCapture: $0) }.filter { lights[$0] == nil }
+        }
+        /// Read the meter on `frames` (ascending).
+        func meter(_ frames: [Int], before first: Int) {
+            // An interlaced capture asks for the frame just before its own
+            // next: kept, so the reader never has to go back for it.
+            let kept = fieldMode.isInterlaced ? timing.frame(ofCapture: first) - 1 : -1
+            for f in frames {
+                if let isCancelled, isCancelled() { return }
+                if f == kept { _ = sensedFrame(f); continue }
+                var light = lightNow           // (a frame that can't be had)
+                _ = earlier!(f) { base, w, h, rb in light = Light(base, width: w, height: h, rowBytes: rb) }
+                lights[f] = light
+            }
         }
 
         var deferred = false
         if let last = lastCapture, state != nil, last == c, lastSettings == now {
             // Same frame, same settings: what's shown already.
-        } else if let last = lastCapture, state != nil, c > last, c - last <= max(2, 2 * timing.keyframeEvery) {
+        } else if let last = lastCapture, state != nil, c > last, c - last <= max(2, 2 * timing.keyframeEvery),
+                  unmetered(before: last + 1).count <= deferRerunAbove ?? .max {
             // Moving forward: carry on (new settings act from here on).
+            meter(unmetered(before: last + 1), before: last + 1)
             var ok = true
             for k in (last + 1)...c {
                 let src = timing.frame(ofCapture: k) == n ? current : captured(timing.frame(ofCapture: k))
@@ -237,11 +282,11 @@ public final class DigitalVideoRenderer {
             }
             if !ok { deferred = rerun(to: c, frame: n, current: current, geometry: geometry, timing: timing, key: key,
                                       history: history, captured: captured, settingsFor: settingsFor,
-                                      deferAbove: deferRerunAbove) }
+                                      unmetered: unmetered, meter: meter, deferAbove: deferRerunAbove) }
         } else {
             deferred = rerun(to: c, frame: n, current: current, geometry: geometry, timing: timing, key: key,
                              history: history, captured: captured, settingsFor: settingsFor,
-                             deferAbove: deferRerunAbove)
+                             unmetered: unmetered, meter: meter, deferAbove: deferRerunAbove)
         }
         lastSettings = now
         if deferred {
@@ -263,7 +308,8 @@ public final class DigitalVideoRenderer {
     @discardableResult
     private func rerun(to c: Int, frame n: Int, current: [UInt8], geometry: CodecGeometry, timing: DigitalTiming,
                        key: StreamKey, history: DigitalHistory?, captured: (Int) -> [UInt8]?,
-                       settingsFor: (Int) -> DigitalSettings, deferAbove: Int? = nil) -> Bool {
+                       settingsFor: (Int) -> DigitalSettings, unmetered: (Int) -> [Int],
+                       meter: ([Int], Int) -> Void, deferAbove: Int? = nil) -> Bool {
         let g = timing.keyframeEvery
         let checkpointSettings: DigitalSettings? = history == nil ? settingsFor(c) : nil
         var start: Int
@@ -281,7 +327,8 @@ public final class DigitalVideoRenderer {
         } else {
             var b = (c / g) * g
             while b > 0 {
-                let kind = timing.kind(ofCapture: b, datamosh: settingsFor(b).effective("datamosh"))
+                let then = settingsFor(b)
+                let kind = timing.kind(ofCapture: b, datamosh: then.effective("datamosh"), pattern: then.pattern)
                 if kind == .key { break }
                 let ck = CheckpointKey(stream: key, settings: checkpointSettings, capture: b)
                 if let saved = checkpoints[ck] { restored = saved.copy(); break }
@@ -289,7 +336,9 @@ public final class DigitalVideoRenderer {
             }
             start = b
         }
-        if let deferAbove, c - start > deferAbove {
+        let first = restored == nil ? start : start + 1
+        let dark = first <= c ? unmetered(first) : []
+        if let deferAbove, c - start + dark.count > deferAbove {
             state = CodecState(geometry: geometry)
             runSettings = .none                  // not fit to checkpoint
             advance(capture: c, source: current, geometry: geometry, timing: timing,
@@ -298,7 +347,6 @@ public final class DigitalVideoRenderer {
         }
         state = restored ?? CodecState(geometry: geometry)
         runSettings = .some(checkpointSettings)
-        let first = restored == nil ? start : start + 1
         lastCapture = restored == nil ? nil : start
         if first > c {
             // The checkpoint is the frame itself.
@@ -309,6 +357,7 @@ public final class DigitalVideoRenderer {
             lastCapture = c
             return false
         }
+        meter(dark, first)
         for k in first...c {
             if let isCancelled, isCancelled() { return false }
             // The camera took capture k at its first frame; `current` is
@@ -324,8 +373,9 @@ public final class DigitalVideoRenderer {
     private func advance(capture k: Int, source: [UInt8], geometry: CodecGeometry, timing: DigitalTiming,
                          settings: DigitalSettings, key: StreamKey, history: DigitalHistory?) {
         if state == nil { state = CodecState(geometry: geometry) }
-        let picture = Self.capture(source, geometry: geometry, settings: settings, index: k)
-        var kind = timing.kind(ofCapture: k, datamosh: settings.effective("datamosh"))
+        let picture = Self.capture(source, geometry: geometry, settings: settings, index: k,
+                                   reaction: Reaction(capture: k, timing: timing, settings: settings, lights: lights))
+        var kind = timing.kind(ofCapture: k, datamosh: settings.effective("datamosh"), pattern: settings.pattern)
         if kind != .intraOnly && state?.encoder == nil { kind = .key }
         let frame = DigitalCodec.FrameSettings(
             quality: settings["quality"],
@@ -337,7 +387,11 @@ public final class DigitalVideoRenderer {
             motion: Int(settings.effective("mosh_motion").rounded()),
             motionSpeed: settings.effective("mosh_speed"),
             bitsPerPixel: settings.bitsPerPixel,
-            bufferFrames: max(0, settings["rate_buffer"]) * timing.captureFPS)
+            bufferFrames: max(0, settings["rate_buffer"]) * timing.captureFPS,
+            datamosh: settings.effective("datamosh"),
+            repeats: Self.repeats(settings.effective("repeat_motion"), fps: timing.captureFPS),
+            burn: settings.effective("repeat_burn"),
+            pattern: settings.pattern)
         let result: (picture: CodecPicture, step: Float)
         switch settings.codec {
         case .dct:
@@ -359,18 +413,28 @@ public final class DigitalVideoRenderer {
         }
     }
 
+    /// Repeat motion's seconds as further copies of a frame.
+    static func repeats(_ seconds: Double, fps: Double) -> Int {
+        seconds <= 0 ? 0 : max(1, Int((seconds * fps).rounded()) - 1)
+    }
+
     private func store(_ key: CheckpointKey, _ s: CodecState) {
         guard checkpoints[key] == nil else { return }
-        let bytes = (s.encoder?.byteCount ?? 0) * 2
+        let bytes = Self.bytes(s)
         checkpoints[key] = s
         checkpointOrder.append(key)
         checkpointBytes += bytes
         while checkpointBytes > Self.checkpointBudget, let oldest = checkpointOrder.first {
             checkpointOrder.removeFirst()
             if let old = checkpoints.removeValue(forKey: oldest) {
-                checkpointBytes -= (old.encoder?.byteCount ?? 0) * 2
+                checkpointBytes -= Self.bytes(old)
             }
         }
+    }
+
+    /// Its two pictures, and the differences of a frame it is stuck on.
+    private static func bytes(_ s: CodecState) -> Int {
+        (s.encoder?.byteCount ?? 0) * (s.repeated == nil ? 2 : 3)
     }
 
     // MARK: - pixels in
@@ -762,7 +826,7 @@ public final class DigitalVideoRenderer {
     /// circuit's sharpening, the setup lift and saturation, and finally the
     /// color subsampled.
     static func capture(_ bgra: [UInt8], geometry g: CodecGeometry, settings: DigitalSettings,
-                        index: Int) -> CodecPicture {
+                        index: Int, reaction: Reaction = Reaction()) -> CodecPicture {
         let w = g.width, h = g.height
         var noise = Float(settings["sensor_noise"])
         let lowLight = Float(settings["low_light_noise"])
@@ -786,6 +850,10 @@ public final class DigitalVideoRenderer {
             flare = curve.flareLight(meteredMean: Self.meteredMean(bgra, width: w, height: h,
                                                                    gains: (gainR, gainG, gainB)))
         }
+        // Where the camera's exposure and white balance still are, against
+        // where they should be. (After the auto exposure above, which is
+        // where the exposure ends up: together they are one that lags.)
+        gainR *= reaction.red; gainG *= reaction.green; gainB *= reaction.blue
         // A one-chip sensor's grain comes through its color reconstruction.
         let sensor = settings.sensor
         let grain = noise > 0 && sensor != .threeChips
@@ -1311,4 +1379,161 @@ struct CCDResponse {
     var lumaScale: Float { 1 - levels * 16 / 255 }
     /// (Color's ±112 around 128 for 100%, so ±1.09 × 112 at the clip.)
     var chromaScale: Float { 1 - levels * (1 - 1.09 * 224 / 255) }
+}
+
+// MARK: - a camera that reacts late (Exposure lag, White balance lag)
+
+/// What the camera's light meter reads of one frame: how bright the scene
+/// is (the middle counting most, as `meteredMean`) and its overall color,
+/// all in stops (log2 of linear light).
+struct Light: Equatable {
+    var bright: Float = 0
+    /// Red and blue against green.
+    var red: Float = 0, blue: Float = 0
+
+    init(bright: Float = 0, red: Float = 0, blue: Float = 0) {
+        self.bright = bright; self.red = red; self.blue = blue
+    }
+
+    /// Read from the source's own pixels, a grid of about 96 × 64 of them
+    /// (so it costs next to nothing, whatever the source's size).
+    init(_ base: UnsafeRawPointer, width w: Int, height h: Int, rowBytes: Int) {
+        let columns = min(96, max(1, w)), rows = min(64, max(1, h))
+        let lut = DigitalVideoRenderer.srgbToLinear
+        var luminance: Float = 0, weight: Float = 0
+        var r: Float = 0, g: Float = 0, b: Float = 0
+        let p = base.assumingMemoryBound(to: UInt8.self)
+        lut.withUnsafeBufferPointer { lut in
+            for j in 0..<rows {
+                let row = p + ((2 * j + 1) * h / (2 * rows)) * rowBytes
+                let dy = (Float(j) + 0.5) / Float(rows) * 2 - 1
+                for i in 0..<columns {
+                    let dx = (Float(i) + 0.5) / Float(columns) * 2 - 1
+                    let wt = max(0.15, 1 - 0.6 * (dx * dx + dy * dy))
+                    let q = row + ((2 * i + 1) * w / (2 * columns)) * 4
+                    let pr = lut[Int(q[2])], pg = lut[Int(q[1])], pb = lut[Int(q[0])]
+                    luminance += wt * (0.2126 * pr + 0.7152 * pg + 0.0722 * pb); weight += wt
+                    r += pr; g += pg; b += pb
+                }
+            }
+        }
+        // (Floors: near black, noise would read as wild changes.)
+        let n = Float(columns * rows)
+        bright = log2(max(0.004, luminance / weight))
+        let floor: Float = 0.004
+        red = log2((r / n + floor) / (g / n + floor))
+        blue = log2((b / n + floor) / (g / n + floor))
+    }
+
+    /// The same frame, allowing for another decoder's rounding.
+    func isClose(to other: Light) -> Bool {
+        abs(bright - other.bright) < 0.05 && abs(red - other.red) < 0.05 && abs(blue - other.blue) < 0.05
+    }
+}
+
+/// How far a camera's auto exposure and auto white balance are from where
+/// they should be, as gains on red, green and blue light.
+///
+/// The source counts as what the camera shows once it has settled. Its
+/// controls follow the light a moment late, so on a change the picture is
+/// off by the whole change — a scene three stops brighter comes in three
+/// stops over — and comes back as the control catches up. The control is a
+/// second-order loop with a reaction time, which is what an iris motor or
+/// a gain circuit with its own filter is: well damped it glides over; less
+/// so it shoots past and swings back, the hunting of a cheap camcorder.
+/// Together with CCD response's auto exposure (which says where the
+/// exposure ends up) this is one auto exposure that lags.
+///
+/// The loop's answer to a change is written out (`settled`) and applied to
+/// the light of the last few seconds, instead of being run from frame to
+/// frame: so a frame depends on a fixed stretch of the clip before it, and
+/// comes out the same however it is reached.
+struct Reaction: Equatable {
+    var red: Float = 1, green: Float = 1, blue: Float = 1
+
+    init() {}
+
+    /// One control's behavior at a setting of `amount` (0…1).
+    struct Loop {
+        /// How much of the change shows (1: all of it).
+        let depth: Double
+        /// Seconds before it notices, one swing, and how damped it is.
+        let delay: Double, period: Double, damping: Double
+        /// Seconds after which it has settled, by definition.
+        let memory: Double
+        /// The furthest it can be off, in stops.
+        let limit: Double
+
+        static func exposure(_ u: Double) -> Loop {
+            Loop(depth: 1.25 * u, delay: 0.06 + 0.16 * u, period: 0.8 + 0.7 * u, damping: 0.9 - 0.68 * u,
+                 memory: 4, limit: 3)
+        }
+        static func whiteBalance(_ u: Double) -> Loop {
+            Loop(depth: 1.6 * u, delay: 0.15 + 0.35 * u, period: 2 + 1.6 * u, damping: 0.9 - 0.62 * u,
+                 memory: 6, limit: 1.5)
+        }
+
+        /// How much of a change made `t` seconds ago the control has
+        /// caught up with (0 none, 1 all, more when it overshoots).
+        func settled(_ t: Double) -> Double {
+            let u = t - delay
+            guard u > 0 else { return 0 }
+            guard t < memory else { return 1 }
+            let w = 2 * Double.pi / period
+            let root = (1 - damping * damping).squareRoot()
+            let ring = exp(-damping * w * u) * (cos(w * root * u) + damping / root * sin(w * root * u))
+            // The last third fades what is left of the ringing to nothing.
+            let f = max(0, (t - memory * 2 / 3) / (memory / 3))
+            return 1 - ring * (1 - f * f * (3 - 2 * f))
+        }
+
+        /// How far off the control is, in stops, given what it follows:
+        /// `value(j)` is the reading `j` captures ago.
+        func off(fps: Double, _ value: (Int) -> Double) -> Double {
+            let now = value(0)
+            var following = 0.0, before = 0.0
+            for j in 0...Int((memory * fps).rounded(.up)) {
+                let s = settled(Double(j) / fps)
+                following += (s - before) * value(j)
+                before = s
+            }
+            let d = depth * (now - following)
+            // Softly held to its limit.
+            let held = limit * tanh(d / limit)
+            return abs(held) < 0.004 ? 0 : held
+        }
+    }
+
+    /// Captures back the settings' reactions remember.
+    static func memory(_ s: DigitalSettings, fps: Double) -> Int {
+        let seconds = max(s["exposure_lag"] > 0 ? Loop.exposure(1).memory : 0,
+                          s["white_balance_lag"] > 0 ? Loop.whiteBalance(1).memory : 0)
+        return Int((seconds * fps).rounded(.up))
+    }
+
+    init(capture k: Int, timing: DigitalTiming, settings: DigitalSettings, lights: [Int: Light]) {
+        let exposure = min(1, settings["exposure_lag"]), balance = min(1, settings["white_balance_lag"])
+        guard exposure > 0 || balance > 0, let now = lights[timing.frame(ofCapture: k)] else { return }
+        // Back through the clip; before its start (and where a frame can't
+        // be had) the light was what it was at the nearest frame known.
+        let n = Self.memory(settings, fps: timing.captureFPS)
+        var past = [now]
+        past.reserveCapacity(n + 1)
+        for j in stride(from: 1, through: n, by: 1) {
+            past.append(k - j >= 0 ? lights[timing.frame(ofCapture: k - j)] ?? past[j - 1] : past[j - 1])
+        }
+        if exposure > 0 {
+            let gain = Float(pow(2, Loop.exposure(exposure).off(fps: timing.captureFPS) { Double(past[$0].bright) }))
+            red *= gain; green *= gain; blue *= gain
+        }
+        if balance > 0 {
+            let loop = Loop.whiteBalance(balance)
+            var r = Float(pow(2, loop.off(fps: timing.captureFPS) { Double(past[$0].red) }))
+            var b = Float(pow(2, loop.off(fps: timing.captureFPS) { Double(past[$0].blue) }))
+            // (At the same brightness: exposure isn't its business.)
+            let y = 0.2126 * r + 0.7152 + 0.0722 * b
+            r /= y; b /= y
+            red *= r; green /= y; blue *= b
+        }
+    }
 }

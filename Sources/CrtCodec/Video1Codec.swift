@@ -232,6 +232,83 @@ enum Video1Codec {
         return (.eight, s.eight)
     }
 
+    // MARK: - a real bitrate (the Bitrate limit)
+
+    /// What each coding of a block costs in the 16-bit format: a 2-byte
+    /// color; a 2-byte map and two colors; the map and eight. Skipped
+    /// blocks share a 2-byte code for up to 1,023 in a row.
+    static let fillBits = 16, twoBits = 48, eightBits = 144, skipBits = 16, longestSkip = 1023
+
+    /// Each block's squared error coded each way (skipped, one color, two,
+    /// eight). Made once a frame, so trying a threshold costs only a count.
+    static func blockErrors(_ source: CodecPicture, reference: CodecPicture?, geometry g: CodecGeometry)
+        -> [SIMD4<Float>] {
+        let w = g.lumaW, cols = w / 4, rows = g.lumaH / 4
+        var out = [SIMD4<Float>](repeating: .zero, count: cols * rows)
+        out.withUnsafeMutableBufferPointer { op in
+            Self.members.withUnsafeBufferPointer { table in
+                let o = op.baseAddress!, members = table.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: rows) { by in
+                    let s = Scratch()
+                    defer { s.free() }
+                    for bx in 0..<cols {
+                        var skip: Float = reference == nil ? .infinity : 0
+                        var total = SIMD3<Float>(repeating: 0)
+                        for i in 0..<16 {
+                            let k = (by * 4 + i / 4) * w + bx * 4 + i % 4
+                            s.src[i] = rgb(source, k)
+                            total = total + s.src[i]
+                            if let reference { skip += distance(s.src[i], rgb(reference, k)) }
+                        }
+                        let mean = total / 16
+                        let fill = SIMD3(q555(mean.x), q555(mean.y), q555(mean.z))
+                        var fillError: Float = 0
+                        for i in 0..<16 { fillError += distance(s.src[i], fill) }
+                        let two = twoColors(s.src, members, 16, into: s.two, hi: s.hi)
+                        var eight: Float = 0
+                        for q in 0..<4 { eight += twoColors(s.src, members + 16 + 4 * q, 4, into: s.eight, hi: s.hi) }
+                        o[by * cols + bx] = SIMD4(skip, fillError, two, eight)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// The bits a frame takes at `limit`: the same choices as `codeBlock`.
+    static func bits(_ errors: [SIMD4<Float>], limit: Float) -> Int {
+        var total = 0, run = 0
+        for e in errors {
+            if e.x <= limit {
+                if run == 0 { total += skipBits }
+                run = run + 1 == longestSkip ? 0 : run + 1
+                continue
+            }
+            run = 0
+            let good = max(limit, e.w * 1.05 + 1e-3)
+            total += e.y <= good ? fillBits : (e.z <= good ? twoBits : eightBits)
+        }
+        return total
+    }
+
+    /// The finest threshold from `start` up to Quality 0's at which the
+    /// frame fits `budget` bits, and what it then costs.
+    static func fit(_ errors: [SIMD4<Float>], start: Float, budget: Double) -> (limit: Float, bits: Int) {
+        let coarsest = threshold(quality: 0, squeeze: 1) * 48
+        let first = bits(errors, limit: start)
+        guard Double(first) > budget, start < coarsest else { return (start, first) }
+        let most = bits(errors, limit: coarsest)
+        guard Double(most) <= budget else { return (coarsest, most) }
+        var lo = start.squareRoot(), hi = coarsest.squareRoot()
+        var best = (limit: coarsest, bits: most)
+        for _ in 0..<8 {
+            let mid = (lo + hi) / 2
+            let cost = bits(errors, limit: mid * mid)
+            if Double(cost) <= budget { hi = mid; best = (mid * mid, cost) } else { lo = mid }
+        }
+        return best
+    }
+
     /// Mean absolute luma change against the reference — how much there is
     /// to code (for the fixed-bitrate squeeze).
     static func change(_ a: CodecPicture, _ b: CodecPicture, geometry g: CodecGeometry) -> Float {
@@ -253,13 +330,36 @@ enum Video1Codec {
     static func step(_ state: CodecState, source: CodecPicture, kind: CodecFrameKind,
                      index: Int, settings s: DigitalCodec.FrameSettings) -> CodecPicture {
         let g = state.geometry
-        let lost = DigitalCodec.lostBlocks(amount: s.dataLoss, index: index, geometry: g, pattern: s.lossPattern)
+        let lost = DigitalCodec.lostBlocks(amount: s.dataLoss, index: index, geometry: g, pattern: s.lossPattern,
+                                           draw: s.pattern)
         let predicted = kind == .predicted && state.encoder != nil
         let encRef = predicted ? state.encoder : nil
-        let complexity = predicted ? change(source, encRef!, geometry: g) : DigitalCodec.detail(source, geometry: g)
-        let squeeze = DigitalCodec.squeeze(complexity: complexity, typical: predicted ? 3 : 14,
+        var squeeze: Float = 1
+        if s.fixedBitrate > 0 {
+            let complexity = predicted ? change(source, encRef!, geometry: g) : DigitalCodec.detail(source, geometry: g)
+            squeeze = DigitalCodec.squeeze(complexity: complexity, typical: predicted ? 3 : 14,
                                            strictness: s.fixedBitrate)
-        let limit = threshold(quality: s.quality, squeeze: squeeze) * 48
+        }
+        var limit = threshold(quality: s.quality, squeeze: squeeze) * 48
+        if s.bitsPerPixel > 0 {
+            // The same budget and buffer as the DCT codec's: a frame on its
+            // own gets its share, a keyframe opens a fresh buffer, and the
+            // frames between take what the buffer has left — or, when even
+            // the coarsest is too much, send nothing until it drains.
+            let share = s.bitsPerPixel * Double(g.width * g.height)
+            let buffer = kind == .intraOnly ? 0 : s.bufferFrames * share
+            let used = predicted ? state.bufferFill : 0
+            let room = share + max(0, buffer - used)
+            let fitted = fit(blockErrors(source, reference: encRef, geometry: g), start: limit, budget: room)
+            if predicted, Double(fitted.bits) > room, used > 0, let held = state.decoder {
+                state.bufferFill = max(0, used - share)
+                return held
+            }
+            limit = fitted.limit
+            state.bufferFill = min(buffer, max(0, used + Double(fitted.bits) - share))
+        } else {
+            state.bufferFill = 0
+        }
 
         let previous = state.encoder
         let enc = CodecPicture(geometry: g)

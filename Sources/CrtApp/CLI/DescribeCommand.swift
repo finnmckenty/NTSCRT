@@ -109,7 +109,7 @@ enum DescribeCommand {
          "flag": "--digital <format>|on|off  --digital-set key=value,…",
          "settings": "\"digital\": \"minidv\" | \"off\" | {\"format\": \"minidv\", \"values\": {…}}",
          "formats": DigitalFormat.all.map { ["id": $0.id, "name": $0.name, "width": $0.width, "about": $0.blurb] as [String: Any] },
-         "controls": DigitalParam.all.map { p -> [String: Any] in
+         "controls": DigitalParam.all.filter { !DigitalParam.retired.contains($0.id) }.map { p -> [String: Any] in
              var c: [String: Any] = ["id": p.id, "label": p.label, "group": p.group.rawValue,
                                      "default": p.defaultValue, "help": p.help]
              switch p.kind {
@@ -120,6 +120,9 @@ enum DescribeCommand {
                  if p.step != nil { c["step"] = p.step }
              case .choice(let options):
                  c["kind"] = "choice"; c["options"] = options
+             case .seed:
+                 c["kind"] = "seed"
+                 c["note"] = "A whole number (1, 2, 3…) that picks which accidents happen, not an amount."
              }
              return c
          }]
