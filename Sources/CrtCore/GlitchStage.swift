@@ -32,6 +32,7 @@ public final class GlitchStage {
     private let gatePipeline: MTLComputePipelineState
     private let chromaPipeline: MTLComputePipelineState
     private let composePipeline: MTLComputePipelineState
+    private let weavePipeline: MTLComputePipelineState
     private let vcr: VcrStage
     private var vcrOutput: MTLTexture?
 
@@ -48,6 +49,7 @@ public final class GlitchStage {
         gatePipeline = try pipe("glitch_gate")
         chromaPipeline = try pipe("glitch_chroma")
         composePipeline = try pipe("glitch_compose")
+        weavePipeline = try pipe("glitch_weave")
         vcr = try VcrStage(device: device)
     }
 
@@ -166,6 +168,24 @@ public final class GlitchStage {
         let w = composePipeline.threadExecutionWidth
         let h = max(1, composePipeline.maxTotalThreadsPerThreadgroup / w)
         enc.dispatchThreads(MTLSize(width: input.width, height: input.height, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        enc.endEncoding()
+    }
+
+    /// Weave two fields into one frame, as an interlaced picture holds
+    /// them: `field`'s rows of parity `rows` (0: even, 1: odd) replace
+    /// `output`'s.
+    public func weave(into cb: MTLCommandBuffer, field: MTLTexture, output: MTLTexture, rows parity: UInt32) {
+        guard field.width == output.width, field.height == output.height,
+              let enc = cb.makeComputeCommandEncoder() else { return }
+        var p = parity & 1
+        enc.setComputePipelineState(weavePipeline)
+        enc.setBytes(&p, length: 4, index: 0)
+        enc.setTexture(field, index: 0)
+        enc.setTexture(output, index: 1)
+        let w = weavePipeline.threadExecutionWidth
+        let h = max(1, weavePipeline.maxTotalThreadsPerThreadgroup / w)
+        enc.dispatchThreads(MTLSize(width: output.width, height: output.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
         enc.endEncoding()
     }
@@ -526,6 +546,16 @@ public final class GlitchStage {
 
         float3 rgb = clamp(yiq2rgb(yiq), 0.0, 1.0);
         dst.write(float4(rgb, 1.0), gid);
+    }
+
+    // ---- two fields in one frame: the other field's rows ----
+    kernel void glitch_weave(constant uint& parity [[buffer(0)]],
+                             texture2d<float, access::read> src [[texture(0)]],
+                             texture2d<float, access::write> dst [[texture(1)]],
+                             uint2 gid [[thread_position_in_grid]])
+    {
+        if (gid.x >= dst.get_width() || gid.y >= dst.get_height() || (gid.y & 1u) != parity) return;
+        dst.write(src.read(gid), gid);
     }
     """
 }

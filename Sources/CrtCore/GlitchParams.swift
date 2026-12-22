@@ -147,8 +147,11 @@ public struct GlitchParam: Identifiable, Sendable {
             id: "tape_seed", label: "Cassette", group: .tape, kind: .seed, defaultValue: 1,
             help: "Which cassette: another one in the same condition, with its own flaws in their own places, its tracks bent a little differently and its sticky patches elsewhere. On a clean tape there's nothing to move, so it looks the same."),
         GlitchParam(
+            id: "tape_format", label: "Format", group: .tape, kind: .choice(TapeSystem.names), defaultValue: 0,
+            help: "The kind of cassette and deck. S-VHS is VHS tape and tracks with the picture recorded on a higher, wider-swinging carrier: about 400 lines of detail instead of 240, the same color. Betamax is the same half-inch tape on a larger drum, so the heads cross it faster. Hi8 is an 8 mm camcorder tape: S-VHS's detail on tracks a third as wide, written by a small drum, so a flaw of the same size covers more of the picture and a worn or dirty head costs more."),
+        GlitchParam(
             id: "tape_speed", label: "Recorded at", group: .tape, kind: .choice(TapeFormat.names), defaultValue: 0,
-            help: "The tape speed it was recorded at. LP and EP move the tape on half or a third as far between fields, so the tracks are narrower and closer: a slightly noisier picture, color crosstalk from the neighboring tracks that the deck's comb filter has to cancel, flaws that take longer to pass (a damaged stretch of tape plays for three times as long in EP), and less forgiveness of tracking errors and skew."),
+            help: "The tape speed it was recorded at. LP and EP move the tape on half or a third as far between fields, so the tracks are narrower and closer: a slightly noisier picture, color crosstalk from the neighboring tracks that the deck's comb filter has to cancel, flaws that take longer to pass (a damaged stretch of tape plays for three times as long in EP), and less forgiveness of tracking errors and skew. Betamax's three speeds are βI, βII and βIII; Hi8 has SP and LP only."),
         GlitchParam(
             id: "tape_generation", label: "Generation", group: .tape,
             kind: .choice(["Original", "Copy", "Copy of a copy", "Third copy"]), defaultValue: 0,
@@ -257,7 +260,25 @@ public struct GlitchParam: Identifiable, Sendable {
             kind: .toggle, defaultValue: 1,
             help: "The deck watches the signal coming off the heads and, where it drops out, repeats the line before — its sync pulse too. On, a dropout is a spark and a short smear of the line above; off, it shows as the demodulator's black and white streaks, and one that lands on a sync pulse jogs the picture sideways.",
             section: "Controls"),
+        GlitchParam(
+            id: "deck_sharpness", label: "Sharpness", group: .deck,
+            kind: .slider(min: -1, max: 1, percent: true, unit: ""), defaultValue: 0,
+            help: "The deck's picture control. Toward sharp, edges get a bright and dark outline either side and fine detail stands out — and so does the grain; the top of the travel goes well past what a real deck's knob did. Toward soft, detail and grain both melt away. In the middle the deck plays the tape as it is.",
+            section: "Controls"),
+        GlitchParam(
+            id: "deck_noise_reduction", label: "Noise reduction", group: .deck,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0.5,
+            help: "How much of the picture's faint fine detail the deck takes for noise and removes. Half is what every deck does. Off leaves the tape's grain as it comes off the heads; turned up, grain goes and faint texture goes with it, so skin and walls turn smooth and waxy while strong edges stay.",
+            section: "Controls"),
+        GlitchParam(
+            id: "both_fields", label: "Use both fields", group: .deck, kind: .toggle, defaultValue: 0,
+            help: "A TV picture is two fields, one from each of the deck's two heads, a sixtieth of a second apart on alternate lines. Off, each frame shows the latest field alone — at 30 frames a second that is always the same head. On, each frame holds the last two fields woven together, as a capture of a tape does: a mismatched or clogged head shows on every other line, and where the two fields sit differently (the jump at the head switch, a wavering tape) edges turn comb-toothed. Takes about twice as long to draw.",
+            section: "Controls"),
     ]
+
+    /// VCR controls applied when a field is drawn: they change nothing about
+    /// how the tape plays over time.
+    public static let vcrDrawOnly: Set<String> = ["deck_sharpness", "deck_noise_reduction", "both_fields"]
 
     public static let byID: [String: GlitchParam] =
         Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
@@ -269,6 +290,20 @@ public struct GlitchParam: Identifiable, Sendable {
     /// The controls a panel shows for a group (the VCR switch lives in the
     /// VCR panel's header instead).
     public static func controls(in group: Group) -> [GlitchParam] {
+        all.filter { $0.group == group && $0.id != vcrID && !hidden.contains($0.id) }
+    }
+
+    /// Controls kept out of the panels and out of `describe`: they still
+    /// work when a look or the command line sets them. The tape formats
+    /// (Finn, 2026-12-21: "It doesn't make enough of a difference to
+    /// matter… this just adds complexity without any payoff"), and the
+    /// deck's Noise reduction (same day: "seems redundant versus just
+    /// leaving one of the other noise generation settings at a lower
+    /// value"; it was the weakest VCR control, and he had it removed).
+    public static let hidden: Set<String> = ["tape_format", "deck_noise_reduction"]
+
+    /// Every control of a group, the hidden ones too (what a Reset clears).
+    public static func everything(in group: Group) -> [GlitchParam] {
         all.filter { $0.group == group && $0.id != vcrID }
     }
 }
@@ -421,7 +456,7 @@ public struct GlitchSettings: Equatable, Sendable {
     /// field is drawn, so changing them never needs the history re-run.
     public static let timingIDs: Set<String> = Set(
         ["signal_strength", "vertical_hold", "horizontal_hold", "afc_speed", "hum", "rf", "rf_offset"]
-        + GlitchParam.vcr.map(\.id))
+        + GlitchParam.vcr.map(\.id).filter { !GlitchParam.vcrDrawOnly.contains($0) })
 
     public var timing: [String: Double] { values.filter { Self.timingIDs.contains($0.key) } }
 

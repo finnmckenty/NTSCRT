@@ -915,7 +915,7 @@ final class AppState {
     /// The VCR panel's Reset: a new tape in a clean deck (switch left as is).
     func resetVcr() {
         for g in [GlitchParam.Group.tape, .deck] {
-            for p in GlitchParam.controls(in: g) where p.kind != .seed { glitchValues[p.id] = p.defaultValue }
+            for p in GlitchParam.everything(in: g) where p.kind != .seed { glitchValues[p.id] = p.defaultValue }
         }
         glitchEdited()
     }

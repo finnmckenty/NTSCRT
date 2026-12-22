@@ -25,7 +25,7 @@ struct VcrPanel: View {
             if panelExpanded {
                 Group {
                     HStack {
-                        Text("A VHS tape in a real deck")
+                        Text("A \(TapeFormat(state.glitchSettings).system.name) tape in a real deck")
                             .font(.subheadline).foregroundStyle(.secondary)
                         Spacer()
                         Button("Reset") { state.resetVcr() }

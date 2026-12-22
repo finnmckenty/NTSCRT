@@ -109,11 +109,14 @@ struct GlitchControl: View {
             .padding(.leading, 12)
             .help(param.help)
 
-        case .choice(let names):
+        case .choice(let all):
+            // (The tape's speeds go by the format's own names, and Hi8 has
+            // two of them.)
+            let names = param.id == "tape_speed" ? TapeFormat(state.glitchSettings).system.speedNames : all
             HStack {
                 Text(param.label).font(.callout).lineLimit(1)
                 Spacer(minLength: 8)
-                let picker = Picker("", selection: Binding(get: { Int(value.wrappedValue.rounded()) },
+                let picker = Picker("", selection: Binding(get: { min(names.count - 1, Int(value.wrappedValue.rounded())) },
                                                            set: { value.wrappedValue = Double($0) })) {
                     ForEach(names.indices, id: \.self) { i in Text(names[i]).tag(i) }
                 }

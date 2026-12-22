@@ -134,6 +134,9 @@ public struct GlitchFieldPlan {
     public var ccBits: UInt32
     public var fieldIndex: UInt32
     public var settings: GlitchSettings
+    /// Which of the signal's fields this is: even ones are the first video
+    /// head's, and sit on a frame's even rows.
+    public var signalField: Int64 = 0
 }
 
 // MARK: - deterministic noise
@@ -489,14 +492,19 @@ public final class ReceiverSimulator {
 
     // MARK: the field to show
 
-    /// The most recently completed field, as the TV drew it.
-    public func plan() -> GlitchFieldPlan {
+    /// The format of the tape playing.
+    private var tapeFormat: TapeFormat { knobs.transport.format }
+
+    /// The most recently completed field, as the TV drew it — or the one
+    /// `back` fields before it (the logs reach two back).
+    public func plan(back: Int = 0) -> GlitchFieldPlan {
         let k = knobs
         let A = raster.activeLines
         let offset = Int64(raster.vbiLines - nominalTrigger)
         let lastDrawn = r - 1
-        let scanStart: Int64 = triggers.last(where: { $0 + offset + Int64(A) - 1 <= lastDrawn })
-            ?? (lastDrawn - offset - Int64(A) + 1)
+        let drawn = triggers.filter { $0 + offset + Int64(A) - 1 <= lastDrawn }
+        let scanStart: Int64 = drawn.count > back ? drawn[drawn.count - 1 - back]
+            : (drawn.last ?? (lastDrawn - offset - Int64(A) + 1)) - Int64(back * L)
         let first = scanStart + offset
 
         var rows: [GlitchRow] = []
@@ -563,7 +571,8 @@ public final class ReceiverSimulator {
             pictureGain: Float(k.agc),
             ccBits: captionBits(field: signalField),
             fieldIndex: UInt32(truncatingIfNeeded: scanStart),
-            settings: k.settings)
+            settings: k.settings,
+            signalField: signalField)
     }
 
     /// Vertical retrace lasts about nine NTSC lines after each trigger.
@@ -628,13 +637,13 @@ public final class ReceiverSimulator {
         // Stretched further than when recorded, the tape's lines arrive
         // later the further along the track; the next head starts on its
         // own track's start, and the picture jumps back: skew.
-        e += strain(j) * read.along / TapeGeometry.lineLength * H
+        e += strain(j) * read.along / tapeFormat.lineLength * H
         if k.tape.creases > 0 {
             // A fold shortens the track: everything after it arrives early.
             for fold in folds(field: read.field) where fold.shortening > 0 {
                 let x = (read.along - fold.along) / max(0.05, fold.width)
                 let passed = x <= -1 ? 0 : x >= 1 ? 1 : 0.5 + 0.5 * sin(x * .pi / 2)
-                e -= fold.shortening / TapeGeometry.writingSpeed * passed
+                e -= fold.shortening / tapeFormat.writingSpeed * passed
             }
         }
         if k.generations > 0 {
@@ -726,7 +735,7 @@ public final class ReceiverSimulator {
         let f = floordiv(j + Int64((3.5 * raster.scale).rounded()), Int64(L))
         let jump = (0.4 + 0.8 * GlitchRandom.uniform(s, 1, 0)) * (posmod(f + Int64(g), 2) == 0 ? 0.5 : -0.5)
         let strain = 3e-4 * 0.2 * (2 * GlitchRandom.uniform(s, 2, 0) - 1)
-        return jump + strain * along / TapeGeometry.lineLength * H + drumFlutter(j, amount: 0.12, seed: s)
+        return jump + strain * along / tapeFormat.lineLength * H + drumFlutter(j, amount: 0.12, seed: s)
     }
 
     /// Where line j's start is read: which field's track, how far along it.
@@ -739,7 +748,7 @@ public final class ReceiverSimulator {
         let switched = jf >= switchLine
         let lineInTrack = Double(switched ? jf - Int64(L) : jf)
         return (f + (switched ? 1 : 0),
-                TapeGeometry.alongTrack(fieldLine: lineInTrack, u: u, linesPerField: L))
+                tapeFormat.alongTrack(fieldLine: lineInTrack, u: u, linesPerField: L))
     }
 
     private var switchLine: Int64 { Int64(L) - Int64((3.5 * raster.scale).rounded()) }
@@ -760,10 +769,10 @@ public final class ReceiverSimulator {
     private func headDelta(_ j: Int64, along: Double, track g: Int64) -> Double {
         let k = knobs
         var d = transport.line(j).delta + trackShape(along)
-        d += strain(j) * along * cos(TapeGeometry.angle) / k.transport.format.advancePerField
+        d += strain(j) * along * cos(tapeFormat.angle) / k.transport.format.advancePerField
         if k.transport.searching {
             let s = transport.search(field: g)
-            d += s.phase + s.rate * along / TapeGeometry.trackLength
+            d += s.phase + s.rate * along / tapeFormat.trackLength
         }
         return d
     }
@@ -776,7 +785,7 @@ public final class ReceiverSimulator {
         let ts = UInt64(knobs.tape.seed)
         let lean = 4 * (2 * GlitchRandom.uniform(ts, 91, 0) - 1)
         let bow = 2.5 * (2 * GlitchRandom.uniform(ts, 92, 0) - 1)
-        let x = 2 * along / TapeGeometry.trackLength - 1
+        let x = 2 * along / tapeFormat.trackLength - 1
         return (lean * x + bow * (1 - x * x)) / (knobs.transport.format.trackPitch * 1000)
     }
 
@@ -795,7 +804,7 @@ public final class ReceiverSimulator {
         guard slack > 0 else { return 0 }
         // The tape lifts most where it wraps onto the drum — the start of
         // the sweep, the top of the picture — and a little where it leaves.
-        let L = TapeGeometry.trackLength
+        let L = tapeFormat.trackLength
         let more = max(0, slack - 1)
         let reach = 22 * (1 + 0.5 * more)
         let end = Double(max(TapeSurface.smoothstep(Float(reach), 0, Float(along)),
@@ -820,7 +829,7 @@ public final class ReceiverSimulator {
         let d = Double(p.lift + dk.wearSpacing(h, field: read.field, along: read.along, seed: knobs.tape.seed)
                        + dk.baselineDirt(h, seed: knobs.tape.seed, field: read.field)
                        + heads[h].debris + max(p.film, heads[h].grease)) + slackSpacing(read.along)
-        var a = Double(p.output * dk.efficiency(h)) * VcrChannel.channelGain(mhz: mhz, spacing: d, gap: Double(dk.gap(h)))
+        var a = Double(p.output * dk.efficiency(h)) * tapeFormat.channelGain(mhz: mhz, spacing: d, gap: Double(dk.gap(h)))
         if mhz < 1 { a *= Double(dk.colorBoost(h, tape: knobs.tape)) }
         let r = fmt.read(delta: delta)
         let shares = mhz < 1 ? r.color : r.fm
@@ -850,8 +859,8 @@ public final class ReceiverSimulator {
     /// a clog — outlasts it.
     func signalLoss(_ j: Int64) -> Double {
         guard knobs.vcr else { return 0 }
-        let c = carrier(j, u: 2.0, mhz: VcrChannel.syncTipMHz, flakes: !knobs.dropoutCompensation)
-        let noise = pow(10, -VcrChannel.carrierToNoiseDB / 10) * pow(knobs.transport.format.noiseScale, 2)
+        let c = carrier(j, u: 2.0, mhz: tapeFormat.system.syncTipMHz, flakes: !knobs.dropoutCompensation)
+        let noise = pow(10, -VcrChannel.carrierToNoiseDB(tapeFormat.system) / 10) * pow(knobs.transport.format.noiseScale, 2)
         let envelope = max(0, c.own - c.crosstalk)
         let cnr = 10 * log10(max(1e-12, envelope * envelope) / noise)
         let x = min(1, max(0, (11 - cnr) / 9))
@@ -866,7 +875,7 @@ public final class ReceiverSimulator {
     /// left in, every big flake turned a line's color up or off.
     private func burstSurviving(_ j: Int64) -> Double {
         guard knobs.vcr else { return 1 }
-        let a = carrier(j, u: 6.5, mhz: VcrChannel.colorUnderMHz, flakes: false).own
+        let a = carrier(j, u: 6.5, mhz: tapeFormat.system.colorUnderMHz, flakes: false).own
         let db = 20 * log10(max(1e-6, a))
         let t = min(1, max(0, (db + 34) / 8))
         return t * t * (3 - 2 * t)
@@ -908,10 +917,16 @@ public final class ReceiverSimulator {
                 colorBoost: k.deck.colorBoost(h, tape: k.tape), colorNoise: k.deck.colorNoise(h)))
             if let old {
                 let o = old.noise.line(t: fieldTime(j) - Self.warmup - old.start,
-                                       down: read.along / TapeGeometry.trackLength, field: read.field,
+                                       down: read.along / tapeFormat.trackLength, field: read.field,
                                        table: old.table)
                 lines[y].oldShift = o.shift
                 lines[y].oldLevel = o.level
+            }
+        }
+        if Self.colorFollowsTiming {
+            for (y, lock) in colorLock(field: f).enumerated() {
+                lines[y].colorPhase = lock.phase
+                lines[y].colorSlope = lock.slope
             }
         }
         var plan = VcrFieldPlan(lines: lines, tape: k.tape, deck: k.deck, format: fmt)
@@ -925,6 +940,68 @@ public final class ReceiverSimulator {
             plan.ycMismatch = ycMismatch(generation: k.generations + 1)
         }
         return plan
+    }
+
+    /// How fast the deck's color circuit follows the tape's timing: its
+    /// loop's natural frequency, radians per NTSC line, critically damped
+    /// near enough (0.7). It settles in about 25 lines — a deck's color is
+    /// right again by the top of the picture after an ordinary head switch,
+    /// 26 lines above it, and not after a large one. A choice.
+    static let colorLockRate = 0.25
+    static let colorFollowsTiming = ProcessInfo.processInfo.environment["CRT_VCR_NO_COLORLOCK"] != "1"
+
+    /// What the deck's color circuit makes of the tape's timing, for each
+    /// active line of field f: how far its color comes back turned at the
+    /// line's start (radians), and how that changes along the line
+    /// (radians per µs).
+    ///
+    /// The color is recorded under the picture at 629 kHz, and comes off
+    /// the tape early or late with everything else: 1 µs of time-base error
+    /// is 226° of its phase. A deck takes that out by generating the
+    /// carrier it converts the color back up with from the tape's own sync
+    /// pulses (its AFC loop), so the carrier is early or late by the same
+    /// amount and the error cancels — as long as the loop keeps up. It
+    /// follows drift and flutter (far slower than it is) almost exactly;
+    /// a jump it has to catch up with over the next lines, and until it has
+    /// the color is turned by what it is still out by, through the whole
+    /// circle several times a line at first: after the head switch (where a
+    /// stretched tape's skew is), a crease, a sticky tape letting go. What
+    /// is left when the picture starts shows as wrong hues and thin color
+    /// in the lines after (the deck's comb filter averages each line with
+    /// the last, which cancels color whose phase differs between them), and
+    /// the phase loop after it (vcr_acc) takes out what holds steady.
+    private func colorLock(field f: Int64) -> [(phase: Float, slope: Float)] {
+        let A = raster.activeLines
+        let lead = Int((80 * raster.scale).rounded())
+        let j0 = f * Int64(L) + Int64(raster.vbiLines - lead)
+        let wn = Self.colorLockRate / raster.scale
+        let kp = 2 * 0.7 * wn, ki = wn * wn
+        let w = 2 * Double.pi * tapeFormat.system.colorUnderMHz
+        var e = timebaseError(j0)
+        var held = e                         // where the loop has the timing
+        var rate = e - timebaseError(j0 - 1) // and how fast it has it moving
+        var out: [(phase: Float, slope: Float)] = []
+        out.reserveCapacity(A)
+        var any = false
+        for n in 0..<(lead + A) {
+            let j = j0 + Int64(n)
+            let next = timebaseError(j + 1)
+            let err = e - held
+            let move = rate + kp * err
+            if n >= lead {
+                // (A head switch's jump comes all at once between two
+                // lines, not along one.)
+                let along = head(j + 1) == head(j) ? next - e : rate
+                let turned = w * err
+                out.append((Float(turned - 2 * Double.pi * (turned / (2 * Double.pi)).rounded()),
+                            Float(w * (along - move) / H)))
+                if abs(err) > 1e-6 { any = true }
+            }
+            rate += ki * err
+            held += move
+            e = next
+        }
+        return any ? out : Array(repeating: (0, 0), count: A)
     }
 
     /// How far generation g's recording deck's picture delay misses its
@@ -941,8 +1018,10 @@ public final class ReceiverSimulator {
         let settings = GlitchSettings(values: [
             "tape_seed": Double(knobs.settings["tape_seed"].rounded()) + Double(1000 * g),
             "tape_wear": asBefore("tape_wear", 0.1), "tape_dropouts": asBefore("tape_dropouts", 0.05), "head_wear": 0.1])
-        let tape = TapeParams(settings), deck = DeckParams(settings)
         let fmt = knobs.transport.format
+        var tape = TapeParams(settings), deck = DeckParams(settings)
+        tape.width = Float(fmt.width)
+        deck.format = fmt
         var lines: [VcrLine] = []
         lines.reserveCapacity(raster.activeLines)
         for y in 0..<raster.activeLines {

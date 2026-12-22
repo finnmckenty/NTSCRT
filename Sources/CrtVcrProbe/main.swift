@@ -113,15 +113,15 @@ print("frames \(frames)  first cpu ms \(String(format: "%.1f", (cpuTimes.first ?
 
 // CRT_VCR_DUMP=1: the tape along the last frame's track, and the heads.
 if ProcessInfo.processInfo.environment["CRT_VCR_DUMP"] == "1", let plan = renderer.lastPlan, let v = plan.vcr {
-    let t = TapeParams(settings)
+    let t = TapeParams(settings), fmt = TapeFormat(settings)
     for y in Array(stride(from: 0, to: v.lines.count, by: max(1, v.lines.count / 12))) + Array(max(0, v.lines.count - 14)..<v.lines.count) {
         let l = v.lines[y]
         var s = String(format: "row %3d head %d spacing %.3f grease %.3f gain %.3f |", y, l.head, l.spacing, l.grease, l.gain)
         for k in 0..<6 {
             let u = 9.4 + Double(k) * 10
-            let along = Double(l.along0) + u / NTSCTiming.line * TapeGeometry.lineLength
-            let x = Double(l.originBase) / 10 + Double(l.originOffset) / 10 + along * cos(TapeGeometry.angle)
-            let p = TapeSurface.at(TapePosition(x: x, y: TapeGeometry.trackStart + along * sin(TapeGeometry.angle)), t)
+            let along = Double(l.along0) + u / NTSCTiming.line * fmt.lineLength
+            let x = Double(l.originBase) / 10 + Double(l.originOffset) / 10 + along * cos(fmt.angle)
+            let p = TapeSurface.at(TapePosition(x: x, y: fmt.trackStart + along * sin(fmt.angle)), t)
             s += String(format: " %.2f/%.2f/%.2f", p.lift, p.film, p.output)
         }
         print(s)

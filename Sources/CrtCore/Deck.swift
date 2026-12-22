@@ -7,8 +7,12 @@ public struct DeckParams: Equatable {
     public var dirt: Float
     public var buildup: Float
     public var mismatch: Float
+    /// The format the deck plays (its heads' speed over the tape, their
+    /// gaps, where the color sits).
+    public var format: TapeFormat = .sp
 
     public init(_ s: GlitchSettings) {
+        format = TapeFormat(s)
         func u(_ k: String) -> Float { Float(min(1, max(0, s[k]))) }
         // (The slider's taper: wear's effects grow faster than the wear, so
         // the lower half of the travel gets a little more of it.)
@@ -45,7 +49,7 @@ public struct DeckParams: Equatable {
     /// its sweep of track `field` (`along` mm) on cassette `seed`.
     public func wearSpacing(_ h: Int, field: Int64, along: Double, seed: UInt32) -> Float {
         let w = wearSpacing(h)
-        return w > 0 ? w * Self.contact(field: field, along: along, seed: seed) : 0
+        return w > 0 ? w * Self.contact(field: field, along: along, seed: seed, length: format.trackLength) : 0
     }
 
     /// How far a worn tip stands off the tape at one moment, against its
@@ -59,8 +63,9 @@ public struct DeckParams: Equatable {
     /// so any moment plays the same again. How fast and how far it moves is
     /// a choice, not a measurement: repair notes only say that a worn
     /// head's noise comes in bands that come and go in a cycle.
-    static func contact(field: Int64, along: Double, seed: UInt32) -> Float {
-        let x = min(1, max(0, along / TapeGeometry.trackLength))
+    static func contact(field: Int64, along: Double, seed: UInt32,
+                        length: Double = TapeGeometry.trackLength) -> Float {
+        let x = min(1, max(0, along / length))
         let t = Double(field) + x                       // time, in fields
         /// Smooth noise (−1…1) over a place along the sweep and the time.
         func noise(_ k: UInt32, across a: Double, per: Double) -> Float {
@@ -82,8 +87,9 @@ public struct DeckParams: Equatable {
         powf(10, -(wear(h) * Self.wearLossDB + (h == 1 ? mismatch * 3 : 0)) / 20)
     }
 
-    /// The head's gap length, µm: 0.3 new, eroding longer with wear.
-    public func gap(_ h: Int) -> Float { 0.3 + Self.wearGapUM * wear(h) }
+    /// The head's gap length, µm: 0.3 new (VHS), eroding longer with wear.
+    public func gap(_ h: Int) -> Float { newGap + Self.wearGapUM * Float(format.system.finenessScale) * wear(h) }
+    var newGap: Float { 0.3 * format.system.gapScale }
 
     /// How much the deck's color path raises the color-under so that tape
     /// wear and head wear don't fade the color. It undoes exactly what they
@@ -94,9 +100,9 @@ public struct DeckParams: Equatable {
     /// damage still take the color where they are. A mismatched pair's
     /// extra wear on head 1 isn't undone.
     public func colorBoost(_ h: Int, tape: TapeParams) -> Float {
-        let mhz = VcrChannel.colorUnderMHz
-        let rough = VcrChannel.channelGain(mhz: mhz, spacing: Double(0.1 * tape.wear), gap: 0.3)
-        let new = VcrChannel.channelGain(mhz: mhz, spacing: 0, gap: 0.3)
+        let mhz = format.system.colorUnderMHz, g = Double(newGap)
+        let rough = format.channelGain(mhz: mhz, spacing: Double(0.1 * tape.wear), gap: g)
+        let new = format.channelGain(mhz: mhz, spacing: 0, gap: g)
         let lost = tape.remanence * Float(rough / new)
         return colorNoise(h) / max(lost, 1e-3)
     }
@@ -108,10 +114,10 @@ public struct DeckParams: Equatable {
     /// if the tape were new.)
     public func colorNoise(_ h: Int) -> Float {
         let w = min(wear(h), wear)
-        let mhz = VcrChannel.colorUnderMHz
-        let worn = VcrChannel.channelGain(mhz: mhz, spacing: Double(Self.wearSpacingUM * w),
-                                          gap: Double(0.3 + Self.wearGapUM * w))
-        let new = VcrChannel.channelGain(mhz: mhz, spacing: 0, gap: 0.3)
+        let mhz = format.system.colorUnderMHz
+        let worn = format.channelGain(mhz: mhz, spacing: Double(Self.wearSpacingUM * w),
+                                      gap: Double(newGap + Self.wearGapUM * Float(format.system.finenessScale) * w))
+        let new = format.channelGain(mhz: mhz, spacing: 0, gap: Double(newGap))
         return 1 / max(powf(10, -w * Self.wearLossDB / 20) * Float(worn / new), 1e-3)
     }
 
@@ -239,7 +245,7 @@ public final class DeckSimulator {
         var shed: Float = 0, film: Float = 0
         let n = 12
         for i in 0..<n {
-            let along = (Double(i) + 0.5) / Double(n) * TapeGeometry.trackLength
+            let along = (Double(i) + 0.5) / Double(n) * format.trackLength
             let p = TapeSurface.at(TapeGeometry.point(field: f, along: along, format: format), tape, detail: false)
             shed += p.shed
             film += p.film

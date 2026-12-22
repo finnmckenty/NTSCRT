@@ -40,6 +40,7 @@ public final class GlitchRenderer {
         case history(Int, Double)
     }
     private var output: MTLTexture?
+    private var otherField: MTLTexture?
     private var scratch: MTLTexture?
     public private(set) var lastPlan: GlitchFieldPlan?
 
@@ -179,7 +180,10 @@ public final class GlitchRenderer {
         lastTime = time
         let plan = sim.plan()
         lastPlan = plan
-        return try render(into: cb, chainInput: chainInput, plan: plan)
+        // Both fields: the one before, from the other head, on the rows
+        // between this one's.
+        let before = settings.vcr && settings.flag("both_fields") ? sim.plan(back: 1) : nil
+        return try render(into: cb, chainInput: chainInput, plan: plan, before: before)
     }
 
     /// Forget the simulation: the next frame starts from a freshly
@@ -315,10 +319,19 @@ public final class GlitchRenderer {
     /// Draw a plan again without moving time (a still export of exactly what
     /// the preview shows).
     public func render(into cb: MTLCommandBuffer, chainInput: MTLTexture,
-                       plan: GlitchFieldPlan) throws -> MTLTexture {
+                       plan: GlitchFieldPlan, before: GlitchFieldPlan? = nil) throws -> MTLTexture {
         let out = try texture(&output, width: chainInput.width, height: chainInput.height,
                               format: chainInput.pixelFormat, usage: [.shaderRead, .shaderWrite])
         stage.encode(into: cb, input: chainInput, output: out, plan: plan)
+        if let before {
+            // An interlaced frame: this field keeps the rows of its own
+            // parity, and the field before it is drawn on the others.
+            let other = try texture(&otherField, width: chainInput.width, height: chainInput.height,
+                                    format: chainInput.pixelFormat, usage: [.shaderRead, .shaderWrite])
+            stage.encode(into: cb, input: chainInput, output: other, plan: before)
+            stage.weave(into: cb, field: other, output: out,
+                        rows: UInt32(truncatingIfNeeded: plan.signalField + 1) & 1)
+        }
         return out
     }
 
