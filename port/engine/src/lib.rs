@@ -189,6 +189,9 @@ pub struct DigitalFrame {
     /// field captures the whole frame), else the picture's capped at 1280 wide.
     pub capture: (usize, usize),
     pub history: Option<DigitalHistoryRef>,
+    /// Which clip and crop the frames are of (the preview's one renderer
+    /// sees them all); None for a still, or where one clip is all there is.
+    pub source: Option<u64>,
 }
 
 impl DigitalFrame {
@@ -295,7 +298,7 @@ fn prepared_key(source: u64, settings: &Settings) -> PreparedKey {
 pub fn digital_unseen(digital: &mut codec::DigitalVideoRenderer, settings: &Settings, pixels: &Image, earlier: Option<&mut FrameVisitor<'_>>) {
     if let Some(d) = &settings.digital {
         let (w, h) = (pixels.width as usize, pixels.height as usize);
-        digital.process_unseen(d.frame, &pixels.rgba, w, h, w * 4, d.capture, d.source_fps, &d.settings, d.history.as_ref().map(|h| h.0.as_ref()), earlier);
+        digital.process_unseen(d.frame, &pixels.rgba, w, h, w * 4, d.capture, d.source_fps, &d.settings, d.history.as_ref().map(|h| h.0.as_ref()), earlier, d.source);
     }
 }
 
@@ -306,7 +309,7 @@ pub fn digital_unseen(digital: &mut codec::DigitalVideoRenderer, settings: &Sett
 pub fn cpu_stages(digital: &mut codec::DigitalVideoRenderer, settings: &Settings, pixels: &mut Image, earlier: Option<&mut FrameVisitor<'_>>) -> Result<()> {
     if let Some(d) = &settings.digital {
         let (w, h) = (pixels.width as usize, pixels.height as usize);
-        digital.process(d.frame, &mut pixels.rgba, w, h, w * 4, d.capture, d.source_fps, &d.settings, d.history.as_ref().map(|h| h.0.as_ref()), earlier);
+        digital.process(d.frame, &mut pixels.rgba, w, h, w * 4, d.capture, d.source_fps, &d.settings, d.history.as_ref().map(|h| h.0.as_ref()), earlier, d.source);
     }
     if let Some(ntsc) = &settings.ntsc {
         apply_ntsc(pixels, ntsc, settings.frame)?;
@@ -340,6 +343,7 @@ fn continues(later: &DigitalFrame, earlier: &DigitalFrame) -> bool {
         && later.capture == earlier.capture
         && later.source_fps == earlier.source_fps
         && later.history == earlier.history
+        && later.source == earlier.source
 }
 
 /// What the graphics device has said went wrong since it was last asked.
@@ -833,9 +837,9 @@ impl Engine {
             match reader.as_mut() {
                 Some(r) => {
                     let mut visit = |n: i64, body: &mut dyn FnMut(&[u8], usize, usize, usize)| r(n, body);
-                    exact.process(frame.frame, &mut px, w, h, w * 4, frame.capture, frame.source_fps, &frame.settings, frame.history.as_ref().map(|h| h.0.as_ref()), Some(&mut visit));
+                    exact.process(frame.frame, &mut px, w, h, w * 4, frame.capture, frame.source_fps, &frame.settings, frame.history.as_ref().map(|h| h.0.as_ref()), Some(&mut visit), frame.source);
                 }
-                None => exact.process(frame.frame, &mut px, w, h, w * 4, frame.capture, frame.source_fps, &frame.settings, frame.history.as_ref().map(|h| h.0.as_ref()), None),
+                None => exact.process(frame.frame, &mut px, w, h, w * 4, frame.capture, frame.source_fps, &frame.settings, frame.history.as_ref().map(|h| h.0.as_ref()), None, frame.source),
             }
             exact.cancel = None;
             if !stop.load(std::sync::atomic::Ordering::Relaxed) {

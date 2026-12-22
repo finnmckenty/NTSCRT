@@ -9,7 +9,7 @@
 
 use super::deck::DeckParams;
 use super::receiver::{timing as T, Raster};
-use super::tape::{TapeFormat, TapeGeometry, TapeParams};
+use super::tape::{TapeFormat, TapeParams, TapeSystem};
 use super::GlitchSettings;
 use std::f64::consts::PI;
 
@@ -43,23 +43,17 @@ pub fn work_bytes(rows: u64) -> u64 {
     let samples = rows * SAMPLES_PER_LINE as u64;
     samples * (4 + 8 + 8 + 8 + 4 + 8 + 4 + 8) + rows * SEGMENTS as u64 * 32 + rows * (8 + 16)
 }
-pub const SYNC_TIP_MHZ: f64 = 3.4;
-/// Color-under: 40 × the line rate.
-pub fn color_under_mhz() -> f64 {
-    40.0 / T::LINE
-}
 pub const CHROMA_LEVEL: f32 = 0.55;
 /// Head and preamp noise per sample (carrier = 1): about 34 dB across the
 /// FM band, demodulating to a new SP tape's 44 dB luma S/N.
 pub const NOISE: f32 = 0.022;
 const EMPHASIS_ZERO_MHZ: f64 = 1.0 / (2.0 * PI * 1.3);
 const EMPHASIS_POLE_MHZ: f64 = 5.0 / (2.0 * PI * 1.3);
-const FM_BAND: (f64, f64) = (1.3, 6.6);
-/// The demodulated luma low-pass: fourth-order Butterworth run both ways —
-/// a deck's carrier filter is steep, so what an FM demodulator's noise has
-/// most of (it rises with frequency) goes with the carrier, and none of it
-/// lands on the TV's color.
-const LUMA_MHZ: f64 = 2.7;
+/// The demodulated luma low-pass (its corner is the format's,
+/// `TapeSystem::luma_mhz`): fourth-order Butterworth run both ways — a deck's
+/// carrier filter is steep, so what an FM demodulator's noise has most of (it
+/// rises with frequency) goes with the carrier, and none of it lands on the
+/// TV's color.
 const LUMA_Q: (f64, f64) = (0.5411961, 1.3065630);
 /// The playback noise canceller every VHS deck has after de-emphasis:
 /// whatever of the picture lies above CANCELLER_MHZ (3 dB down there: a
@@ -69,6 +63,12 @@ const LUMA_Q: (f64, f64) = (0.5411961, 1.3065630);
 const CANCELLER_MHZ: f64 = 0.9;
 const CANCELLER_IRE: f32 = 1.5;
 const CHROMA_MHZ: f64 = 0.55;
+/// The Sharpness control's delay either side, samples: half a cycle at four
+/// fifths of the luma band's edge, where its boost (or cut) peaks (2.0 MHz on
+/// VHS).
+fn sharpness_step(luma_mhz: f64) -> u32 {
+    (sample_rate() / (2.0 * 0.8 * luma_mhz)).round() as u32
+}
 /// The dropout detector's envelope follower: its time constant, µs. The
 /// carrier has to stay down about twice this long before the compensator
 /// switches in, so every dropout starts with a tick of the demodulator's
@@ -79,31 +79,35 @@ pub const REACH: u32 = 40;
 pub const MAX_SPACING: f32 = 4.0;
 pub const FM_REACH: u32 = 47;
 
-/// Carrier-to-noise across the FM band with a carrier of 1.
-pub fn carrier_to_noise_db() -> f64 {
-    let band = (FM_BAND.1 - FM_BAND.0) / (sample_rate() / 2.0);
-    10.0 * (0.5 / ((NOISE * NOISE) as f64 * band)).log10()
+/// Carrier-to-noise across the format's FM band (VHS: 1.3–6.6 MHz) with a
+/// carrier of 1.
+pub fn carrier_to_noise_db(system: TapeSystem) -> f64 {
+    let (lo, hi) = system.fm_band_mhz();
+    let band = (hi - lo) / (sample_rate() / 2.0);
+    let noise = system.noise();
+    10.0 * (0.5 / ((noise * noise) as f64 * band)).log10()
 }
 
 /// Playback amplitude of a carrier at `mhz` after spacing `d` µm and a gap
-/// of `gap` µm.
-pub fn channel_gain(mhz: f64, d: f64, gap: f64) -> f64 {
-    let loss = (-2.0 * PI / TapeGeometry::WRITING_SPEED * d * mhz).exp();
-    let x = PI * gap * mhz / TapeGeometry::WRITING_SPEED;
+/// of `gap` µm, the head crossing the tape at `speed` m/s.
+pub fn channel_gain(mhz: f64, d: f64, gap: f64, speed: f64) -> f64 {
+    let loss = (-2.0 * PI / speed * d * mhz).exp();
+    let x = PI * gap * mhz / speed;
     loss * if x < 1e-6 { 1.0 } else { (x.sin() / x).abs() }
 }
 
 /// Spacing-loss filters for one head: the Cauchy kernel of exp(−2πd/λ),
-/// convolved with the gap's aperture, over spacing 0–4 µm.
-pub fn bank(gap: f32) -> Vec<f32> {
+/// convolved with the gap's aperture, over spacing 0–4 µm (on VHS's scale:
+/// `fineness` shrinks it to the format's).
+pub fn bank(gap: f32, speed: f64, fineness: f64) -> Vec<f32> {
     let taps = (2 * REACH + 1) as usize;
     let mut out = vec![0.0f32; LEVELS as usize * taps];
     let per_us = sample_rate();
-    let half = (gap as f64 / TapeGeometry::WRITING_SPEED * per_us / 2.0).max(0.5);
+    let half = (gap as f64 / speed * per_us / 2.0).max(0.5);
     for i in 0..LEVELS as usize {
         let t = i as f64 / (LEVELS - 1) as f64;
         let d = MAX_SPACING as f64 * t * t;
-        let c = (d / TapeGeometry::WRITING_SPEED * per_us).max(1e-4);
+        let c = (d * fineness / speed * per_us).max(1e-4);
         for k in -(REACH as i64)..=REACH as i64 {
             let kd = k as f64;
             let w = (((kd + half) / c).atan() - ((kd - half) / c).atan()) / (2.0 * PI * half);
@@ -114,8 +118,8 @@ pub fn bank(gap: f32) -> Vec<f32> {
 }
 
 /// The FM band's analytic band-pass (Kaiser-windowed).
-pub fn fm_band_taps() -> Vec<[f32; 2]> {
-    let (f1, f2) = FM_BAND;
+pub fn fm_band_taps(band: (f64, f64)) -> Vec<[f32; 2]> {
+    let (f1, f2) = band;
     let beta = 6.0;
     let bessel0 = |x: f64| {
         let (mut sum, mut term) = (1.0, 1.0);
@@ -160,7 +164,40 @@ fn shelf(zero: f64, pole: f64) -> [f32; 3] {
     [((1.0 + a) / (1.0 + b)) as f32, ((1.0 - a) / (1.0 + b)) as f32, ((1.0 - b) / (1.0 + b)) as f32]
 }
 
-/// One active line as the VCR reads it (mirrors the GPU struct, 52 bytes).
+/// The playing deck's picture controls, as the playback chain uses them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeckPicture {
+    /// The aperture corrector's gain: 0 flat; at its peak frequency the
+    /// picture comes up by 1 + 2 × this (negative: down).
+    pub peaking: f32,
+    /// The noise canceller's clip level, IRE.
+    pub canceller_ire: f32,
+}
+
+impl DeckPicture {
+    /// A deck with its controls at their detents (what records a copy).
+    pub const NEUTRAL: DeckPicture = DeckPicture { peaking: 0.0, canceller_ire: CANCELLER_IRE };
+    /// The aperture corrector's gain with Sharpness at +100%.
+    const SHARP_TOP: f32 = 5.0;
+
+    /// Sharpness: its soft end is a raised-cosine roll-off (nothing left at
+    /// the peak frequency); its sharp end reaches what a deck's control did
+    /// (+11 dB at the peak) a little under half, and goes on well past it: at
+    /// full, edges carry a hard bright and dark outline. Noise reduction: the
+    /// canceller's clip level — off at 0, rising as the square of the knob to
+    /// a deck's fixed 1.5 IRE at half, then doubling every sixth of the
+    /// travel to 12 IRE at full. Mac: DeckPicture.
+    pub fn new(s: &GlitchSettings) -> Self {
+        let k = s.get("deck_sharpness").clamp(-1.0, 1.0) as f32;
+        let n = s.get("deck_noise_reduction").clamp(0.0, 1.0) as f32;
+        Self {
+            peaking: if k < 0.0 { 0.5 * k } else { Self::SHARP_TOP * k.powf(1.5) },
+            canceller_ire: CANCELLER_IRE * if n <= 0.5 { 4.0 * n * n } else { 8f32.powf(2.0 * n - 1.0) },
+        }
+    }
+}
+
+/// One active line as the VCR reads it (mirrors the GPU struct, 60 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VcrLine {
@@ -185,12 +222,18 @@ pub struct VcrLine {
     /// this one's, µs, and how much of its color survives here.
     pub old_shift: f32,
     pub old_level: f32,
+    /// How far the deck's color circuit is from having followed the tape's
+    /// timing at this line (Simulator::color_lock): the phase its color comes
+    /// back turned by at the line's start (radians), and how that grows along
+    /// the line (radians per µs).
+    pub color_phase: f32,
+    pub color_slope: f32,
 }
 
 impl Default for VcrLine {
     fn default() -> Self {
         Self { origin_base: 0, origin_offset: 0.0, along0: 0.0, spacing: 0.0, grease: 0.0, gain: 0.0, head: 0,
-               delta0: 0.0, delta_slope: 0.0, color_boost: 1.0, color_noise: 1.0, old_shift: 0.0, old_level: 0.0 }
+               delta0: 0.0, delta_slope: 0.0, color_boost: 1.0, color_noise: 1.0, old_shift: 0.0, old_level: 0.0, color_phase: 0.0, color_slope: 0.0 }
     }
 }
 
@@ -238,23 +281,29 @@ fn input_chroma_delay() -> i32 {
     (2.0 * 2f64.sqrt() / (2.0 * PI * INPUT_CHROMA_MHZ) * sample_rate()).round() as i32
 }
 
-/// The uniforms (mirrors `VcrU` in vcr.wgsl: 12 u32, 52 f32, 2 u32, 18 f32).
-fn uniforms(plan: &VcrFieldPlan, compensate: bool, raster: &Raster, width: u32, rows: u32, field: u32) -> Vec<u8> {
+/// The uniforms (mirrors `VcrU` in vcr.wgsl: 12 u32, 52 f32, 2 u32, 38 f32).
+fn uniforms(plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster: &Raster, width: u32, rows: u32, field: u32) -> Vec<u8> {
     let t = &plan.tape;
     let fmt = plan.format;
+    let sys = fmt.system;
     let em = shelf(EMPHASIS_ZERO_MHZ, EMPHASIS_POLE_MHZ);
     let de = shelf(EMPHASIS_POLE_MHZ, EMPHASIS_ZERO_MHZ);
-    let lp = low_pass_q(LUMA_MHZ, LUMA_Q.0);
-    // The luma low-pass's second section, the dropout detector's step, and
-    // the noise canceller's clip level and its high-pass's step per sample
-    // (constants in the Mac's shader source).
-    let lp2 = low_pass_q(LUMA_MHZ, LUMA_Q.1);
+    let lp = low_pass_q(sys.luma_mhz(), LUMA_Q.0);
+    // The luma low-pass's second section; and the dropout detector's and the
+    // noise canceller's steps per sample (constants in the Mac's shader
+    // source).
+    let lp2 = low_pass_q(sys.luma_mhz(), LUMA_Q.1);
     let doc_step = (1.0 - (-1.0 / (DROPOUT_DETECTOR_US * sample_rate())).exp()) as f32;
     let nc_step = (1.0 - (-2.0 * PI * CANCELLER_MHZ / 0.6436 / sample_rate()).exp()) as f32;
     let cp = low_pass(CHROMA_MHZ);
     let ck = low_pass(INPUT_CHROMA_MHZ);
     let trap = input_trap();
-    let a = TapeGeometry::angle();
+    // The record side's low-pass (TapeSystem::record_mhz).
+    let rec = sys.record_mhz();
+    let r1 = low_pass_q(rec.unwrap_or(1.0), LUMA_Q.0);
+    let r2 = low_pass_q(rec.unwrap_or(1.0), LUMA_Q.1);
+    let limits = sys.fm_limits_mhz();
+    let a = fmt.angle();
     let u32s: [u32; 12] = [
         rows,
         SAMPLES_PER_LINE,
@@ -267,20 +316,20 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, raster: &Raster, width: u32, 
         LEVELS,
         REACH,
         raster.total_lines() as u32,
-        0,
+        sharpness_step(sys.luma_mhz()),
     ];
     let f32s: [f32; 52] = [
         (T::ACTIVE_LENGTH / width as f64) as f32,
         (1.0 / sample_rate()) as f32,
         T::LINE as f32,
-        TapeGeometry::line_length() as f32,
+        fmt.line_length() as f32,
         fmt.track_pitch() as f32,
         a.cos() as f32,
         a.sin() as f32,
-        TapeGeometry::TRACK_START as f32,
-        NOISE * fmt.noise_scale() as f32,
+        fmt.track_start() as f32,
+        fmt.head_noise(),
         CHROMA_LEVEL,
-        (2.0 * PI * color_under_mhz() / sample_rate()) as f32,
+        (2.0 * PI * sys.color_under_mhz() / sample_rate()) as f32,
         MAX_SPACING,
         em[0],
         em[1],
@@ -318,18 +367,21 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, raster: &Raster, width: u32, 
         (fmt.head_width() * 1000.0) as f32,
         (fmt.track_width() * 1000.0) as f32,
         (fmt.track_offset_lines() * raster.scale()) as f32,
-        (PI * TapeFormat::azimuth_tan() * TapeFormat::FM_MHZ / TapeGeometry::WRITING_SPEED) as f32,
-        (PI * TapeFormat::azimuth_tan() * color_under_mhz() / TapeGeometry::WRITING_SPEED) as f32,
+        (PI * fmt.azimuth_tan() * sys.fm_mid_mhz() / fmt.writing_speed()) as f32,
+        (PI * fmt.azimuth_tan() * sys.color_under_mhz() / fmt.writing_speed()) as f32,
         fmt.head_width() as f32,
-        0.0,
+        picture.canceller_ire,
     ];
     let link: [u32; 2] = [plan.linked as u32, (input_chroma_delay() - plan.yc_mismatch).clamp(0, 31) as u32];
-    let tail: [f32; 22] = [
+    let tail: [f32; 38] = [
         trap[0], trap[1], trap[2], trap[3], trap[4], ck[0], ck[1], ck[2], ck[3], ck[4],
-        lp2[0], lp2[1], lp2[2], lp2[3], lp2[4], doc_step, CANCELLER_IRE, nc_step,
-        plan.old_amount, plan.old_time, 0.0, 0.0,
+        lp2[0], lp2[1], lp2[2], lp2[3], lp2[4], doc_step, nc_step, picture.peaking,
+        plan.old_amount, plan.old_time, fmt.width() as f32, sys.reference_width_um() as f32,
+        sys.sync_tip_mhz() as f32, (140.0 / sys.deviation_mhz()) as f32, limits.0 as f32, limits.1 as f32,
+        if rec.is_some() { 1.0 } else { 0.0 }, r1[0], r1[1], r1[2], r1[3], r1[4],
+        r2[0], r2[1], r2[2], r2[3], r2[4], 0.0,
     ];
-    let mut out = Vec::with_capacity(352);
+    let mut out = Vec::with_capacity(416);
     u32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     f32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     link.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
@@ -340,8 +392,9 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, raster: &Raster, width: u32, 
 /// The nine kernels, compiled once, and their working buffers.
 pub struct VcrGpu {
     pipes: Vec<(&'static str, wgpu::ComputePipeline, &'static [u32])>,
-    fm_taps: wgpu::Buffer,
-    bank: std::sync::Mutex<Vec<([f32; 2], wgpu::Buffer)>>,
+    /// The FM band-pass's taps, by format.
+    fm_taps: std::sync::Mutex<Vec<(TapeSystem, wgpu::Buffer)>>,
+    bank: std::sync::Mutex<Vec<([f32; 4], wgpu::Buffer)>>,
     /// Intermediate pictures between dubbing generations.
     pass_textures: std::sync::Mutex<Vec<wgpu::Texture>>,
     /// The working buffers, kept from frame to frame while the picture has
@@ -401,16 +454,7 @@ impl VcrGpu {
                 (*name, p, *binds)
             })
             .collect();
-        let taps = fm_band_taps();
-        let fm_taps = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vcr fm taps"),
-            size: (taps.len() * 8) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        fm_taps.slice(..).get_mapped_range_mut().copy_from_slice(bytemuck::cast_slice(&taps));
-        fm_taps.unmap();
-        Self { pipes, fm_taps, bank: Default::default(), pass_textures: Default::default(), work: Default::default() }
+        Self { pipes, fm_taps: Default::default(), bank: Default::default(), pass_textures: Default::default(), work: Default::default() }
     }
 
     fn upload(device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -419,18 +463,29 @@ impl VcrGpu {
         b
     }
 
-    fn bank_buffer(&self, device: &wgpu::Device, queue: &wgpu::Queue, deck: &DeckParams) -> wgpu::Buffer {
-        let gaps = [deck.gap(0), deck.gap(1)];
-        let mut cache = self.bank.lock().expect("bank");
-        if let Some((_, b)) = cache.iter().find(|(g, _)| *g == gaps) {
+    fn fm_tap_buffer(&self, device: &wgpu::Device, queue: &wgpu::Queue, system: TapeSystem) -> wgpu::Buffer {
+        let mut cache = self.fm_taps.lock().expect("fm taps");
+        if let Some((_, b)) = cache.iter().find(|(s, _)| *s == system) {
             return b.clone();
         }
-        let data: Vec<f32> = bank(gaps[0]).into_iter().chain(bank(gaps[1])).collect();
+        let b = Self::upload(device, queue, bytemuck::cast_slice(&fm_band_taps(system.fm_band_mhz())), wgpu::BufferUsages::STORAGE);
+        cache.push((system, b.clone()));
+        b
+    }
+
+    fn bank_buffer(&self, device: &wgpu::Device, queue: &wgpu::Queue, deck: &DeckParams, format: TapeFormat) -> wgpu::Buffer {
+        let (speed, fine) = (format.writing_speed(), format.system.fineness_scale());
+        let key = [deck.gap(0), deck.gap(1), speed as f32, fine as f32];
+        let mut cache = self.bank.lock().expect("bank");
+        if let Some((_, b)) = cache.iter().find(|(k, _)| *k == key) {
+            return b.clone();
+        }
+        let data: Vec<f32> = bank(key[0], speed, fine).into_iter().chain(bank(key[1], speed, fine)).collect();
         let b = Self::upload(device, queue, bytemuck::cast_slice(&data), wgpu::BufferUsages::STORAGE);
         if cache.len() > 8 {
             cache.clear();
         }
-        cache.push((gaps, b.clone()));
+        cache.push((key, b.clone()));
         b
     }
 
@@ -513,21 +568,22 @@ impl VcrGpu {
         let mut source = input.clone();
         for (i, generation) in plan.earlier.iter().enumerate() {
             let tex = self.pass_texture(device, i % 2, input);
-            self.encode_pass(device, queue, enc, &work, &source, &tex, generation, true, raster, field);
+            self.encode_pass(device, queue, enc, &work, &source, &tex, generation, true, DeckPicture::NEUTRAL, raster, field);
             source = tex;
         }
-        self.encode_pass(device, queue, enc, &work, &source, output, plan, settings.flag("dropout_compensation"), raster, field);
+        self.encode_pass(device, queue, enc, &work, &source, output, plan, settings.flag("dropout_compensation"), DeckPicture::new(settings), raster, field);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_pass(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, work: &Work, input: &wgpu::Texture, output: &wgpu::Texture, plan: &VcrFieldPlan, compensate: bool, raster: &Raster, field: u32) {
+    fn encode_pass(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, work: &Work, input: &wgpu::Texture, output: &wgpu::Texture, plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster: &Raster, field: u32) {
         let rows = plan.lines.len().min(input.height() as usize) as u32;
         if rows == 0 {
             return;
         }
         let width = input.width();
-        let bank = self.bank_buffer(device, queue, &plan.deck);
-        let ubuf = Self::upload(device, queue, &uniforms(plan, compensate, raster, width, rows, field), wgpu::BufferUsages::UNIFORM);
+        let bank = self.bank_buffer(device, queue, &plan.deck, plan.format);
+        let fm_taps = self.fm_tap_buffer(device, queue, plan.format.system);
+        let ubuf = Self::upload(device, queue, &uniforms(plan, compensate, picture, raster, width, rows, field), wgpu::BufferUsages::UNIFORM);
         let lines = Self::upload(device, queue, bytemuck::cast_slice(&plan.lines[..rows as usize]), wgpu::BufferUsages::STORAGE);
         let in_view = input.create_view(&Default::default());
         let out_view = output.create_view(&Default::default());
@@ -545,7 +601,7 @@ impl VcrGpu {
                 9 => work.burst.as_entire_binding(),
                 10 => work.color.as_entire_binding(),
                 11 => bank.as_entire_binding(),
-                12 => self.fm_taps.as_entire_binding(),
+                12 => fm_taps.as_entire_binding(),
                 13 => wgpu::BindingResource::TextureView(&in_view),
                 14 => wgpu::BindingResource::TextureView(&out_view),
                 15 => work.iq.as_entire_binding(),

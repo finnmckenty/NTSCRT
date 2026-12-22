@@ -354,3 +354,13 @@ fn glitch_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rgb = clamp(yiq2rgb(yiq), vec3<f32>(0.0), vec3<f32>(1.0));
     textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(rgb, 1.0));
 }
+
+// ---- two fields in one frame: the other field's rows ----
+// `src`'s rows of parity `weaveRows` (0: even, 1: odd) replace `dst`'s.
+@group(0) @binding(7) var<uniform> weaveRows: vec4<u32>;
+@compute @workgroup_size(8, 8)
+fn glitch_weave(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if (gid.x >= size.x || gid.y >= size.y || (gid.y & 1u) != weaveRows.x) { return; }
+    textureStore(dst, vec2<i32>(gid.xy), textureLoad(src, vec2<i32>(gid.xy), 0));
+}

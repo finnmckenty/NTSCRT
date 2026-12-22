@@ -61,6 +61,20 @@ func patternPixel(_ name: String, x: Int, y: Int, n: Int, w: Int, h: Int, cut: I
         // A lit subject in a black frame.
         r = 18 + tex(x, y + n) % 6; g = r; b = r + 4
         if abs(x - w / 2) < w / 5 && abs(y - h / 2) < h / 3 { r = 236; g = 214; b = 190 }
+    case "drift":
+        // Soft shapes moving a pixel and a half a frame across and half a
+        // pixel up: only half-pixel motion follows them.
+        func tri(_ a: Int, _ p: Int) -> Int { abs((a + 60 * p) % (2 * p) - p) }
+        let px = 2 * x + 3 * n
+        if scene == 0 {
+            r = 50 + tri(px, 26) * 6 + tex(x / 24, y / 24) % 8
+            g = 60 + tri(px + 2 * y - n, 34) * 4
+            b = 40 + tri(2 * y - n, 30) * 5
+        } else {
+            r = 150 + tri(px + 4 * y, 40) * 2
+            g = 90 + tri(px, 50)
+            b = 20 + tri(2 * y - n, 22) * 3
+        }
     default:
         fatalError("pattern \(name)")
     }
@@ -169,6 +183,23 @@ func history(_ name: String?, base: DigitalSettings) -> DigitalHistory? {
             s.values["rate_buffer"] = n > 25 ? 0.5 : 0.1
             s.values["bit_errors"] = n > 30 ? 0.6 : 0
             s.values["generations"] = n > 34 ? 2 : 0
+            return s
+        }
+    case "repeat":
+        // Repeat motion switched on for a while, twice.
+        return DigitalHistory(id: 17) { n in
+            var s = base
+            s.values["repeat_motion"] = (n >= 8 && n < 22) || n >= 34 ? 0.35 : 0
+            s.values["repeat_burn"] = n > 34 ? 0.9 : 0.3
+            s.values["pattern"] = n >= 34 ? 6 : 1
+            return s
+        }
+    case "lag":
+        // The camera's lags keyframed.
+        return DigitalHistory(id: 19) { n in
+            var s = base
+            s.values["exposure_lag"] = n > 20 ? min(1, 0.02 * Double(n)) : 0
+            s.values["white_balance_lag"] = n > 40 ? 0.7 : 0
             return s
         }
     default: fatalError("history \(name!)")

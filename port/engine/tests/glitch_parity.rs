@@ -61,17 +61,22 @@ fn field_plans_match_the_mac() {
             assert_eq!(m.len(), lines.len(), "{name}: {what} lines");
             for (y, (m, l)) in m.iter().zip(lines).enumerate() {
                 let ours = [l.origin_base as f64, l.origin_offset as f64, l.along0 as f64, l.spacing as f64, l.grease as f64, l.gain as f64, l.head as f64,
-                            l.delta0 as f64, l.delta_slope as f64, l.color_boost as f64, l.color_noise as f64, l.old_shift as f64, l.old_level as f64];
+                            l.delta0 as f64, l.delta_slope as f64, l.color_boost as f64, l.color_noise as f64, l.old_shift as f64, l.old_level as f64,
+                            l.color_phase as f64, l.color_slope as f64];
                 assert_eq!(m.as_array().unwrap().len(), ours.len(), "{name}: {what} line {y}: fields");
                 for (i, (a, b)) in m.as_array().unwrap().iter().zip(ours).enumerate() {
                     // The head's offset is a difference of tape positions: f32 on both sides.
                     // (Rainbow noise's timing, µs: summed over the seconds before.)
+                    // (The color circuit's phase, radians: 1.4 per µs of a sum over the lines before.)
                     let ok = if i == 11 { (a.as_f64().unwrap() - b).abs() <= 1e-3 } else if i >= 7 { (a.as_f64().unwrap() - b).abs() <= 1e-5 } else { close(a.as_f64().unwrap(), b) };
                     assert!(ok, "{name}: {what} line {y} field {i}: Mac {a}, ours {b}");
                 }
             }
         };
         compare_lines("VCR", &mac["vcr"], plan.vcr.as_ref().map(|v| v.lines.as_slice()).unwrap_or(&[]));
+        // Use both fields draws the field before too.
+        assert_eq!(mac["signalField"].as_i64().unwrap(), plan.signal_field, "{name}: signal field");
+        compare_lines("the field before", &mac["before"], sim.plan_back(1).vcr.as_ref().map(|v| v.lines.as_slice()).unwrap_or(&[]));
         let info = |linked: bool, yc: i32, speed: usize| [linked as i64, yc as i64, speed as i64];
         if let Some(v) = &plan.vcr {
             let m = &mac["vcrInfo"];

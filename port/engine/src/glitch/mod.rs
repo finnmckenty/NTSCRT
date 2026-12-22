@@ -15,5 +15,6 @@ pub mod tape;
 pub mod transport;
 pub mod vcr;
 
-pub use params::{controls, GlitchParam, GlitchSettings, Group, Kind, VcrCondition, CONNECTIONS, CONNECTION_KEYS, DECKS, DECK_KEYS, PARAMS, TAPES, TAPE_KEYS, VCR_ID};
+pub use params::{controls, everything, GlitchParam, GlitchSettings, Group, Kind, VcrCondition, CONNECTIONS, CONNECTION_KEYS, DECKS, DECK_KEYS, PARAMS, TAPES, TAPE_KEYS, VCR_ID};
 pub use stage::{GlitchFrame, GlitchHistory};
+pub use tape::{TapeFormat, TapeSystem};

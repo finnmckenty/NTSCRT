@@ -4,7 +4,7 @@
 struct VcrU {
     rows: u32, n: u32, segs: u32, width: u32,
     seed: u32, field: u32, doc: u32, fmReach: u32,
-    levels: u32, reach: u32, linesPerField: u32, pad0: u32,
+    levels: u32, reach: u32, linesPerField: u32, sharpStep: u32,
     usPerPixel: f32, dt: f32, lineUS: f32, lineLength: f32,
     pitch: f32, cosA: f32, sinA: f32, trackStart: f32,
     noise: f32, chromaLevel: f32, cuStep: f32, maxSpacing: f32,
@@ -17,22 +17,29 @@ struct VcrU {
     edge: f32, mold: f32, vaseline: f32, remanence: f32,
     roughness: f32, pinhole: f32, flake: f32, burstAmp: f32,
     pitchUM: f32, headUM: f32, trackUM: f32, rowsPerTrack: f32,
-    azF: f32, azC: f32, headW: f32, pad1: f32,
+    azF: f32, azC: f32, headW: f32, ncClip: f32,
     link: u32, lumaDelay: u32, nb0: f32, nb1: f32,
     nb2: f32, na1: f32, na2: f32, kb0: f32,
     kb1: f32, kb2: f32, ka1: f32, ka2: f32,
     // The luma low-pass's second section (the first is lb…), the dropout
-    // detector's step, and the noise canceller: its clip level (IRE) and its
-    // high-pass's step per sample.
+    // detector's and the noise canceller's steps per sample (ncClip: its
+    // clip level, IRE), and the Sharpness control's gain.
     l2b0: f32, l2b1: f32, l2b2: f32, l2a1: f32,
-    l2a2: f32, docStep: f32, ncClip: f32, ncStep: f32,
+    l2a2: f32, docStep: f32, ncStep: f32, sharp: f32,
     // Rainbow noise (rainbow.rs): Intensity, and seconds since it began.
-    oldAmount: f32, oldTime: f32, oldPad0: f32, oldPad1: f32,
+    // Then the format's (tape::TapeSystem): the tape's width, the track
+    // width a carrier of 1 is read off, the FM carrier and its limits, and
+    // the record side's low-pass (recLP 0: none).
+    oldAmount: f32, oldTime: f32, tapeW: f32, refUM: f32,
+    fmTip: f32, irePerMHz: f32, fmLo: f32, fmHi: f32,
+    recLP: f32, r1b0: f32, r1b1: f32, r1b2: f32,
+    r1a1: f32, r1a2: f32, r2b0: f32, r2b1: f32,
+    r2b2: f32, r2a1: f32, r2a2: f32, recPad: f32,
 };
 struct VcrLine {
     originBase: i32, originOffset: f32, along0: f32, spacing: f32,
     grease: f32, gain: f32, head: u32, delta0: f32, deltaSlope: f32, colorBoost: f32,
-    colorNoise: f32, oldShift: f32, oldLevel: f32,
+    colorNoise: f32, oldShift: f32, oldLevel: f32, colorPhase: f32, colorSlope: f32,
 };
 
 @group(0) @binding(0) var<uniform> U: VcrU;
@@ -58,7 +65,6 @@ const BURST_S: f32 = 5.3;
 const BURST_E: f32 = 7.8;
 const ACT_S: f32 = 9.4;
 const ACT_L: f32 = 52.656;
-const TAPE_W: f32 = 12.65;
 const TAU: f32 = 6.2831853;
 const BURST_DIR: vec2<f32> = vec2<f32>(0.5446390350, -0.8386705679);
 
@@ -226,8 +232,8 @@ fn tape_at(p: TPos) -> TPt {
             let off = tdx(p, ci, 400, tuni(s, 42u, ci, 0)) * 0.1;
             let slant = tan((tuni(s, 43u, ci, 0) - 0.5) * 0.7);
             let fromBottom = tuni(s, 44u, ci, 0) < 0.5;
-            let extent = TAPE_W * (0.25 + 0.75 * tuni(s, 45u, ci, 0));
-            let yy = select(TAPE_W - y, y, fromBottom);
+            let extent = U.tapeW * (0.25 + 0.75 * tuni(s, 45u, ci, 0));
+            let yy = select(U.tapeW - y, y, fromBottom);
             if (yy >= extent) { continue; }
             let reach = sstep(extent, extent * 0.8, yy);
             let w = 0.3 + 2.7 * pow(tuni(s, 46u, ci, 0), 1.5);
@@ -242,7 +248,7 @@ fn tape_at(p: TPos) -> TPt {
     if (U.edge > 0.0) {
         for (var side = 0; side < 2; side++) {
             let k = u32(51 + side * 4);
-            let yy = select(TAPE_W - y, y, side == 0);
+            let yy = select(U.tapeW - y, y, side == 0);
             let c60 = tcell(p, 600);
             let stretch = noise1(s, k, c60.c, c60.f);
             let damaged = sstep(U.edge * 0.85, U.edge * 0.85 - 0.1, stretch);
@@ -263,8 +269,8 @@ fn tape_at(p: TPos) -> TPt {
                 let ci = c.c + i;
                 let cj = cy + j;
                 let ycen = (f32(cj) + tuni(s, 63u, ci, cj)) * 4.0;
-                if (ycen <= -1.0 || ycen >= TAPE_W + 1.0) { continue; }
-                let edgeNear = 1.0 - min(1.0, min(abs(ycen), abs(TAPE_W - ycen)) / 6.3);
+                if (ycen <= -1.0 || ycen >= U.tapeW + 1.0) { continue; }
+                let edgeNear = 1.0 - min(1.0, min(abs(ycen), abs(U.tapeW - ycen)) / 6.3);
                 if (tuni(s, 61u, ci, cj) >= min(0.95, U.mold * (0.3 + 1.3 * edgeNear))) { continue; }
                 let ddx = tdx(p, ci, 40, tuni(s, 62u, ci, cj)) * 0.1;
                 let ddy = ycen - y;
@@ -367,6 +373,16 @@ fn vcr_record(@builtin(global_invocation_id) gid: vec3<u32>) {
             iq[row + i] = c;
         }
     }
+    // The deck's record filter: nothing above the band the format carries
+    // reaches the modulator (its sidebands would land on the color).
+    if (U.recLP != 0.0) {
+        var s1 = vec4<f32>(rf[row]);
+        var s2 = vec4<f32>(rf[row]);
+        for (var i = 0u; i < U.n; i++) {
+            rf[row + i] = biquad(&s2, biquad(&s1, rf[row + i], U.r1b0, U.r1b1, U.r1b2, U.r1a1, U.r1a2),
+                                 U.r2b0, U.r2b1, U.r2b2, U.r2a1, U.r2a2);
+        }
+    }
     var phase = TAU * tuni(U.seed ^ 0xA5A5u, U.field, i32(y), 1);
     var xPrev = rf[row];
     var ePrev = rf[row];
@@ -376,7 +392,7 @@ fn vcr_record(@builtin(global_invocation_id) gid: vec3<u32>) {
         xPrev = ire;
         ePrev = e;
         let ec = clamp(e, U.darkClip, U.whiteClip);
-        let mhz = 3.4 + (ec + 40.0) / 140.0;
+        let mhz = U.fmTip + (ec + 40.0) / U.irePerMHz;
         phase += TAU * mhz * U.dt;
         phase -= TAU * floor(phase / TAU);
         // The FM; the chroma goes under it as each track's head writes it
@@ -422,7 +438,7 @@ fn vcr_tape(@builtin(global_invocation_id) gid: vec3<u32>) {
         let k = kc - 1 + t;
         let c = f32(k) * U.pitchUM;
         let o = max(0.0, min(hi, c + 0.5 * U.trackUM) - max(lo, c - 0.5 * U.trackUM));
-        let share = o / 58.0 * g;
+        let share = o / U.refUM * g;
         let same = (k & 1) == 0;
         gF[t] = select(share * sincf(U.azF * o), share, same);
         gC[t] = select(share * sincf(U.azC * o), share, same);
@@ -636,8 +652,8 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = zb[row + i];
         let dphi = atan2(prev.x * c.y - prev.y * c.x, prev.x * c.x + prev.y * c.y);
         prev = c;
-        let mhz = clamp(dphi / (TAU * U.dt), 1.0, 7.5);
-        luma[row + i] = (mhz - 3.4) * 140.0 - 40.0;
+        let mhz = clamp(dphi / (TAU * U.dt), U.fmLo, U.fmHi);
+        luma[row + i] = (mhz - U.fmTip) * U.irePerMHz - 40.0;
         env += U.docStep * (length(c) - env);
         refl = select(refl * 0.99885, refl + 0.05 * (env - refl), env > refl);
         // Floors against the head's own noise (a narrow LP or EP head's
@@ -686,6 +702,21 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
         v -= clamp(v - low, -U.ncClip, U.ncClip);
         // Flagged samples are stored as v + 10000 (decoded in vcr_out).
         luma[row + u32(i)] = select(v, v + 10000.0, chroma[row + u32(i)].x > 0.5);
+        chroma[row + u32(i)] = vec2<f32>(chroma[row + u32(i)].x, v);
+    }
+    // The Sharpness control: aperture correction, as decks did it — each
+    // sample against the mean of the two a fixed delay either side of it,
+    // added back (sharp: edges overshoot, fine detail and grain come up) or
+    // taken off (soft). (chroma.y holds the picture here.)
+    if (U.sharp != 0.0) {
+        let d = i32(U.sharpStep);
+        let last = i32(N) - 1;
+        for (var i = 0; i <= last; i++) {
+            let here = chroma[row + u32(i)];
+            let side = 0.5 * (chroma[row + u32(max(i - d, 0))].y + chroma[row + u32(min(i + d, last))].y);
+            let v = here.y + U.sharp * (here.y - side);
+            luma[row + u32(i)] = select(v, v + 10000.0, here.x > 0.5);
+        }
     }
     // Color-under: mix down, turning this line's phase back the way the
     // head's own track turned it, then zero-phase low-pass twice.
@@ -695,11 +726,18 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
     // vcr_play added) comes up only by the head's own share (colorNoise), as
     // under a deck's ACC: a worn head's color gets noisy, a worn tape's
     // doesn't. The picture keeps its worn signal.
+    // The carrier it is mixed down with follows the tape's timing (the deck
+    // locks it to the sync pulses coming off the tape). Where the timing has
+    // just jumped it hasn't caught up yet, and the color comes back turned by
+    // what it is still out by: colorPhase, changing along the line as it
+    // closes the gap.
     let q = turns(select(-1, 1, lines[y].head == 0u), i32(y));
     let boost = lines[y].colorBoost;
     let rise = lines[y].colorNoise;
+    let ph0 = lines[y].colorPhase;
+    let phs = lines[y].colorSlope * U.dt;
     for (var i = 0u; i < N; i++) {
-        let a = U.cuStep * f32(i);
+        let a = U.cuStep * f32(i) + ph0 + phs * (f32(i) + 0.5);
         let cs = quarter(cos(a), sin(a), q);
         var x = pb[row + i];
         if (boost != 1.0) { x = boost * x - (boost - rise) * U.noise * gaussn(U.seed ^ 0x51u, U.field, i32(i), i32(y)); }

@@ -14,9 +14,9 @@ use std::f64::consts::PI;
 use super::deck::{DeckParams, DeckSimulator, DeckSnapshot};
 use super::params::GlitchSettings;
 use super::rainbow::RainbowNoise;
-use super::tape::{as_before, folds, smoothstep, tape_at_with, Fold, TapeGeometry, TapeParams, TapePosition};
+use super::tape::{as_before, folds, smoothstep, tape_at_with, Fold, TapeFormat, TapeGeometry, TapeParams, TapePosition};
 use super::transport::{TransportParams, TransportSimulator, TransportSnapshot};
-use super::vcr::{carrier_to_noise_db, channel_gain, color_under_mhz, VcrFieldPlan, VcrLine, SYNC_TIP_MHZ};
+use super::vcr::{carrier_to_noise_db, VcrFieldPlan, VcrLine};
 
 /// NTSC line timing (SMPTE 170M), in µs.
 pub mod timing {
@@ -134,6 +134,12 @@ pub struct FieldPlan {
     pub cc_bits: u32,
     pub field_index: u32,
     pub settings: GlitchSettings,
+    /// Which of the signal's fields this is: even ones are the first video
+    /// head's, and sit on a frame's even rows.
+    pub signal_field: i64,
+    /// Use both fields: the field before this one, from the other head, for
+    /// the rows between this one's (Mac: GlitchRenderer.render's `before`).
+    pub before: Option<Box<FieldPlan>>,
 }
 
 // MARK: deterministic noise — keyed by position, never by call order.
@@ -712,20 +718,30 @@ impl Simulator {
 
     // MARK: the field to show
 
+    /// The format of the tape playing.
+    fn tape_format(&self) -> TapeFormat {
+        self.knobs.transport.format
+    }
+
     /// The most recently completed field, as the TV drew it.
     pub fn plan(&self) -> FieldPlan {
+        self.plan_back(0)
+    }
+
+    /// The field `back` fields before the most recently completed one (the
+    /// logs reach two back).
+    pub fn plan_back(&self, back: usize) -> FieldPlan {
         let k = &self.knobs;
         let h = self.h;
         let a = self.raster.active_lines as i64;
         let offset = self.raster.vbi_lines as i64 - self.nominal_trigger as i64;
         let last_drawn = self.r - 1;
-        let scan_start = self
-            .triggers
-            .iter()
-            .rev()
-            .find(|t| **t + offset + a - 1 <= last_drawn)
-            .copied()
-            .unwrap_or(last_drawn - offset - a + 1);
+        let drawn: Vec<i64> = self.triggers.iter().copied().filter(|t| t + offset + a - 1 <= last_drawn).collect();
+        let scan_start = if drawn.len() > back {
+            drawn[drawn.len() - 1 - back]
+        } else {
+            drawn.last().copied().unwrap_or(last_drawn - offset - a + 1) - (back * self.l) as i64
+        };
         let first = scan_start + offset;
 
         let rows: Vec<Row> = (0..a)
@@ -793,6 +809,8 @@ impl Simulator {
             cc_bits: self.caption_bits(signal_field),
             field_index: scan_start as u32,
             settings: k.settings.clone(),
+            signal_field,
+            before: None,
         }
     }
 
@@ -872,13 +890,13 @@ impl Simulator {
         // Stretched further than when recorded, the tape's lines arrive
         // later the further along the track; the next head starts on its
         // own track's start, and the picture jumps back: skew.
-        e += self.strain(j) * along / TapeGeometry::line_length() * h;
+        e += self.strain(j) * along / self.tape_format().line_length() * h;
         if k.tape.creases > 0.0 {
             // A fold shortens the track: everything after it arrives early.
             for fold in self.folds(field).iter().filter(|f| f.shortening > 0.0) {
                 let x = (along - fold.along) / fold.width.max(0.05);
                 let passed = if x <= -1.0 { 0.0 } else if x >= 1.0 { 1.0 } else { 0.5 + 0.5 * (x * PI / 2.0).sin() };
-                e -= fold.shortening / TapeGeometry::WRITING_SPEED * passed;
+                e -= fold.shortening / self.tape_format().writing_speed() * passed;
             }
         }
         for g in 1..=k.generations {
@@ -967,7 +985,7 @@ impl Simulator {
         let f = floordiv(j + self.switch_lead(), self.l as i64);
         let jump = (0.4 + 0.8 * uni(s, 1, 0)) * if posmod(f + g, 2) == 0 { 0.5 } else { -0.5 };
         let strain = 3e-4 * 0.2 * (2.0 * uni(s, 2, 0) - 1.0);
-        jump + strain * along / TapeGeometry::line_length() * self.h + self.drum_flutter(j, 0.12, s)
+        jump + strain * along / self.tape_format().line_length() * self.h + self.drum_flutter(j, 0.12, s)
     }
 
     /// Where line j's start is read: which field's track, how far along it.
@@ -979,7 +997,7 @@ impl Simulator {
         let jf = posmod(j, l);
         let switched = jf >= l - self.switch_lead();
         let line_in_track = if switched { jf - l } else { jf } as f64;
-        (f + switched as i64, TapeGeometry::along_track(line_in_track, u, self.l))
+        (f + switched as i64, self.tape_format().along_track(line_in_track, u, self.l))
     }
 
     fn folds(&self, f: i64) -> Vec<Fold> {
@@ -1002,10 +1020,10 @@ impl Simulator {
     fn head_delta(&self, j: i64, along: f64, g: i64) -> f64 {
         let k = &self.knobs;
         let mut d = self.transport.line(j).delta + self.track_shape(along);
-        d += self.strain(j) * along * TapeGeometry::angle().cos() / k.transport.format.advance_per_field();
+        d += self.strain(j) * along * self.tape_format().angle().cos() / k.transport.format.advance_per_field();
         if k.transport.searching() {
             let (phase, rate) = self.transport.search(g);
-            d += phase + rate * along / TapeGeometry::track_length();
+            d += phase + rate * along / self.tape_format().track_length();
         }
         d
     }
@@ -1016,7 +1034,7 @@ impl Simulator {
         let ts = self.knobs.tape.seed as u64;
         let lean = 4.0 * (2.0 * uni(ts, 91, 0) - 1.0);
         let bow = 2.5 * (2.0 * uni(ts, 92, 0) - 1.0);
-        let x = 2.0 * along / TapeGeometry::track_length() - 1.0;
+        let x = 2.0 * along / self.tape_format().track_length() - 1.0;
         (lean * x + bow * (1.0 - x * x)) / (self.knobs.transport.format.track_pitch() * 1000.0)
     }
 
@@ -1037,7 +1055,7 @@ impl Simulator {
         }
         // The tape lifts most where it wraps onto the drum — the start of
         // the sweep, the top of the picture — and a little where it leaves.
-        let l = TapeGeometry::track_length();
+        let l = self.tape_format().track_length();
         let more = (slack - 1.0).max(0.0);
         let reach = 22.0 * (1.0 + 0.5 * more);
         let end = smoothstep(reach as f32, 0.0, along as f32).max(0.6 * smoothstep((l - 10.0 - 5.0 * more) as f32, l as f32, along as f32)) as f64;
@@ -1058,7 +1076,7 @@ impl Simulator {
         let p = tape_at_with(TapeGeometry::point(field, along, -delta * fmt.track_pitch(), fmt), &self.knobs.tape, false, flakes);
         let seed = self.knobs.tape.seed;
         let d = (p.lift + dk.wear_spacing_at(h, field, along, seed) + dk.baseline_dirt_at(h, seed, field) + heads[h].debris + p.film.max(heads[h].grease)) as f64 + self.slack_spacing(along);
-        let mut a = (p.output * dk.efficiency(h)) as f64 * channel_gain(mhz, d, dk.gap(h) as f64);
+        let mut a = (p.output * dk.efficiency(h)) as f64 * fmt.channel_gain(mhz, d, dk.gap(h) as f64);
         if mhz < 1.0 {
             a *= dk.color_boost(h, &self.knobs.tape) as f64;
         }
@@ -1092,8 +1110,9 @@ impl Simulator {
         if !self.knobs.vcr {
             return 0.0;
         }
-        let (own, cross) = self.carrier_with(j, 2.0, SYNC_TIP_MHZ, !self.knobs.dropout_compensation);
-        let noise = 10f64.powf(-carrier_to_noise_db() / 10.0) * self.knobs.transport.format.noise_scale().powi(2);
+        let system = self.tape_format().system;
+        let (own, cross) = self.carrier_with(j, 2.0, system.sync_tip_mhz(), !self.knobs.dropout_compensation);
+        let noise = 10f64.powf(-carrier_to_noise_db(system) / 10.0) * self.knobs.transport.format.noise_scale().powi(2);
         let envelope = (own - cross).max(0.0);
         let cnr = 10.0 * ((envelope * envelope).max(1e-12) / noise).log10();
         let x = ((11.0 - cnr) / 9.0).clamp(0.0, 1.0);
@@ -1110,7 +1129,7 @@ impl Simulator {
         // A flake over the burst is a dropout, which the deck's ACC holds
         // through (vcr_acc): left in, every big flake turned a line's color
         // up or off.
-        let a = self.carrier_with(j, 6.5, color_under_mhz(), false).0;
+        let a = self.carrier_with(j, 6.5, self.tape_format().system.color_under_mhz(), false).0;
         let t = ((20.0 * a.max(1e-6).log10() + 34.0) / 8.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
@@ -1138,6 +1157,7 @@ impl Simulator {
             }
             _ => None,
         };
+        let locks = self.color_lock(f);
         let lines = (0..self.raster.active_lines as i64)
             .map(|y| {
                 let j = f * l + self.raster.vbi_lines as i64 + y;
@@ -1148,7 +1168,7 @@ impl Simulator {
                 let d0 = self.head_delta(j, along, field);
                 let d1 = self.head_delta(j, along + 1.0, field);
                 let (shift, level) = match &old {
-                    Some((noise, table, start)) => noise.line(self.field_time(j) - Self::WARMUP - start, along / TapeGeometry::track_length(), field, table),
+                    Some((noise, table, start)) => noise.line(self.field_time(j) - Self::WARMUP - start, along / self.tape_format().track_length(), field, table),
                     None => (0.0, 0.0),
                 };
                 VcrLine {
@@ -1165,6 +1185,8 @@ impl Simulator {
                     color_noise: k.deck.color_noise(h),
                     old_shift: shift,
                     old_level: level,
+                    color_phase: locks[y as usize].0,
+                    color_slope: locks[y as usize].1,
                 }
             })
             .collect();
@@ -1179,6 +1201,63 @@ impl Simulator {
             plan.yc_mismatch = self.yc_mismatch(k.generations + 1);
         }
         plan
+    }
+
+    /// How fast the deck's color circuit follows the tape's timing: its
+    /// loop's natural frequency, radians per NTSC line, critically damped
+    /// near enough (0.7). It settles in about 25 lines — a deck's color is
+    /// right again by the top of the picture after an ordinary head switch,
+    /// 26 lines above it, and not after a large one. A choice.
+    pub const COLOR_LOCK_RATE: f64 = 0.25;
+
+    /// What the deck's color circuit makes of the tape's timing, for each
+    /// active line of field f: how far its color comes back turned at the
+    /// line's start (radians), and how that changes along the line (radians
+    /// per µs).
+    ///
+    /// The color is recorded under the picture at 629 kHz, and comes off the
+    /// tape early or late with everything else: 1 µs of time-base error is
+    /// 226° of its phase. A deck takes that out by generating the carrier it
+    /// converts the color back up with from the tape's own sync pulses (its
+    /// AFC loop), so the carrier is early or late by the same amount and the
+    /// error cancels — as long as the loop keeps up. It follows drift and
+    /// flutter (far slower than it is) almost exactly; a jump it has to
+    /// catch up with over the next lines, and until it has the color is
+    /// turned by what it is still out by: after the head switch (where a
+    /// stretched tape's skew is), a crease, a sticky tape letting go. What
+    /// is left when the picture starts shows as wrong hues and thin color in
+    /// the lines after, and the phase loop after it (vcr_acc) takes out what
+    /// holds steady. Mac: ReceiverSimulator.colorLock.
+    fn color_lock(&self, f: i64) -> Vec<(f32, f32)> {
+        let a = self.raster.active_lines;
+        let lead = (80.0 * self.raster.scale()).round() as i64;
+        let j0 = f * self.l as i64 + self.raster.vbi_lines as i64 - lead;
+        let wn = Self::COLOR_LOCK_RATE / self.raster.scale();
+        let (kp, ki) = (2.0 * 0.7 * wn, wn * wn);
+        let w = 2.0 * PI * self.tape_format().system.color_under_mhz();
+        let mut e = self.timebase_error(j0);
+        let mut held = e; // where the loop has the timing
+        let mut rate = e - self.timebase_error(j0 - 1); // and how fast it has it moving
+        let mut out = Vec::with_capacity(a);
+        let mut any = false;
+        for n in 0..lead + a as i64 {
+            let j = j0 + n;
+            let next = self.timebase_error(j + 1);
+            let err = e - held;
+            let step = rate + kp * err;
+            if n >= lead {
+                // (A head switch's jump comes all at once between two lines,
+                // not along one.)
+                let along = if self.head(j + 1) == self.head(j) { next - e } else { rate };
+                let turned = w * err;
+                out.push(((turned - 2.0 * PI * (turned / (2.0 * PI)).round()) as f32, (w * (along - step) / self.h) as f32));
+                any = any || err.abs() > 1e-6;
+            }
+            rate += ki * err;
+            held += step;
+            e = next;
+        }
+        if any { out } else { vec![(0.0, 0.0); a] }
     }
 
     /// How far generation g's recording deck's picture delay misses its
@@ -1196,8 +1275,10 @@ impl Simulator {
         for (key, v) in [("tape_seed", self.knobs.settings.get("tape_seed").round() + (1000 * g) as f64), ("tape_wear", as_before("tape_wear", 0.1)), ("tape_dropouts", as_before("tape_dropouts", 0.05)), ("head_wear", 0.1)] {
             settings.values.insert(key.into(), v);
         }
-        let (tape, deck) = (TapeParams::new(&settings), DeckParams::new(&settings));
         let fmt = self.knobs.transport.format;
+        let (mut tape, mut deck) = (TapeParams::new(&settings), DeckParams::new(&settings));
+        tape.width = fmt.width() as f32;
+        deck.format = fmt;
         let l = self.l as i64;
         let lines = (0..self.raster.active_lines as i64)
             .map(|y| {

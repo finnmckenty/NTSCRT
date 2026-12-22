@@ -3,7 +3,7 @@
 //! with the VCR panel (vcr_panel.rs).
 
 use eframe::egui;
-use ntscrt_engine::glitch::{controls as group_controls, GlitchParam, GlitchSettings, Group, Kind, VcrCondition, CONNECTIONS, CONNECTION_KEYS};
+use ntscrt_engine::glitch::{controls as group_controls, GlitchParam, GlitchSettings, Group, Kind, TapeFormat, VcrCondition, CONNECTIONS, CONNECTION_KEYS};
 
 use crate::ntsc_panel::edited;
 
@@ -68,6 +68,9 @@ pub fn control(ui: &mut egui::Ui, p: &GlitchParam, values: &mut GlitchSettings) 
             return changed;
         }
         Kind::Choice(names) => {
+            // (The tape's speeds go by the format's own names, and Hi8 has
+            // two of them.)
+            let names = if p.id == "tape_speed" { TapeFormat::new(values).system.speed_names() } else { names };
             // A row of buttons for a few names (the Mac's segmented
             // control), a menu for more.
             let current = (v.round().max(0.0) as usize).min(names.len() - 1);

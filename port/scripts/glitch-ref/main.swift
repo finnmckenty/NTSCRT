@@ -25,7 +25,7 @@ func lines(_ p: VcrFieldPlan?) -> [[Double]] {
     (p?.lines ?? []).map {
         [Double($0.originBase), Double($0.originOffset), Double($0.along0), Double($0.spacing),
          Double($0.grease), Double($0.gain), Double($0.head), Double($0.delta0), Double($0.deltaSlope), Double($0.colorBoost),
-         Double($0.colorNoise), Double($0.oldShift), Double($0.oldLevel)]
+         Double($0.colorNoise), Double($0.oldShift), Double($0.oldLevel), Double($0.colorPhase), Double($0.colorSlope)]
     }
 }
 let vcr = lines(plan.vcr)
@@ -42,5 +42,6 @@ let out: [String: Any] = [
     "earlier": earlier, "vcrInfo": vcrInfo,
     "chroma": [Double(plan.chromaPhase), Double(plan.chromaGain), Double(plan.killer), plan.colorOn ? 1.0 : 0.0],
     "pictureGain": Double(plan.pictureGain), "ccBits": Int(plan.ccBits), "fieldIndex": Int(plan.fieldIndex),
+    "signalField": plan.signalField, "before": lines(sim.plan(back: 1).vcr),
 ]
 print(String(data: try! JSONSerialization.data(withJSONObject: out), encoding: .utf8)!)

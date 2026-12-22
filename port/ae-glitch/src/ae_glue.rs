@@ -3,7 +3,7 @@
 //! Modelled on ntsc-rs's own plugin (Vendor/ntsc-rs/crates/ae-plugin).
 
 use after_effects as ae;
-use ntscrt_engine::glitch::params::is_timing;
+use ntscrt_engine::glitch::params::{is_timing, HIDDEN};
 use ntscrt_engine::glitch::{GlitchSettings, Group, Kind, GlitchParam, PARAMS, VCR_ID};
 
 use crate::core::{self, TimingHistory};
@@ -22,9 +22,28 @@ enum ParamID {
 
 ae::define_effect!(Plugin, (), ParamID);
 
-/// The on-disk id of a knob (stable while `PARAMS` keeps its order).
+/// The knobs' on-disk ids: a project stores each knob's value under its
+/// place in this list plus one, so the order here must never change and new
+/// knobs go at the end, wherever they sit in `PARAMS`. The first 37 are
+/// 0.1.0's.
+const DISK_ORDER: [&str; 42] = [
+    "rf", "rf_crawl", "rf_color", "rf_smear", "rf_soft", "rf_offset", "signal_strength", "vertical_hold", "horizontal_hold", "afc_speed",
+    "brightness", "ghost_level", "ghost_delay", "hum", "closed_captions", "vcr", "tape_seed", "tape_speed", "tape_generation", "tape_wear",
+    "tape_dropouts", "tape_scratches", "tape_creases", "tape_edge_damage", "tape_mold", "tape_sticky", "tape_vaseline", "head_wear", "head_dirt",
+    "dirt_buildup", "head_mismatch", "head_switch", "back_tension", "transport_flutter", "tracking_offset", "search_speed", "dropout_compensation",
+    // After 0.1.0.
+    "rainbow_noise", "rainbow_intensity", "rainbow_color", "deck_sharpness", "both_fields",
+];
+
 fn disk_id(i: usize) -> i32 {
-    i as i32 + 1
+    let id = PARAMS[i].id;
+    DISK_ORDER.iter().position(|k| *k == id).unwrap_or_else(|| panic!("{id} has no on-disk id")) as i32 + 1
+}
+
+/// Whether the effect shows this knob (the app's hidden ones stay at their
+/// defaults, as they do there).
+fn shown(p: &GlitchParam) -> bool {
+    !HIDDEN.contains(&p.id)
 }
 
 /// Percent sliders show ×100, as the app's panels do.
@@ -104,6 +123,9 @@ fn add_knob(params: &mut ae::Parameters<ParamID>, i: usize) -> Result<(), ae::Er
 /// A knob's value at `time` (None: the current frame's).
 fn read_knob(params: &ae::Parameters<ParamID>, i: usize, at: Option<(i32, i32, u32)>) -> Result<f64, ae::Error> {
     let p = &PARAMS[i];
+    if !shown(p) {
+        return Ok(p.default);
+    }
     let id = ParamID::Knob(i as u16);
     let d = match at {
         Some((t, step, scale)) => params.get_at(id, Some(t), Some(step), Some(scale))?,
@@ -257,7 +279,7 @@ impl AdobePluginGlobal for Plugin {
                     add_knob(params, vcr)?;
                 }
                 for (i, p) in PARAMS.iter().enumerate() {
-                    if members.contains(&p.group) && p.id != VCR_ID {
+                    if members.contains(&p.group) && p.id != VCR_ID && shown(p) {
                         add_knob(params, i)?;
                     }
                 }
@@ -369,4 +391,20 @@ fn render(in_data: &ae::InData, params: &ae::Parameters<ParamID>, input: &ae::La
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every knob the effect shows has an id of its own, and 0.1.0's keep
+    /// the ones its projects were saved with.
+    #[test]
+    fn knob_ids_are_fixed() {
+        let mut ids: Vec<i32> = PARAMS.iter().enumerate().filter(|(_, p)| shown(p)).map(|(i, _)| disk_id(i)).collect();
+        ids.sort();
+        assert_eq!(ids, (1..=DISK_ORDER.len() as i32).collect::<Vec<_>>());
+        let id = |name: &str| disk_id(PARAMS.iter().position(|p| p.id == name).unwrap());
+        assert_eq!([id("rf"), id("vcr"), id("tape_speed"), id("head_wear"), id("dropout_compensation")], [1, 16, 18, 28, 37]);
+    }
 }

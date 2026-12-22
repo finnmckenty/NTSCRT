@@ -74,14 +74,14 @@ impl DigitalTiming {
         self.keyframe_every == 1
     }
 
-    pub fn kind_of_capture(&self, c: i64, datamosh: f64) -> CodecFrameKind {
+    pub fn kind_of_capture(&self, c: i64, datamosh: f64, pattern: i64) -> CodecFrameKind {
         if self.intra_only() {
             return CodecFrameKind::IntraOnly;
         }
         if c % self.keyframe_every != 0 {
             return CodecFrameKind::Predicted;
         }
-        if DigitalCodec::drops_key(c / self.keyframe_every, datamosh) {
+        if DigitalCodec::drops_key(c / self.keyframe_every, datamosh, pattern) {
             CodecFrameKind::DroppedKey
         } else {
             CodecFrameKind::Key
@@ -164,13 +164,23 @@ struct SensingKey {
 /// earlier ones (decoded on demand, the last few kept), so an interlaced
 /// camera's earlier field doesn't cost another decode of the frame before.
 struct Sensing<'a, 'v> {
-    cache: Vec<(i64, Vec<u8>)>,
+    cache: Vec<Sensed>,
     now: Vec<u8>,
+    light_now: Light,
+    /// What the light meter read, by source frame.
+    lights: HashMap<i64, Light>,
     n: i64,
     earlier: Option<&'a mut FrameVisitor<'v>>,
     size: (usize, usize),
     optics: &'a DigitalSettings,
     mode: FieldMode,
+}
+
+/// One source frame as the sensor and the light meter read it.
+struct Sensed {
+    frame: i64,
+    pixels: Vec<u8>,
+    light: Light,
 }
 
 impl Sensing<'_, '_> {
@@ -179,19 +189,23 @@ impl Sensing<'_, '_> {
         if f == self.n || self.earlier.is_none() {
             return Some(self.now.clone());
         }
-        if let Some(hit) = self.cache.iter().find(|e| e.0 == f) {
-            return Some(hit.1.clone());
+        if let Some(hit) = self.cache.iter().find(|e| e.frame == f) {
+            self.lights.entry(f).or_insert(hit.light);
+            return Some(hit.pixels.clone());
         }
         let mut out: Option<Vec<u8>> = None;
+        let mut light = self.light_now;
         let (size, optics) = (self.size, self.optics);
         let ok = (self.earlier.as_mut().unwrap())(f, &mut |base, w, h, rb| {
             out = Some(DigitalVideoRenderer::sense(base, w, h, rb, size, optics));
+            light = Light::new(base, w, h, rb);
         });
         if !ok {
             return None;
         }
         let out = out?;
-        self.cache.push((f, out.clone()));
+        self.lights.entry(f).or_insert(light);
+        self.cache.push(Sensed { frame: f, pixels: out.clone(), light });
         if self.cache.len() > 3 {
             self.cache.remove(0);
         }
@@ -204,6 +218,40 @@ impl Sensing<'_, '_> {
         let before = if self.mode.is_interlaced() && f > 0 { self.sensed_frame(f - 1) } else { None };
         let now = self.sensed_frame(f)?;
         Some(DigitalVideoRenderer::fields(&now, before.as_deref(), self.size, self.mode))
+    }
+
+    /// The source frames before capture `first` whose light the camera still
+    /// remembers at captures `first`…`c`, and that aren't known.
+    fn unmetered(&self, first: i64, c: i64, sf: &SettingsFor<'_>) -> Vec<i64> {
+        if self.earlier.is_none() {
+            return Vec::new();
+        }
+        let mut from = first;
+        for k in first..=swift_max(first, c) {
+            from = swift_min(from, k - Reaction::memory(&sf.at(k), sf.timing.capture_fps));
+        }
+        (swift_max(0, from)..first).map(|k| sf.timing.frame_of_capture(k)).filter(|f| !self.lights.contains_key(f)).collect()
+    }
+
+    /// Read the meter on `frames` (ascending), those before capture `first`.
+    fn meter(&mut self, frames: &[i64], first: i64, timing: &DigitalTiming, cancelled: &dyn Fn() -> bool) {
+        // An interlaced capture asks for the frame just before its own next:
+        // kept, so the reader never has to go back for it.
+        let kept = if self.mode.is_interlaced() { timing.frame_of_capture(first) - 1 } else { -1 };
+        for &f in frames {
+            if cancelled() {
+                return;
+            }
+            if f == kept {
+                self.sensed_frame(f);
+                continue;
+            }
+            let mut light = self.light_now; // (a frame that can't be had)
+            if let Some(earlier) = self.earlier.as_mut() {
+                earlier(f, &mut |base, w, h, rb| light = Light::new(base, w, h, rb));
+            }
+            self.lights.insert(f, light);
+        }
     }
 }
 
@@ -233,8 +281,13 @@ pub struct DigitalVideoRenderer {
 
     /// What the sensor read for the last couple of source frames (before the
     /// fields are put together). Valid for one sensing setup (`sensed_for`).
-    sensed: Vec<(i64, Vec<u8>)>,
+    sensed: Vec<Sensed>,
     sensed_for: Option<SensingKey>,
+
+    /// What the camera's light meter read, by source frame: a few numbers a
+    /// frame, kept for the whole clip (`Reaction`), and which clip.
+    lights: HashMap<i64, Light>,
+    lights_of: Option<u64>,
 
     checkpoints: HashMap<CheckpointKey, CodecState>,
     checkpoint_order: VecDeque<CheckpointKey>,
@@ -281,6 +334,8 @@ impl DigitalVideoRenderer {
             shown_size: (0, 0),
             sensed: Vec::new(),
             sensed_for: None,
+            lights: HashMap::new(),
+            lights_of: None,
             checkpoints: HashMap::new(),
             checkpoint_order: VecDeque::new(),
             checkpoint_bytes: 0,
@@ -316,6 +371,8 @@ impl DigitalVideoRenderer {
     /// - `history`: per-frame settings from keyframes, else `None`.
     /// - `earlier`: earlier frames for a re-run; `None` means the picture
     ///   never changes (a still), so `pixels` stands in for every frame.
+    /// - `source`: which clip (and crop) the frames are of, when one renderer
+    ///   may see more than one.
     #[allow(clippy::too_many_arguments)]
     pub fn process(
         &mut self,
@@ -329,9 +386,10 @@ impl DigitalVideoRenderer {
         settings: &DigitalSettings,
         history: Option<&DigitalHistory>,
         earlier: Option<&mut FrameVisitor<'_>>,
+        source: Option<u64>,
     ) {
         self.deferred_pixels = None;
-        if self.run_frame(n, pixels, width, height, row_bytes, capture_size, source_fps, settings, history, earlier) {
+        if self.run_frame(n, pixels, width, height, row_bytes, capture_size, source_fps, settings, history, earlier, source) {
             self.deferred_pixels = Some(pixels.to_vec());
         }
         Self::upscale(&self.shown, capture_size, pixels, width, height, row_bytes);
@@ -352,9 +410,10 @@ impl DigitalVideoRenderer {
         settings: &DigitalSettings,
         history: Option<&DigitalHistory>,
         earlier: Option<&mut FrameVisitor<'_>>,
+        source: Option<u64>,
     ) {
         let defer = self.defer_rerun_above.take();
-        self.run_frame(n, pixels, width, height, row_bytes, capture_size, source_fps, settings, history, earlier);
+        self.run_frame(n, pixels, width, height, row_bytes, capture_size, source_fps, settings, history, earlier, source);
         self.defer_rerun_above = defer;
     }
 
@@ -371,6 +430,7 @@ impl DigitalVideoRenderer {
         settings: &DigitalSettings,
         history: Option<&DigitalHistory>,
         mut earlier: Option<&mut FrameVisitor<'_>>,
+        source: Option<u64>,
     ) -> bool {
         let structure = settings;
         let timing = DigitalTiming::new(source_fps, structure);
@@ -405,13 +465,23 @@ impl DigitalVideoRenderer {
         let sensed_now = Self::sense(pixels, width, height, row_bytes, capture_size, structure);
         // The same frame number reading differently is another clip (or
         // another crop of it): nothing remembered belongs to it.
-        if self.sensed.iter().any(|e| e.0 == n && e.1 != sensed_now) {
+        if self.sensed.iter().any(|e| e.frame == n && e.pixels != sensed_now) {
             self.sensed.clear();
+        }
+        let light_now = Light::new(pixels, width, height, row_bytes);
+        if source != self.lights_of || self.lights.get(&n).is_some_and(|l| !l.is_close(&light_now)) {
+            self.lights.clear();
+        }
+        self.lights_of = source;
+        if earlier.is_some() {
+            self.lights.entry(n).or_insert(light_now);
         }
         let field_mode = structure.fields();
         let mut sensing = Sensing {
             cache: std::mem::take(&mut self.sensed),
             now: sensed_now,
+            light_now,
+            lights: std::mem::take(&mut self.lights),
             n,
             earlier: earlier.take(),
             size: capture_size,
@@ -427,8 +497,15 @@ impl DigitalVideoRenderer {
         let mut deferred = false;
         if last == Some(c) && self.state.is_some() && self.last_settings.as_ref() == Some(&now) {
             // Same frame, same settings: what's shown already.
-        } else if let Some(last) = last.filter(|&l| self.state.is_some() && c > l && c - l <= swift_max(2, 2 * timing.keyframe_every)) {
+        } else if let Some(last) = last.filter(|&l| {
+            self.state.is_some()
+                && c > l
+                && c - l <= swift_max(2, 2 * timing.keyframe_every)
+                && self.defer_rerun_above.is_none_or(|limit| sensing.unmetered(l + 1, c, &sf).len() as i64 <= limit)
+        }) {
             // Moving forward: carry on (new settings act from here on).
+            let dark = sensing.unmetered(last + 1, c, &sf);
+            sensing.meter(&dark, last + 1, &timing, &|| self.is_cancelled());
             let mut ok = true;
             for k in (last + 1)..=c {
                 let src: Option<Cow<[u8]>> = if timing.frame_of_capture(k) == n {
@@ -440,7 +517,7 @@ impl DigitalVideoRenderer {
                     ok = false;
                     break;
                 };
-                self.advance(k, &src, &geometry, &timing, &sf.at(k), key, history);
+                self.advance(k, &src, &geometry, &timing, &sf.at(k), key, history, &sensing.lights);
             }
             if !ok {
                 deferred = self.rerun(c, n, &current, &geometry, &timing, key, history, &mut sensing, &sf);
@@ -450,14 +527,19 @@ impl DigitalVideoRenderer {
         }
         self.last_settings = Some(now);
         // Keep this frame (and the one before) for the next call.
-        let Sensing { mut cache, now: sensed_now, .. } = sensing;
-        cache.retain(|e| e.0 != n);
-        cache.push((n, sensed_now));
+        let Sensing { mut cache, now: sensed_now, lights, .. } = sensing;
+        cache.retain(|e| e.frame != n);
+        cache.push(Sensed { frame: n, pixels: sensed_now, light: light_now });
         if cache.len() > 3 {
             cache.remove(0);
         }
         self.sensed = cache;
+        self.lights = lights;
         deferred
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     // MARK: - running the stream
@@ -493,7 +575,8 @@ impl DigitalVideoRenderer {
         } else {
             let mut b = (c / g) * g;
             while b > 0 {
-                let kind = timing.kind_of_capture(b, sf.at(b).effective("datamosh"));
+                let then = sf.at(b);
+                let kind = timing.kind_of_capture(b, then.effective("datamosh"), then.pattern());
                 if kind == CodecFrameKind::Key {
                     break;
                 }
@@ -506,30 +589,32 @@ impl DigitalVideoRenderer {
             }
             start = b;
         }
-        if self.defer_rerun_above.is_some_and(|limit| c - start > limit) {
+        let first = if restored.is_some() { start + 1 } else { start };
+        let dark = if first <= c { sensing.unmetered(first, c, sf) } else { Vec::new() };
+        if self.defer_rerun_above.is_some_and(|limit| c - start + dark.len() as i64 > limit) {
             // See `defer_rerun_above`: this frame alone, unfit to checkpoint.
             self.state = Some(CodecState::new(*geometry));
             self.run_settings = None;
-            self.advance(c, current, geometry, timing, &sf.at(c), key, history);
+            self.advance(c, current, geometry, timing, &sf.at(c), key, history, &sensing.lights);
             return true;
         }
         let was_restored = restored.is_some();
         self.state = Some(restored.unwrap_or_else(|| CodecState::new(*geometry)));
         self.run_settings = Some(checkpoint_settings);
-        let first = if was_restored { start + 1 } else { start };
         self.last_capture = if was_restored { Some(start) } else { None };
         if first > c {
             // The checkpoint is the frame itself.
             let s = sf.at(c);
-            let step = Steps::with_block(s.get("quality"), 1.0, geometry.block).inter;
+            let step = Steps::with_block(s.get("quality"), 1.0, geometry.block, false).inter;
             let decoded = self.state.as_ref().unwrap().decoder.clone().unwrap();
             self.shown = Self::present(&decoded, geometry, &s, step);
             self.shown_size = (geometry.width, geometry.height);
             self.last_capture = Some(c);
             return false;
         }
+        sensing.meter(&dark, first, timing, &|| self.is_cancelled());
         for k in first..=c {
-            if self.cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+            if self.is_cancelled() {
                 return false;
             }
             // The camera took capture k at its first frame; `current` is
@@ -539,7 +624,7 @@ impl DigitalVideoRenderer {
             } else {
                 sensing.captured(timing.frame_of_capture(k)).map(Cow::Owned).unwrap_or(Cow::Borrowed(current))
             };
-            self.advance(k, &src, geometry, timing, &sf.at(k), key, history);
+            self.advance(k, &src, geometry, timing, &sf.at(k), key, history, &sensing.lights);
         }
         false
     }
@@ -555,10 +640,11 @@ impl DigitalVideoRenderer {
         settings: &DigitalSettings,
         key: StreamKey,
         history: Option<&DigitalHistory>,
+        lights: &HashMap<i64, Light>,
     ) {
         let state = self.state.get_or_insert_with(|| CodecState::new(*geometry));
-        let picture = Self::capture(source, geometry, settings, k);
-        let mut kind = timing.kind_of_capture(k, settings.effective("datamosh"));
+        let picture = Self::capture_reacting(source, geometry, settings, k, &Reaction::new(k, timing, settings, lights));
+        let mut kind = timing.kind_of_capture(k, settings.effective("datamosh"), settings.pattern());
         if kind != CodecFrameKind::IntraOnly && state.encoder.is_none() {
             kind = CodecFrameKind::Key;
         }
@@ -573,6 +659,10 @@ impl DigitalVideoRenderer {
             motion_speed: settings.effective("mosh_speed"),
             bits_per_pixel: settings.bits_per_pixel(),
             buffer_frames: swift_max(0.0, settings.get("rate_buffer")) * timing.capture_fps,
+            datamosh: settings.effective("datamosh"),
+            repeats: Self::repeats(settings.effective("repeat_motion"), timing.capture_fps),
+            burn: settings.effective("repeat_burn"),
+            pattern: settings.pattern(),
         };
         let (shown, step) = match settings.codec() {
             DigitalCodecKind::Dct => DigitalCodec::step(state, &picture, kind, k, &frame),
@@ -599,18 +689,28 @@ impl DigitalVideoRenderer {
         }
     }
 
+    /// Repeat motion's seconds as further copies of a frame.
+    pub fn repeats(seconds: f64, fps: f64) -> i64 {
+        if seconds <= 0.0 { 0 } else { swift_max(1, (seconds * fps).round() as i64 - 1) }
+    }
+
+    /// A state's two pictures, and the differences of a frame it is stuck on.
+    fn bytes(s: &CodecState) -> usize {
+        s.encoder.as_ref().map_or(0, |e| e.byte_count()) * if s.repeated.is_none() { 2 } else { 3 }
+    }
+
     fn store(&mut self, key: CheckpointKey, s: CodecState) {
         if self.checkpoints.contains_key(&key) {
             return;
         }
-        let bytes = s.encoder.as_ref().map_or(0, |e| e.byte_count()) * 2;
+        let bytes = Self::bytes(&s);
         self.checkpoints.insert(key.clone(), s);
         self.checkpoint_order.push_back(key);
         self.checkpoint_bytes += bytes;
         while self.checkpoint_bytes > Self::CHECKPOINT_BUDGET {
             let Some(oldest) = self.checkpoint_order.pop_front() else { break };
             if let Some(old) = self.checkpoints.remove(&oldest) {
-                self.checkpoint_bytes -= old.encoder.as_ref().map_or(0, |e| e.byte_count()) * 2;
+                self.checkpoint_bytes -= Self::bytes(&old);
             }
         }
     }
@@ -1024,6 +1124,11 @@ impl DigitalVideoRenderer {
     /// sharpening, the setup lift and saturation, and finally the color
     /// subsampled.
     pub fn capture(rgba: &[u8], g: &CodecGeometry, settings: &DigitalSettings, index: i64) -> CodecPicture {
+        Self::capture_reacting(rgba, g, settings, index, &Reaction::default())
+    }
+
+    /// `capture` by a camera whose exposure and white balance may be late.
+    pub fn capture_reacting(rgba: &[u8], g: &CodecGeometry, settings: &DigitalSettings, index: i64, reaction: &Reaction) -> CodecPicture {
         let w = g.width;
         let h = g.height;
         let mut noise = settings.get("sensor_noise") as f32;
@@ -1054,6 +1159,12 @@ impl DigitalVideoRenderer {
         if curve.flare > 0.0 {
             flare = curve.flare_light(Self::metered_mean(rgba, w, h, (gain_r, gain_g, gain_b)));
         }
+        // Where the camera's exposure and white balance still are, against
+        // where they should be. (After the auto exposure above, which is
+        // where the exposure ends up: together they are one that lags.)
+        gain_r *= reaction.red;
+        gain_g *= reaction.green;
+        gain_b *= reaction.blue;
         // A one-chip sensor's grain comes through its color reconstruction.
         let sensor = settings.sensor();
         let grain = if noise > 0.0 && sensor != SensorKind::ThreeChips { Self::sensor_grain(sensor, w, h, index) } else { None };
@@ -1421,7 +1532,7 @@ impl DigitalVideoRenderer {
         let mut step = 0f32;
         let coded: Arc<CodecPicture> = match settings.codec() {
             DigitalCodecKind::Dct => {
-                let steps = Steps::with_block(settings.get("quality"), 1.0, g.block);
+                let steps = Steps::with_block(settings.get("quality"), 1.0, g.block, false);
                 let mut coded = CodecPicture::new(&padded);
                 DigitalCodec::code_intra(&source, &mut coded, &steps);
                 step = steps.inter;
@@ -1638,5 +1749,200 @@ impl CcdResponse {
     /// (Color's ±112 around 128 for 100%, so ±1.09 × 112 at the clip.)
     pub fn chroma_scale(&self) -> f32 {
         1.0 - self.levels * (1.0 - 1.09 * 224.0 / 255.0)
+    }
+}
+
+// MARK: - a camera that reacts late (Exposure lag, White balance lag)
+
+/// What the camera's light meter reads of one frame: how bright the scene is
+/// (the middle counting most, as `metered_mean`) and its overall color, all in
+/// stops (log2 of linear light).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Light {
+    pub bright: f32,
+    /// Red and blue against green.
+    pub red: f32,
+    pub blue: f32,
+}
+
+impl Light {
+    /// Read from the source's own pixels, a grid of about 96 × 64 of them (so
+    /// it costs next to nothing, whatever the source's size).
+    pub fn new(base: &[u8], w: usize, h: usize, row_bytes: usize) -> Self {
+        let columns = swift_min(96, swift_max(1, w));
+        let rows = swift_min(64, swift_max(1, h));
+        let mut luminance = 0f32;
+        let mut weight = 0f32;
+        let (mut r, mut g, mut b) = (0f32, 0f32, 0f32);
+        for j in 0..rows {
+            let row = &base[((2 * j + 1) * h / (2 * rows)) * row_bytes..];
+            let dy = (j as f32 + 0.5) / rows as f32 * 2.0 - 1.0;
+            for i in 0..columns {
+                let dx = (i as f32 + 0.5) / columns as f32 * 2.0 - 1.0;
+                let wt = swift_max(0.15, 1.0 - 0.6 * (dx * dx + dy * dy));
+                let q = &row[((2 * i + 1) * w / (2 * columns)) * 4..];
+                let pr = srgb_to_linear(q[0] as usize);
+                let pg = srgb_to_linear(q[1] as usize);
+                let pb = srgb_to_linear(q[2] as usize);
+                luminance += wt * (0.2126 * pr + 0.7152 * pg + 0.0722 * pb);
+                weight += wt;
+                r += pr;
+                g += pg;
+                b += pb;
+            }
+        }
+        // (Floors: near black, noise would read as wild changes.)
+        let n = (columns * rows) as f32;
+        let floor = 0.004f32;
+        Light {
+            bright: swift_max(0.004, luminance / weight).log2(),
+            red: ((r / n + floor) / (g / n + floor)).log2(),
+            blue: ((b / n + floor) / (g / n + floor)).log2(),
+        }
+    }
+
+    /// The same frame, allowing for another decoder's rounding.
+    pub fn is_close(&self, other: &Light) -> bool {
+        (self.bright - other.bright).abs() < 0.05 && (self.red - other.red).abs() < 0.05 && (self.blue - other.blue).abs() < 0.05
+    }
+}
+
+/// How far a camera's auto exposure and auto white balance are from where
+/// they should be, as gains on red, green and blue light.
+///
+/// The source counts as what the camera shows once it has settled. Its
+/// controls follow the light a moment late, so on a change the picture is off
+/// by the whole change — a scene three stops brighter comes in three stops
+/// over — and comes back as the control catches up. The control is a
+/// second-order loop with a reaction time, which is what an iris motor or a
+/// gain circuit with its own filter is: well damped it glides over; less so it
+/// shoots past and swings back, the hunting of a cheap camcorder. Together
+/// with CCD response's auto exposure (which says where the exposure ends up)
+/// this is one auto exposure that lags.
+///
+/// The loop's answer to a change is written out (`settled`) and applied to the
+/// light of the last few seconds, instead of being run from frame to frame: so
+/// a frame depends on a fixed stretch of the clip before it, and comes out the
+/// same however it is reached.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reaction {
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+}
+
+impl Default for Reaction {
+    fn default() -> Self {
+        Reaction { red: 1.0, green: 1.0, blue: 1.0 }
+    }
+}
+
+/// One of the camera's automatic controls at a setting of 0…1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReactionLoop {
+    /// How much of the change shows (1: all of it).
+    pub depth: f64,
+    /// Seconds before it notices, one swing, and how damped it is.
+    pub delay: f64,
+    pub period: f64,
+    pub damping: f64,
+    /// Seconds after which it has settled, by definition.
+    pub memory: f64,
+    /// The furthest it can be off, in stops.
+    pub limit: f64,
+}
+
+impl ReactionLoop {
+    pub fn exposure(u: f64) -> Self {
+        ReactionLoop { depth: 1.25 * u, delay: 0.06 + 0.16 * u, period: 0.8 + 0.7 * u, damping: 0.9 - 0.68 * u, memory: 4.0, limit: 3.0 }
+    }
+
+    pub fn white_balance(u: f64) -> Self {
+        ReactionLoop { depth: 1.6 * u, delay: 0.15 + 0.35 * u, period: 2.0 + 1.6 * u, damping: 0.9 - 0.62 * u, memory: 6.0, limit: 1.5 }
+    }
+
+    /// How much of a change made `t` seconds ago the control has caught up
+    /// with (0 none, 1 all, more when it overshoots).
+    pub fn settled(&self, t: f64) -> f64 {
+        let u = t - self.delay;
+        if !(u > 0.0) {
+            return 0.0;
+        }
+        if !(t < self.memory) {
+            return 1.0;
+        }
+        let w = 2.0 * std::f64::consts::PI / self.period;
+        let root = (1.0 - self.damping * self.damping).sqrt();
+        let ring = (-self.damping * w * u).exp() * ((w * root * u).cos() + self.damping / root * (w * root * u).sin());
+        // The last third fades what is left of the ringing to nothing.
+        let f = swift_max(0.0, (t - self.memory * 2.0 / 3.0) / (self.memory / 3.0));
+        1.0 - ring * (1.0 - f * f * (3.0 - 2.0 * f))
+    }
+
+    /// How far off the control is, in stops, given what it follows: `value(j)`
+    /// is the reading `j` captures ago.
+    pub fn off(&self, fps: f64, value: impl Fn(usize) -> f64) -> f64 {
+        let now = value(0);
+        let mut following = 0f64;
+        let mut before = 0f64;
+        for j in 0..=(self.memory * fps).ceil() as usize {
+            let s = self.settled(j as f64 / fps);
+            following += (s - before) * value(j);
+            before = s;
+        }
+        let d = self.depth * (now - following);
+        // Softly held to its limit.
+        let held = self.limit * (d / self.limit).tanh();
+        if held.abs() < 0.004 { 0.0 } else { held }
+    }
+}
+
+impl Reaction {
+    /// Captures back the settings' reactions remember.
+    pub fn memory(s: &DigitalSettings, fps: f64) -> i64 {
+        let seconds = swift_max(
+            if s.get("exposure_lag") > 0.0 { ReactionLoop::exposure(1.0).memory } else { 0.0 },
+            if s.get("white_balance_lag") > 0.0 { ReactionLoop::white_balance(1.0).memory } else { 0.0 },
+        );
+        (seconds * fps).ceil() as i64
+    }
+
+    pub fn new(k: i64, timing: &DigitalTiming, settings: &DigitalSettings, lights: &HashMap<i64, Light>) -> Self {
+        let mut out = Reaction::default();
+        let exposure = swift_min(1.0, settings.get("exposure_lag"));
+        let balance = swift_min(1.0, settings.get("white_balance_lag"));
+        if !(exposure > 0.0 || balance > 0.0) {
+            return out;
+        }
+        let Some(now) = lights.get(&timing.frame_of_capture(k)) else { return out };
+        // Back through the clip; before its start (and where a frame can't be
+        // had) the light was what it was at the nearest frame known.
+        let n = Self::memory(settings, timing.capture_fps);
+        let mut past = Vec::with_capacity(n as usize + 1);
+        past.push(*now);
+        for j in 1..=n {
+            let known = if k - j >= 0 { lights.get(&timing.frame_of_capture(k - j)) } else { None };
+            past.push(known.copied().unwrap_or(past[j as usize - 1]));
+        }
+        let fps = timing.capture_fps;
+        if exposure > 0.0 {
+            let gain = 2f64.powf(ReactionLoop::exposure(exposure).off(fps, |j| past[j].bright as f64)) as f32;
+            out.red *= gain;
+            out.green *= gain;
+            out.blue *= gain;
+        }
+        if balance > 0.0 {
+            let l = ReactionLoop::white_balance(balance);
+            let mut r = 2f64.powf(l.off(fps, |j| past[j].red as f64)) as f32;
+            let mut b = 2f64.powf(l.off(fps, |j| past[j].blue as f64)) as f32;
+            // (At the same brightness: exposure isn't its business.)
+            let y = 0.2126 * r + 0.7152 + 0.0722 * b;
+            r /= y;
+            b /= y;
+            out.red *= r;
+            out.green /= y;
+            out.blue *= b;
+        }
+        out
     }
 }

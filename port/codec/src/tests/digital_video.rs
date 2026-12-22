@@ -68,7 +68,7 @@ pub(crate) fn render(r: &mut DigitalVideoRenderer, n: i64, s: &DigitalSettings, 
         body(&f, SIZE.0, SIZE.1, SIZE.0 * 4);
         true
     };
-    r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, CAPTURE, fps, s, history, Some(&mut visitor));
+    r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, CAPTURE, fps, s, history, Some(&mut visitor), None);
     px
 }
 
@@ -176,9 +176,9 @@ fn capture_timing_holds_frames_and_places_keyframes() {
         assert_eq!(t.capture_of_frame(t.frame_of_capture(c)), c);
     }
     assert_eq!(t.keyframe_every, 30);
-    assert_eq!(t.kind_of_capture(0, 1.0), CodecFrameKind::Key, "the first keyframe always arrives");
-    assert_eq!(t.kind_of_capture(30, 1.0), CodecFrameKind::DroppedKey);
-    assert_eq!(t.kind_of_capture(31, 1.0), CodecFrameKind::Predicted);
+    assert_eq!(t.kind_of_capture(0, 1.0, 1), CodecFrameKind::Key, "the first keyframe always arrives");
+    assert_eq!(t.kind_of_capture(30, 1.0, 1), CodecFrameKind::DroppedKey);
+    assert_eq!(t.kind_of_capture(31, 1.0, 1), CodecFrameKind::Predicted);
     // Never faster than the source; 0 s means every frame on its own.
     let fast = DigitalTiming::new(24.0, &s(&[("frame_rate", 60.0), ("keyframe_interval", 0.0)]));
     assert_eq!(fast.capture_fps, 24.0);
@@ -256,7 +256,7 @@ fn datamosh_checkpoints_spare_the_re_run() {
 
 #[test]
 fn lost_data_smears_until_the_next_keyframe() {
-    let clean = settings("early_web", &[("keyframe_interval", 0.5), ("frame_rate", 30.0), ("fixed_bitrate", 0.0)]);
+    let clean = settings("early_web", &[("keyframe_interval", 0.5), ("frame_rate", 30.0), ("bitrate_limit", 0.0)]);
     let mut lossy = clean.clone();
     lossy.set("data_loss", 0.8);
     let a = played(&clean, 31, None, None);
@@ -300,6 +300,67 @@ fn datamosh_drags_the_old_scene_across_a_cut() {
     let old_scene = frame(20, None);
     assert!(mean_difference(&a[20], &new_scene) < mean_difference(&a[20], &old_scene));
     assert!(mean_difference(&b[20], &old_scene) < mean_difference(&b[20], &new_scene));
+}
+
+/// A cut gets a keyframe wherever it falls, so Datamosh works on cuts between
+/// the timed ones too — and a frame jumped to past one is the frame played to.
+#[test]
+fn datamosh_catches_a_cut_between_timed_keyframes() {
+    let cut = Some(20); // timed keys at 0, 15, 30
+    let normal = settings("datamosh", &[("datamosh", 0.0), ("keyframe_interval", 0.5)]);
+    let moshed = settings("datamosh", &[("datamosh", 1.0), ("keyframe_interval", 0.5)]);
+    let a = played(&normal, 40, cut, None);
+    let b = played(&moshed, 40, cut, None);
+    let new_scene = frame(24, cut);
+    let old_scene = frame(24, None);
+    assert!(mean_difference(&a[24], &new_scene) < mean_difference(&a[24], &old_scene));
+    assert!(mean_difference(&b[24], &old_scene) < mean_difference(&b[24], &new_scene));
+    for n in [20i64, 21, 27, 33, 39] {
+        assert!(render(&mut DigitalVideoRenderer::new(), n, &moshed, 30.0, cut, None) == b[n as usize], "moshed, frame {n}");
+        assert!(render(&mut DigitalVideoRenderer::new(), n, &normal, 30.0, cut, None) == a[n as usize], "normal, frame {n}");
+    }
+}
+
+/// Real encoders send a block's average finely however starved they are, so a
+/// coarse stream loses detail, not color. Frames coded alone (JPEG) do
+/// quantize it.
+#[test]
+fn a_starved_stream_keeps_its_colors() {
+    for quality in [0.65, 0.8] {
+        let steps = Steps::with_block(quality, 1.0, 8, true);
+        assert_eq!((steps.luma[0], steps.chroma[0]), (8.0, 8.0), "quality {quality}");
+    }
+    let coarse = Steps::with_block(0.5, 1.0, 8, true);
+    assert!(coarse.luma[0] < Steps::new(0.5, 1.0).luma[0] / 2.0);
+    // Below where real encoders stop it goes on getting coarser, so the
+    // bottom of the slider does something.
+    let steps: Vec<f32> = [0.6, 0.45, 0.3, 0.15, 0.0].iter().map(|&q| Steps::with_block(q, 1.0, 8, true).luma[0]).collect();
+    assert!(steps.windows(2).all(|p| p[1] > p[0] * 1.2), "{steps:?}");
+}
+
+/// Motion of half a pixel is followed, not rounded: the prediction is the mean
+/// of the pixels either side.
+#[test]
+fn motion_is_followed_to_half_a_pixel() {
+    let g = CodecGeometry::new(128, 96, ChromaSubsampling::HalfBoth);
+    let picture = |dx: f64, dy: f64| {
+        let mut p = CodecPicture::new(&g);
+        p.cb.data.fill(128.0);
+        p.cr.data.fill(128.0);
+        for y in 0..g.luma_h() {
+            for x in 0..g.luma_w() {
+                let (x1, y1) = (x as f64 + dx, y as f64 + dy);
+                p.y.data[y * g.luma_w() + x] = (128.0 + 60.0 * (x1 / 5.0).sin() + 40.0 * (y1 / 7.0 + x1 / 11.0).cos()) as f32;
+            }
+        }
+        p
+    };
+    let still = vec![MotionVector::default(); g.mb_count()];
+    let found = DigitalCodec::search_motion(&picture(2.5, -1.5), &picture(0.0, 0.0), &still, &g, 8.0);
+    let middle = 2 * g.mb_cols() + 3;
+    assert_eq!((found.vectors[middle].dx, found.vectors[middle].dy), (5, -3));
+    assert!(!found.whole[middle]);
+    assert!(found.whole_share < DigitalCodec::CUT_SHARE);
 }
 
 // MARK: - fitting into the chain
@@ -634,7 +695,7 @@ fn codec_is_fast_enough_for_playback() {
         let mut px: Vec<u8> = (0..1280 * 720 * 4).map(|i: usize| ((i * 31 + i / 5000) & 255) as u8).collect();
         let t0 = Instant::now();
         for n in 0..20 {
-            r.process(n, &mut px, 1280, 720, 1280 * 4, (width, height), 30.0, &st, None, None);
+            r.process(n, &mut px, 1280, 720, 1280 * 4, (width, height), 30.0, &st, None, None, None);
         }
         t0.elapsed().as_secs_f64() / 20.0 * 1000.0
     };

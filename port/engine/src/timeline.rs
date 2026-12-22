@@ -201,8 +201,8 @@ impl Evaluator {
             .collect()
     }
 
-    /// Digital video knobs at `t`: sliders interpolate, choices hold until
-    /// the next key, and the structure controls (frame rate, keyframe
+    /// Digital video knobs at `t`: sliders interpolate, choices and the
+    /// pattern hold until the next key, and the structure controls (frame rate, keyframe
     /// interval, color layout…) are left out: they hold for a whole render.
     pub fn digital(&self, t: f64) -> Map<String, Value> {
         let (a, b, u) = self.segment(t);
@@ -210,9 +210,9 @@ impl Evaluator {
             .iter()
             .filter(|(id, _)| !ntscrt_codec::STRUCTURE_IDS.contains(&id.as_str()))
             .map(|(id, va)| {
-                let choice = ntscrt_codec::DigitalParam::by_id(id).is_some_and(|p| p.is_choice());
+                let discrete = ntscrt_codec::DigitalParam::by_id(id).is_some_and(|p| p.is_discrete());
                 let v = match (va.as_f64(), b.digital.get(id).and_then(Value::as_f64)) {
-                    (Some(x), Some(y)) if u != 0.0 && !choice => Value::from(x + (y - x) * u),
+                    (Some(x), Some(y)) if u != 0.0 && !discrete => Value::from(x + (y - x) * u),
                     _ => va.clone(),
                 };
                 (id.clone(), v)

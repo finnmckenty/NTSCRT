@@ -122,6 +122,7 @@ fn downscale() -> Value {
 fn digital() -> Value {
     let controls: Vec<Value> = DigitalParam::all()
         .iter()
+        .filter(|p| !p.is_retired())
         .map(|p| {
             let mut c = Map::new();
             c.insert("id".into(), Value::from(p.id));
@@ -147,6 +148,10 @@ fn digital() -> Value {
                 DigitalParamKind::Choice(options) => {
                     c.insert("kind".into(), Value::from("choice"));
                     c.insert("options".into(), json!(options));
+                }
+                DigitalParamKind::Seed => {
+                    c.insert("kind".into(), Value::from("seed"));
+                    c.insert("note".into(), Value::from("A whole number (1, 2, 3…) that picks which accidents happen, not an amount."));
                 }
             }
             Value::Object(c)

@@ -233,6 +233,7 @@ impl Look {
                 source_fps: self.timeline_fps.unwrap_or(30).max(1) as f64,
                 capture: crate::DigitalFrame::capture_size(source, downscale.map(|d| (d.width, d.picture_height()))),
                 history: None,
+                source: None,
             }),
         })
     }

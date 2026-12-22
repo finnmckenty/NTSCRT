@@ -76,11 +76,13 @@ fn new_controls_start_neutral() {
         assert_eq!(fs.block_size(), 8, "{}", f.id);
         assert_eq!(fs.sensor(), SensorKind::ThreeChips, "{}", f.id);
         assert!(DigitalFormat::matching(&fs.values, f.width).is_some(), "{}", f.id);
+        // (The two streaming formats are the ones short of bits.)
+        assert_eq!(fs.bits_per_pixel() > 0.0, ["video_call", "early_web"].contains(&f.id), "{}", f.id);
     }
-    // Video 1 has neither blocks to resize nor bits to count.
-    let v1 = clean(&[("codec", 1.0), ("block_size", 2.0), ("bitrate_limit", 0.8)]);
+    // Video 1 has no blocks to resize, and its own range of bits.
+    let v1 = clean(&[("codec", 1.0), ("block_size", 2.0), ("bitrate_limit", 1.0)]);
     assert_eq!(v1.block_size(), 8);
-    assert_eq!(v1.bits_per_pixel(), 0.0);
+    assert!((v1.bits_per_pixel() - 0.06).abs() < 1e-9);
 }
 
 #[test]
@@ -98,6 +100,7 @@ fn the_stage_starts_as_a_minidv_camcorder() {
         match p.kind {
             DigitalParamKind::Slider { min, max, .. } => assert!((min..=max).contains(&v), "{}", p.id),
             DigitalParamKind::Choice(names) => assert!((0..names.len()).contains(&(v as usize)), "{}", p.id),
+            DigitalParamKind::Seed => assert_eq!(v, 1.0, "{}", p.id),
         }
     }
     assert_eq!(DigitalParam::default_values()["sensor"], 0.0);
@@ -244,11 +247,11 @@ fn dv_tracks_lie_over_five_rectangles_and_tape_reads_clean_now_and_then() {
     assert_eq!(columns.len(), 5);
     assert_eq!(lost.iter().filter(|&&l| l).count(), 5 * 27);
     for pattern in [LossPattern::DvTape, LossPattern::CloggedHead] {
-        assert!(DigitalCodec::lost_blocks(1.0, 48, &g, pattern).is_none(), "a clean read");
-        assert!(DigitalCodec::lost_blocks(1.0, 5, &g, pattern).is_some());
+        assert!(DigitalCodec::lost_blocks(1.0, 48, &g, pattern, 1).is_none(), "a clean read");
+        assert!(DigitalCodec::lost_blocks(1.0, 5, &g, pattern, 1).is_some());
     }
     // A clogged head only ever touches every other band.
-    let mask = DigitalCodec::lost_blocks(1.0, 7, &g, LossPattern::CloggedHead).unwrap();
+    let mask = DigitalCodec::lost_blocks(1.0, 7, &g, LossPattern::CloggedHead, 1).unwrap();
     for i in 0..g.mb_count() {
         if mask[i] {
             assert_eq!((i / g.mb_cols()) / 3 % 2, 1);
@@ -281,16 +284,16 @@ fn concealment_fills_lost_blocks() {
 #[test]
 fn bit_errors_and_added_motion_come_and_go_with_their_controls() {
     let g = CodecGeometry::new(320, 240, ChromaSubsampling::HalfBoth);
-    assert!(DigitalCodec::bit_errors(0.0, 3, &g).is_empty());
-    assert!(!DigitalCodec::bit_errors(1.0, 3, &g).is_empty());
-    assert_eq!(DigitalCodec::bit_errors(1.0, 3, &g), DigitalCodec::bit_errors(1.0, 3, &g));
+    assert!(DigitalCodec::bit_errors(0.0, 3, &g, 1).is_empty());
+    assert!(!DigitalCodec::bit_errors(1.0, 3, &g, 1).is_empty());
+    assert_eq!(DigitalCodec::bit_errors(1.0, 3, &g, 1), DigitalCodec::bit_errors(1.0, 3, &g, 1));
     assert!(DigitalCodec::added_motion(0, 1.0, 5, &g).is_none());
     assert!(DigitalCodec::added_motion(1, 0.0, 5, &g).is_none());
     let pan = DigitalCodec::added_motion(1, 1.0, 5, &g).unwrap();
-    assert!(pan.iter().all(|v| v.dx == -8 && v.dy == 0), "width / 40 a frame");
+    assert!(pan.iter().all(|v| v.dx == -16 && v.dy == 0), "width / 40 a frame, in half pixels");
     // A slow speed moves on some frames and not others, and averages out.
     let total: i32 = (1..=40).map(|k| DigitalCodec::added_motion(1, 0.1, k, &g).map_or(0, |v| v[0].dx)).sum();
-    assert_eq!(total, -32);
+    assert_eq!(total, -64);
 }
 
 #[test]
@@ -303,7 +306,7 @@ fn added_motion_melts_a_still_until_the_next_keyframe() {
         (0..32)
             .map(|n| {
                 let mut px = still.clone();
-                r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, CAPTURE, 30.0, settings, None, None);
+                r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, CAPTURE, 30.0, settings, None, None, None);
                 px
             })
             .collect()
@@ -358,7 +361,7 @@ fn block_size_scales_the_whole_structure() {
             }
         }
         let mut out = CodecPicture::new(&g);
-        DigitalCodec::code_intra(&src, &mut out, &Steps::with_block(0.05, 1.0, n));
+        DigitalCodec::code_intra(&src, &mut out, &Steps::with_block(0.05, 1.0, n, false));
         let (mut on_edge, mut edges, mut inside, mut insides) = (0f32, 0, 0f32, 0);
         for y in 0..g.luma_h() {
             for x in 1..g.luma_w() {
@@ -384,17 +387,17 @@ fn fitting_finds_the_finest_quantizer_within_the_budget() {
     let src = DigitalVideoRenderer::capture(&shrunk(&frame(3, None)), &g, &clean(&[]), 0);
     let coefs = DigitalCodec::coefficients(&src, None, &g);
     let start = Steps::new(0.9, 1.0);
-    let full = DigitalCodec::bits(&coefs, &start, true);
-    let (easy, easy_bits) = DigitalCodec::fit(&coefs, start.clone(), true, full as f64 * 1.5);
+    let full = DigitalCodec::bits(&coefs, &start, true, None);
+    let (easy, easy_bits) = DigitalCodec::fit(&coefs, start.clone(), true, None, full as f64 * 1.5);
     assert_eq!((easy.scale, easy_bits), (start.scale, full));
-    let (half, half_bits) = DigitalCodec::fit(&coefs, start.clone(), true, full as f64 / 2.0);
+    let (half, half_bits) = DigitalCodec::fit(&coefs, start.clone(), true, None, full as f64 / 2.0);
     assert!(half.scale > start.scale && half_bits <= full / 2 && half_bits > full / 3);
-    let (none, _) = DigitalCodec::fit(&coefs, start, true, 10.0);
+    let (none, _) = DigitalCodec::fit(&coefs, start, true, None, 10.0);
     assert_eq!(none.scale, DigitalCodec::COARSEST_SCALE);
     // A difference of nothing costs nothing; a finer quantizer costs more.
     let nothing = DigitalCodec::coefficients(&src, Some(&src), &g);
-    assert_eq!(DigitalCodec::bits(&nothing, &Steps::new(0.9, 1.0), false), 0);
-    assert!(DigitalCodec::bits(&coefs, &Steps::from_scale(0.5, 8), true) > DigitalCodec::bits(&coefs, &Steps::from_scale(2.0, 8), true));
+    assert_eq!(DigitalCodec::bits(&nothing, &Steps::new(0.9, 1.0), false, None), 0);
+    assert!(DigitalCodec::bits(&coefs, &Steps::from_scale(0.5, 8, false), true, None) > DigitalCodec::bits(&coefs, &Steps::from_scale(2.0, 8, false), true, None));
 }
 
 #[test]
@@ -487,6 +490,7 @@ fn tiny_pictures_survive_every_block_size() {
                     ("data_loss", 0.8), ("loss_pattern", 2.0), ("bit_errors", 1.0), ("mosh_motion", 3.0), ("mosh_speed", 1.0),
                     ("deblocking", 1.0), ("concealment", 3.0), ("generations", 2.0), ("bitrate_limit", 0.7), ("rate_buffer", 0.1),
                     ("datamosh", 0.5), ("fields", 3.0), ("smear", 0.5), ("ccd_response", 1.0),
+                    ("repeat_motion", 0.1), ("exposure_lag", 1.0), ("white_balance_lag", 1.0), ("pattern", 2.0),
                 ]);
                 let mut r = DigitalVideoRenderer::new();
                 for n in 0..10 {
@@ -495,7 +499,7 @@ fn tiny_pictures_survive_every_block_size() {
                         body(&frame(i, None), SIZE.0, SIZE.1, SIZE.0 * 4);
                         true
                     };
-                    r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, (w, h), 30.0, &st, None, Some(&mut visitor));
+                    r.process(n, &mut px, SIZE.0, SIZE.1, SIZE.0 * 4, (w, h), 30.0, &st, None, Some(&mut visitor), None);
                 }
             }
         }

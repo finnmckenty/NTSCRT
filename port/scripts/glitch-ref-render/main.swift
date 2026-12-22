@@ -36,7 +36,14 @@ var t = 0.0
 while t < time { t = min(time, t + 1.0 / 30.0); sim.advance(to: t, settings: settings) }
 let stage = try! GlitchStage(device: device)
 let cb = queue.makeCommandBuffer()!
-stage.encode(into: cb, input: input, output: output, plan: sim.plan())
+let plan = sim.plan()
+stage.encode(into: cb, input: input, output: output, plan: plan)
+// Use both fields, as GlitchRenderer.render draws it.
+if settings.vcr && settings.flag("both_fields") {
+    let other = device.makeTexture(descriptor: d)!
+    stage.encode(into: cb, input: input, output: other, plan: sim.plan(back: 1))
+    stage.weave(into: cb, field: other, output: output, rows: UInt32((plan.signalField + 1) & 1))
+}
 cb.commit(); cb.waitUntilCompleted()
 output.getBytes(&px, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
 let outCtx = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,

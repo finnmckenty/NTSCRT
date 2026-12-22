@@ -54,9 +54,9 @@ pub use codec::{
 };
 pub use params::{
     ChromaSubsampling, DigitalCodecKind, DigitalFormat, DigitalGroup, DigitalParam, DigitalParamKind, DigitalSettings,
-    FieldMode, SensorKind, STRUCTURE_IDS,
+    FieldMode, SensorKind, RETIRED, STRUCTURE_IDS,
 };
-pub use renderer::{CcdResponse, DigitalHistory, DigitalTiming, DigitalVideoRenderer, FrameVisitor};
+pub use renderer::{CcdResponse, DigitalHistory, DigitalTiming, DigitalVideoRenderer, FrameVisitor, Light, Reaction, ReactionLoop};
 pub use video1::{Video1Codec, Video1Mode, V3};
 
 #[cfg(test)]

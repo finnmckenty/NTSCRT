@@ -200,12 +200,16 @@ impl LookSettings {
         let Some(values) = raw.as_object() else { return Err(CliError::usage("Digital video \"values\" is an object of control: value.")) };
         for (key, raw) in values {
             let Some(p) = DigitalParam::by_id(key) else {
-                let ids: Vec<&str> = DigitalParam::all().iter().map(|p| p.id).collect();
+                let ids: Vec<&str> = DigitalParam::all().iter().filter(|p| !p.is_retired()).map(|p| p.id).collect();
                 return Err(CliError::usage(format!("No Digital video control \"{key}\". Controls: {}.", ids.join(", "))));
             };
             let value = match p.kind {
                 DigitalParamKind::Choice(options) => choice_index(raw, options, &format!("digital {key}"))?,
                 DigitalParamKind::Slider { min, max, .. } => self.clamped(raw, min, max, &format!("digital {key}"))?,
+                DigitalParamKind::Seed => match number(raw) {
+                    Some(n) if n >= 1.0 => n.round(),
+                    _ => return Err(CliError::usage(format!("digital {key} is a whole number, 1 or more."))),
+                },
             };
             app.digital_values.insert(key.clone(), value);
             app.auto_key();

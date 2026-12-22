@@ -223,7 +223,14 @@ impl Renderer {
         }
         self.last_settings = Some(settings.clone());
         self.last_time = Some(time);
-        self.sim.as_ref().expect("sim").plan()
+        let sim = self.sim.as_ref().expect("sim");
+        let mut plan = sim.plan();
+        // Both fields: the one before, from the other head, on the rows
+        // between this one's.
+        if settings.vcr() && settings.flag("both_fields") {
+            plan.before = Some(Box::new(sim.plan_back(1)));
+        }
+        plan
     }
 
     /// While a background re-run works: the knobs applied to the state the
@@ -341,8 +348,11 @@ pub struct Gpu {
     gate: wgpu::ComputePipeline,
     chroma: wgpu::ComputePipeline,
     compose: wgpu::ComputePipeline,
+    weave: wgpu::ComputePipeline,
     vcr: VcrGpu,
     vcr_output: std::sync::Mutex<Option<wgpu::Texture>>,
+    /// The field before, while a frame holds both.
+    other_field: std::sync::Mutex<Option<wgpu::Texture>>,
 }
 
 impl Gpu {
@@ -398,11 +408,71 @@ impl Gpu {
                 cache: None,
             })
         };
-        Self { gate: pipe("glitch_gate"), chroma: pipe("glitch_chroma"), compose: pipe("glitch_compose"), layout, vcr: VcrGpu::new(device), vcr_output: Default::default() }
+        // (Its own bindings: the two pictures and which rows.)
+        let weave = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("glitch_weave"),
+            layout: None,
+            module: &module,
+            entry_point: Some("glitch_weave"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            gate: pipe("glitch_gate"),
+            chroma: pipe("glitch_chroma"),
+            compose: pipe("glitch_compose"),
+            weave,
+            layout,
+            vcr: VcrGpu::new(device),
+            vcr_output: Default::default(),
+            other_field: Default::default(),
+        }
     }
 
-    /// Draw the field `plan` describes from `input` into `output` (same size).
+    /// Draw the frame `plan` describes from `input` into `output` (same
+    /// size): its field — and with Use both fields the field before it, on
+    /// the rows of the other parity, as an interlaced picture holds them.
     pub fn encode(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, input: &wgpu::Texture, output: &wgpu::Texture, plan: &FieldPlan) {
+        self.encode_field(device, queue, enc, input, output, plan);
+        let mut slot = self.other_field.lock().expect("other field");
+        let Some(before) = &plan.before else {
+            *slot = None;
+            return;
+        };
+        if slot.as_ref().map(|t| (t.width(), t.height())) != Some((output.width(), output.height())) {
+            *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("other field"),
+                size: wgpu::Extent3d { width: output.width(), height: output.height(), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }));
+        }
+        let other = slot.as_ref().expect("other field").clone();
+        self.encode_field(device, queue, enc, input, &other, before);
+        let rows: [u32; 4] = [((plan.signal_field + 1) & 1) as u32, 0, 0, 0];
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&ubuf, 0, bytemuck::cast_slice(&rows));
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glitch weave"),
+            layout: &self.weave.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&other.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&output.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 7, resource: ubuf.as_entire_binding() },
+            ],
+        });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glitch weave"), timestamp_writes: None });
+        pass.set_pipeline(&self.weave);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(output.width().div_ceil(8), output.height().div_ceil(8), 1);
+    }
+
+    /// One field.
+    fn encode_field(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, input: &wgpu::Texture, output: &wgpu::Texture, plan: &FieldPlan) {
         let raster = plan.raster;
         let rows = &plan.rows;
         if rows.len() != input.height() as usize || rows.is_empty() {

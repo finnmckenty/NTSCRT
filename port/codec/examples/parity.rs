@@ -81,6 +81,19 @@ fn pattern_pixel(name: &str, x: i64, y: i64, n: i64, w: i64, h: i64, cut: Option
                 b = 190;
             }
         }
+        "drift" => {
+            let tri = |a: i64, p: i64| ((a + 60 * p) % (2 * p) - p).abs();
+            let px = 2 * x + 3 * n;
+            if scene == 0 {
+                r = 50 + tri(px, 26) * 6 + tex(x / 24, y / 24) % 8;
+                g = 60 + tri(px + 2 * y - n, 34) * 4;
+                b = 40 + tri(2 * y - n, 30) * 5;
+            } else {
+                r = 150 + tri(px + 4 * y, 40) * 2;
+                g = 90 + tri(px, 50);
+                b = 20 + tri(2 * y - n, 22) * 3;
+            }
+        }
         _ => panic!("pattern {name}"),
     }
     (r.clamp(0, 255), g.clamp(0, 255), b.clamp(0, 255))
@@ -210,6 +223,21 @@ fn history(name: Option<&str>, base: &DigitalSettings) -> Option<DigitalHistory>
             s.set("generations", if n > 34 { 2.0 } else { 0.0 });
             s
         })),
+        Some("repeat") => Some(DigitalHistory::new(17, move |n| {
+            // Repeat motion switched on for a while, twice.
+            let mut s = b.clone();
+            s.set("repeat_motion", if (8..22).contains(&n) || n >= 34 { 0.35 } else { 0.0 });
+            s.set("repeat_burn", if n > 34 { 0.9 } else { 0.3 });
+            s.set("pattern", if n >= 34 { 6.0 } else { 1.0 });
+            s
+        })),
+        Some("lag") => Some(DigitalHistory::new(19, move |n| {
+            // The camera's lags keyframed.
+            let mut s = b.clone();
+            s.set("exposure_lag", if n > 20 { (0.02 * n as f64).min(1.0) } else { 0.0 });
+            s.set("white_balance_lag", if n > 40 { 0.7 } else { 0.0 });
+            s
+        })),
         Some(other) => panic!("history {other}"),
     }
 }
@@ -238,7 +266,7 @@ fn run(c: &Case) -> Vec<Vec<u8>> {
                 }
                 let mut px = pattern_rgba(&c.pattern, if c.still { 0 } else { n }, w, h, c.cut);
                 let earlier: Option<&mut ntscrt_codec::FrameVisitor> = if c.still { None } else { Some(&mut visitor) };
-                renderer.process(n, &mut px, w, h, w * 4, c.cap, c.fps, &c.settings, hist.as_ref(), earlier);
+                renderer.process(n, &mut px, w, h, w * 4, c.cap, c.fps, &c.settings, hist.as_ref(), earlier, None);
                 outs.push(px);
             }
             outs

@@ -16,6 +16,9 @@ pub struct DeckParams {
     pub dirt: f32,
     pub buildup: f32,
     pub mismatch: f32,
+    /// The format the deck plays (its heads' speed over the tape, their
+    /// gaps, where the color sits).
+    pub format: TapeFormat,
 }
 
 impl DeckParams {
@@ -31,6 +34,7 @@ impl DeckParams {
             dirt: u("head_dirt").powf(0.88),
             buildup: u("dirt_buildup"),
             mismatch: u("head_mismatch"),
+            format: TapeFormat::new(s),
         }
     }
 
@@ -61,7 +65,7 @@ impl DeckParams {
     /// sweep of track `field` (`along` mm) on cassette `seed`.
     pub fn wear_spacing_at(&self, h: usize, field: i64, along: f64, seed: u32) -> f32 {
         let w = self.wear_spacing(h);
-        if w > 0.0 { w * Self::contact(field, along, seed) } else { 0.0 }
+        if w > 0.0 { w * Self::contact(field, along, seed, self.format.track_length()) } else { 0.0 }
     }
     /// How far a worn tip stands off the tape at one moment, against its
     /// average (1). A tip that no longer dents the tape rides on whatever
@@ -73,8 +77,8 @@ impl DeckParams {
     /// the cassette's seed and the time, so any moment plays the same again.
     /// How fast and how far it moves is a choice, not a measurement. Mac:
     /// DeckParams.contact.
-    pub fn contact(field: i64, along: f64, seed: u32) -> f32 {
-        let x = (along / TapeGeometry::track_length()).clamp(0.0, 1.0);
+    pub fn contact(field: i64, along: f64, seed: u32, length: f64) -> f32 {
+        let x = (along / length).clamp(0.0, 1.0);
         let t = field as f64 + x; // time, in fields
         // Smooth noise (−1…1) over a place along the sweep and the time.
         let noise = |k: u32, a: f64, per: f64| -> f32 {
@@ -92,9 +96,12 @@ impl DeckParams {
     pub fn efficiency(&self, h: usize) -> f32 {
         10f32.powf(-(self.head_wear(h) * Self::WEAR_LOSS_DB + if h == 1 { self.mismatch * 3.0 } else { 0.0 }) / 20.0)
     }
-    /// Gap length, µm: 0.3 new, eroding longer with wear.
+    /// Gap length, µm: 0.3 new (VHS), eroding longer with wear.
     pub fn gap(&self, h: usize) -> f32 {
-        0.3 + Self::WEAR_GAP_UM * self.head_wear(h)
+        self.new_gap() + Self::WEAR_GAP_UM * self.format.system.fineness_scale() as f32 * self.head_wear(h)
+    }
+    fn new_gap(&self) -> f32 {
+        0.3 * self.format.system.gap_scale()
     }
     /// How much the deck's color path raises the color-under so tape wear
     /// and head wear don't fade the color: it undoes exactly what they take
@@ -104,10 +111,9 @@ impl DeckParams {
     /// mismatched pair's extra wear on head 1 isn't undone. Mac:
     /// DeckParams.colorBoost.
     pub fn color_boost(&self, h: usize, tape: &TapeParams) -> f32 {
-        use super::vcr::{channel_gain, color_under_mhz};
-        let mhz = color_under_mhz();
-        let rough = channel_gain(mhz, (0.1 * tape.wear) as f64, 0.3);
-        let new = channel_gain(mhz, 0.0, 0.3);
+        let (mhz, g) = (self.format.system.color_under_mhz(), self.new_gap() as f64);
+        let rough = self.format.channel_gain(mhz, (0.1 * tape.wear) as f64, g);
+        let new = self.format.channel_gain(mhz, 0.0, g);
         let lost = tape.remanence() * (rough / new) as f32;
         self.color_noise(h) / lost.max(1e-3)
     }
@@ -117,11 +123,14 @@ impl DeckParams {
     /// noisier. (The tape's share is raised against the same head noise, as
     /// if the tape were new.) Mac: DeckParams.colorNoise.
     pub fn color_noise(&self, h: usize) -> f32 {
-        use super::vcr::{channel_gain, color_under_mhz};
         let w = self.head_wear(h).min(self.wear);
-        let mhz = color_under_mhz();
-        let worn = channel_gain(mhz, (Self::WEAR_SPACING_UM * w) as f64, (0.3 + Self::WEAR_GAP_UM * w) as f64);
-        let new = channel_gain(mhz, 0.0, 0.3);
+        let mhz = self.format.system.color_under_mhz();
+        let worn = self.format.channel_gain(
+            mhz,
+            (Self::WEAR_SPACING_UM * w) as f64,
+            (self.new_gap() + Self::WEAR_GAP_UM * self.format.system.fineness_scale() as f32 * w) as f64,
+        );
+        let new = self.format.channel_gain(mhz, 0.0, self.new_gap() as f64);
         1.0 / (10f32.powf(-w * Self::WEAR_LOSS_DB / 20.0) * (worn / new) as f32).max(1e-3)
     }
     /// Dirt baked onto each head (µm of spacing), there until cleaned.
@@ -247,7 +256,7 @@ impl DeckSimulator {
         let n = 12;
         let (mut shed, mut film) = (0.0f32, 0.0f32);
         for i in 0..n {
-            let along = (i as f64 + 0.5) / n as f64 * TapeGeometry::track_length();
+            let along = (i as f64 + 0.5) / n as f64 * self.format.track_length();
             let p = tape_at(TapeGeometry::point(f, along, 0.0, self.format), &self.tape, false);
             shed += p.shed;
             film += p.film;

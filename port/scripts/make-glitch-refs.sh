@@ -32,6 +32,9 @@ heads 2.7 vcr=1 tape_speed=2 head_wear=0.8 head_dirt=0.7 dirt_buildup=0.6 head_m
 sticky 2.4 vcr=1 tape_sticky=0.9 back_tension=-1 transport_flutter=0.9 tape_mold=0.4
 rainbow 3.3 vcr=1 rainbow_noise=1 rainbow_intensity=0.8 rainbow_color=0.7 tape_speed=1
 rainbow-start 0.4 vcr=1 rainbow_noise=1
+svhs 2.0 vcr=1 tape_format=1 tape_speed=2 tape_creases=0.6 tape_wear=0.4 head_switch=2 back_tension=0.5
+betamax 2.0 vcr=1 tape_format=2 tape_speed=1 tape_mold=0.5 tape_dropouts=0.5 tracking_offset=0.3 tape_generation=1
+hi8 2.0 vcr=1 tape_format=3 tape_speed=2 tape_creases=0.7 tape_edge_damage=0.4 head_wear=0.5 head_switch=3 tape_generation=2
 rf 3.3 rf=1 signal_strength=0.8 hum=0.1
 rf-offset 3.3 rf=1 rf_offset=0.6 rf_crawl=0.5 signal_strength=0.85
 rf-lost 3.3 rf=1 rf_offset=1
@@ -55,6 +58,14 @@ vcr-heads 1.3 vcr=1 head_wear=0.8 head_dirt=0.5 tape_dropouts=0.5 tape_scratches
 vcr-sticky 1.3 vcr=1 tape_speed=1 tape_sticky=0.9 back_tension=-1 transport_flutter=0.7 tape_dropouts=1 dropout_compensation=0
 vcr-rainbow 1.3 vcr=1 rainbow_noise=1 rainbow_intensity=0.1
 vcr-rainbow-full 4.1 vcr=1 rainbow_noise=1 rainbow_intensity=1 rainbow_color=0.8 tape_speed=2
+vcr-sharp 1.3 vcr=1 deck_sharpness=1 tape_wear=0.3
+vcr-sharp-half 1.3 vcr=1 deck_sharpness=0.4 tape_dropouts=0.5 deck_noise_reduction=0
+vcr-soft 1.3 vcr=1 deck_sharpness=-1 deck_noise_reduction=0.9 tape_wear=0.5
+vcr-skew 1.3 vcr=1 back_tension=1 head_switch=6 tape_creases=0.9
+vcr-fields 1.3 vcr=1 both_fields=1 head_mismatch=0.8 tape_wear=0.5 transport_flutter=0.5
+vcr-svhs 1.3 vcr=1 tape_format=1 tape_wear=0.3 tape_dropouts=0.4 tape_scratches=0.4
+vcr-betamax 1.3 vcr=1 tape_format=2 tape_speed=2 tape_wear=0.5 tape_creases=0.6 deck_sharpness=0.5
+vcr-hi8 1.3 vcr=1 tape_format=3 tape_speed=1 tape_generation=1 tape_wear=0.4 tape_dropouts=0.5 head_wear=0.4 both_fields=1
 rf-plain 1.3 rf=1
 rf-typical 1.3 rf=1 signal_strength=0.82 ghost_level=0.14 ghost_delay=0.4 hum=0.04 rf_crawl=0.25 rf_color=1.75 rf_smear=0.5 rf_soft=0.2
 rf-rough 1.3 rf=1 signal_strength=0.72 ghost_level=0.24 ghost_delay=0.5 hum=0.1 rf_crawl=0.55 rf_color=2.65 rf_smear=0.75 rf_soft=0.35 rf_offset=0.3

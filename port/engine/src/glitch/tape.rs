@@ -46,10 +46,153 @@ impl TapeGeometry {
     /// The tape point `along` mm up the track of field `field`, offset
     /// `across` mm sideways (toward the top edge).
     pub fn point(field: i64, along: f64, across: f64, format: TapeFormat) -> TapePosition {
-        let a = Self::angle();
+        let a = format.angle();
         let x = Self::track_origin(field, format) + along * a.cos() - across * a.sin();
-        let y = Self::TRACK_START + along * a.sin() + across * a.cos();
+        let y = format.track_start() + along * a.sin() + across * a.cos();
         TapePosition::new(x, y)
+    }
+}
+
+/// The tape format: VHS and the three others the deck can be. All four are
+/// the same kind of machine — two heads on a spinning drum writing one
+/// slanted track a field, brightness as FM, color moved down under it — and
+/// differ in the numbers: how wide the tape and its tracks are, how fast the
+/// heads cross it, where the FM carrier sits and how far it swings, where
+/// the color goes. Where the numbers come from, and what is left as VHS in
+/// all four: the Mac's TapeSystem (Tape.swift). The control is hidden
+/// (params::HIDDEN); a look or the command line can still set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapeSystem {
+    Vhs = 0,
+    Svhs,
+    Betamax,
+    Hi8,
+}
+
+impl TapeSystem {
+    pub const ALL: [TapeSystem; 4] = [TapeSystem::Vhs, TapeSystem::Svhs, TapeSystem::Betamax, TapeSystem::Hi8];
+    pub const NAMES: [&'static str; 4] = ["VHS", "S-VHS", "Betamax", "Hi8"];
+
+    /// Tape width, mm.
+    pub fn tape_width(self) -> f64 {
+        if self == TapeSystem::Hi8 { 8.0 } else { 12.65 }
+    }
+    /// Head-to-tape speed, m/s: the drum's rim less the tape's own motion.
+    pub fn writing_speed(self) -> f64 {
+        [5.8, 5.8, 6.97, 3.75][self as usize]
+    }
+    /// The track's angle to the tape's length, tape moving, degrees.
+    pub fn track_angle(self) -> f64 {
+        [5.97, 5.97, 5.03, 4.9][self as usize]
+    }
+    /// Height above the bottom edge where a track starts, mm (8 mm keeps its
+    /// PCM sound in the tracks' first stretch, below the picture).
+    pub fn track_start(self) -> f64 {
+        [1.0, 1.0, 1.0, 2.0][self as usize]
+    }
+    /// Tape speed at the format's standard speed, mm/s; the slower speeds
+    /// are a half and a third of it.
+    pub fn tape_speed(self) -> f64 {
+        [33.35, 33.35, 40.0, 14.345][self as usize]
+    }
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+    /// The format's own names for its speeds (Hi8 has two).
+    pub fn speed_names(self) -> &'static [&'static str] {
+        match self {
+            TapeSystem::Vhs | TapeSystem::Svhs => &["SP", "LP", "EP"],
+            TapeSystem::Betamax => &["βI", "βII", "βIII"],
+            TapeSystem::Hi8 => &["SP", "LP"],
+        }
+    }
+    /// The video heads' width at each speed, mm. VHS: full-width SP heads,
+    /// and a four-head deck's narrow pair for LP and EP. (Hi8 has two
+    /// speeds.)
+    pub fn head_widths(self) -> &'static [f64] {
+        match self {
+            TapeSystem::Vhs | TapeSystem::Svhs => &[0.058, 0.026, 0.026],
+            TapeSystem::Betamax => &[0.0585, 0.029, 0.029],
+            TapeSystem::Hi8 => &[0.0205, 0.015],
+        }
+    }
+    /// The track width a carrier of 1 is read off, µm (the standard speed's
+    /// full track).
+    pub fn reference_width_um(self) -> f64 {
+        [58.0, 58.0, 58.5, 20.5][self as usize]
+    }
+    /// The noise a head picks up at each speed, against the standard
+    /// speed's (see `TapeFormat::noise_scale`).
+    fn noise_scales(self) -> &'static [f64] {
+        match self {
+            TapeSystem::Vhs | TapeSystem::Svhs => &[1.0, 0.53, 0.445],
+            TapeSystem::Betamax => &[1.0, 0.59, 0.445],
+            TapeSystem::Hi8 => &[1.0, 0.59],
+        }
+    }
+    /// The angle between the two heads' gaps, degrees.
+    pub fn azimuth(self) -> f64 {
+        [12.0, 12.0, 14.0, 20.0][self as usize]
+    }
+    /// Luminance FM: the carrier at the sync tip, and how far it rises to
+    /// peak white (MHz).
+    pub fn sync_tip_mhz(self) -> f64 {
+        [3.4, 5.4, 3.6, 5.7][self as usize]
+    }
+    pub fn deviation_mhz(self) -> f64 {
+        [1.0, 1.6, 1.2, 2.0][self as usize]
+    }
+    /// The carrier mid-picture, for azimuth loss.
+    pub fn fm_mid_mhz(self) -> f64 {
+        [4.0, 6.36, 4.32, 6.9][self as usize]
+    }
+    /// What the deck's FM band-pass lets through (MHz): from above the
+    /// color-under to past the upper sideband.
+    pub fn fm_band_mhz(self) -> (f64, f64) {
+        [(1.3, 6.6), (1.5, 10.5), (1.4, 7.4), (1.6, 12.0)][self as usize]
+    }
+    /// What the demodulator can give (MHz): its limits either side.
+    pub fn fm_limits_mhz(self) -> (f64, f64) {
+        if self == TapeSystem::Vhs {
+            (1.0, 7.5)
+        } else {
+            (self.sync_tip_mhz() - 2.4 * self.deviation_mhz(), (self.sync_tip_mhz() + 4.1 * self.deviation_mhz()).min(14.0))
+        }
+    }
+    /// Color-under carrier, MHz: 40, 43¾ and 47¼ times the line rate (629,
+    /// 688 and 743 kHz).
+    pub fn color_under_mhz(self) -> f64 {
+        [40.0, 40.0, 43.75, 47.25][self as usize] / T::LINE
+    }
+    /// The demodulated picture's low-pass corner, MHz: 240 lines, 400, 250,
+    /// 400.
+    pub fn luma_mhz(self) -> f64 {
+        [2.7, 4.5, 2.8, 4.6][self as usize]
+    }
+    /// What the deck lets through to its FM modulator, MHz (a fourth-order
+    /// low-pass a tenth above the band it plays back). None for VHS, whose
+    /// model has no such filter and keeps the picture it has always given.
+    pub fn record_mhz(self) -> Option<f64> {
+        if self == TapeSystem::Vhs { None } else { Some(1.1 * self.luma_mhz()) }
+    }
+    /// How fine the format's tape and heads are, against VHS's: its shortest
+    /// recorded wavelength over VHS's 1.32 µm. Everything that holds a head
+    /// off the tape is that much smaller here, so the Tape and Deck knobs
+    /// mean the same in every format.
+    pub fn fineness_scale(self) -> f64 {
+        (self.writing_speed() / (self.sync_tip_mhz() + self.deviation_mhz())) / (5.8 / 4.4)
+    }
+    /// A new head's gap against VHS's 0.3 µm: narrower where the shortest
+    /// recorded wavelength is.
+    pub fn gap_scale(self) -> f32 {
+        [1.0, 0.8, 1.0, 0.65][self as usize]
+    }
+    /// Head and preamp noise per sample against a carrier of 1: VHS's
+    /// brought down by as much as the format's FM band is wider, so every
+    /// format has VHS's carrier-to-noise across its own band.
+    pub fn noise(self) -> f32 {
+        let (lo, hi) = self.fm_band_mhz();
+        super::vcr::NOISE * ((6.6 - 1.3) / (hi - lo)).sqrt() as f32
     }
 }
 
@@ -60,33 +203,73 @@ impl TapeGeometry {
 /// are wider than the track and overwrite part of the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TapeFormat {
-    /// 0 SP (standard play), 1 LP (long play, ½ speed), 2 EP (extended, ⅓).
+    pub system: TapeSystem,
+    /// 0 SP (standard play), 1 LP (long play, ½ speed), 2 EP (extended, ⅓)
+    /// — Betamax's βI, βII and βIII; Hi8 has the first two.
     pub speed: usize,
 }
 
 impl TapeFormat {
-    pub const SP: TapeFormat = TapeFormat { speed: 0 };
+    pub const SP: TapeFormat = TapeFormat { system: TapeSystem::Vhs, speed: 0 };
     pub const NAMES: [&'static str; 3] = ["SP", "LP", "EP"];
 
     pub fn with_speed(speed: i64) -> Self {
-        Self { speed: speed.clamp(0, 2) as usize }
+        Self::with_system(speed, TapeSystem::Vhs)
+    }
+    pub fn with_system(speed: i64, system: TapeSystem) -> Self {
+        Self { system, speed: speed.clamp(0, system.head_widths().len() as i64 - 1) as usize }
     }
     pub fn new(s: &super::GlitchSettings) -> Self {
-        Self::with_speed(s.get("tape_speed").round() as i64)
+        let system = usize::try_from(s.get("tape_format").round() as i64).ok().and_then(|i| TapeSystem::ALL.get(i).copied());
+        Self::with_system(s.get("tape_speed").round() as i64, system.unwrap_or(TapeSystem::Vhs))
+    }
+
+    // The format's geometry (see `TapeGeometry`, which is VHS's).
+    pub fn width(&self) -> f64 {
+        self.system.tape_width()
+    }
+    pub fn writing_speed(&self) -> f64 {
+        self.system.writing_speed()
+    }
+    pub fn angle(&self) -> f64 {
+        self.system.track_angle() * std::f64::consts::PI / 180.0
+    }
+    pub fn track_start(&self) -> f64 {
+        self.system.track_start()
+    }
+    /// One field's track (writing speed × field time), mm.
+    pub fn track_length(&self) -> f64 {
+        self.writing_speed() * 1000.0 / T::FIELD_RATE
+    }
+    /// Track per NTSC line, mm.
+    pub fn line_length(&self) -> f64 {
+        self.track_length() / T::LINES_PER_FIELD
+    }
+    /// Where along its track (mm) signal line `field_line` of a raster with
+    /// `lines_per_field` lines is at `u` µs. Lines are spaced by the raster's
+    /// share of the track; each runs the real length of an NTSC line.
+    pub fn along_track(&self, field_line: f64, u: f64, lines_per_field: usize) -> f64 {
+        field_line / lines_per_field as f64 * self.track_length() + u / T::LINE * self.line_length()
+    }
+
+    /// The playback amplitude of a carrier at `mhz` after spacing `d` µm and
+    /// a gap of `gap` µm in this format (`d` on VHS's scale, see
+    /// `TapeSystem::fineness_scale`).
+    pub fn channel_gain(&self, mhz: f64, d: f64, gap: f64) -> f64 {
+        super::vcr::channel_gain(mhz, d * self.system.fineness_scale(), gap, self.writing_speed())
     }
 
     /// Tape transport per field, mm.
     pub fn advance_per_field(&self) -> f64 {
-        TapeGeometry::advance_per_field() / (self.speed + 1) as f64
+        self.system.tape_speed() / T::FIELD_RATE / (self.speed + 1) as f64
     }
-    /// Neighboring tracks' spacing across the tape, mm (58, 29, 19.3 µm).
+    /// Neighboring tracks' spacing across the tape, mm (VHS: 58, 29, 19.3 µm).
     pub fn track_pitch(&self) -> f64 {
-        self.advance_per_field() * TapeGeometry::angle().sin()
+        self.advance_per_field() * self.angle().sin()
     }
-    /// The video heads' width, mm: full-width SP heads, and the narrow
-    /// heads of a four-head deck for LP and EP.
+    /// The video heads' width, mm.
     pub fn head_width(&self) -> f64 {
-        if self.speed == 0 { 0.058 } else { 0.026 }
+        self.system.head_widths()[self.speed]
     }
     /// What's left of each recorded track once the next has been written
     /// over its edge, mm.
@@ -96,14 +279,19 @@ impl TapeFormat {
     /// How far a track's lines sit along from the neighboring track's, in
     /// lines (1.5 SP, 0.75 LP, 0.5 EP).
     pub fn track_offset_lines(&self) -> f64 {
-        self.advance_per_field() * TapeGeometry::angle().cos() / TapeGeometry::line_length()
+        self.advance_per_field() * self.angle().cos() / self.line_length()
     }
     /// The noise a head picks up, against an SP head's: decks make most of
     /// a narrow track's loss back with their narrow heads (spec sheets give
     /// much the same video S/N in every speed), leaving LP about 1.5 dB and
     /// EP 2.5 dB of carrier-to-noise behind SP.
     pub fn noise_scale(&self) -> f64 {
-        [1.0, 0.53, 0.445][self.speed]
+        self.system.noise_scales()[self.speed]
+    }
+    /// Head and preamp noise per sample at this speed, a full standard-speed
+    /// track's carrier being 1.
+    pub fn head_noise(&self) -> f32 {
+        self.system.noise() * self.noise_scale() as f32
     }
 
     /// What a head `delta` track pitches off its own track's center reads
@@ -119,30 +307,28 @@ impl TapeFormat {
         for t in 0..3 {
             let k = center - 1 + t as i64;
             let o = (hi.min(k as f64 * p + tw / 2.0) - lo.max(k as f64 * p - tw / 2.0)).max(0.0);
-            let share = o / 58.0;
+            let share = o / self.system.reference_width_um();
             if k % 2 == 0 {
                 fm[t] = share;
                 color[t] = share;
             } else {
-                fm[t] = share * Self::azimuth_loss(o, Self::FM_MHZ);
-                color[t] = share * Self::azimuth_loss(o, super::vcr::color_under_mhz());
+                fm[t] = share * self.azimuth_loss(o, self.system.fm_mid_mhz());
+                color[t] = share * self.azimuth_loss(o, self.system.color_under_mhz());
             }
         }
         (center, fm, color)
     }
 
-    /// The FM carrier's frequency for azimuth loss (mid-band).
-    pub const FM_MHZ: f64 = 4.0;
-    /// tan of the 12° between the two heads' azimuths.
-    pub fn azimuth_tan() -> f64 {
-        (12.0 * std::f64::consts::PI / 180.0).tan()
+    /// tan of the angle between the two heads' azimuths (VHS: 12°).
+    pub fn azimuth_tan(&self) -> f64 {
+        (self.system.azimuth() * std::f64::consts::PI / 180.0).tan()
     }
 
     /// Amplitude (signed) a head reads of a track recorded at the other
     /// azimuth across `width` µm, at `mhz`.
-    pub fn azimuth_loss(width: f64, mhz: f64) -> f64 {
-        let lambda = TapeGeometry::WRITING_SPEED / mhz;
-        let x = std::f64::consts::PI * width * Self::azimuth_tan() / lambda;
+    pub fn azimuth_loss(&self, width: f64, mhz: f64) -> f64 {
+        let lambda = self.writing_speed() / mhz;
+        let x = std::f64::consts::PI * width * self.azimuth_tan() / lambda;
         if x < 1e-6 { 1.0 } else { x.sin() / x }
     }
 }
@@ -177,6 +363,8 @@ pub struct TapeParams {
     pub vaseline: f32,
     /// Binder breaking down (sticky shed): the tape drags and sheds.
     pub sticky: f32,
+    /// The tape's width, mm.
+    pub width: f32,
 }
 
 impl TapeParams {
@@ -192,6 +380,7 @@ impl TapeParams {
             mold: u("tape_mold"),
             vaseline: u("tape_vaseline"),
             sticky: u("tape_sticky"),
+            width: TapeFormat::new(s).width() as f32,
         }
     }
     pub fn remanence(&self) -> f32 {
@@ -395,8 +584,6 @@ pub(crate) fn noise2(s: u32, k: u32, i: i32, fi: f32, j: i32, fj: f32) -> f32 {
     lo + (hi - lo) * v
 }
 
-const W: f32 = TapeGeometry::WIDTH as f32;
-
 /// What a new tape sheds (the same units as `TapePoint::shed`): enough that
 /// a deck never cleaned (Dirt buildup at full) clogs for a moment every half
 /// minute or so on any tape, and a cleaned one about never.
@@ -413,6 +600,7 @@ pub fn tape_at(p: TapePosition, t: &TapeParams, detail: bool) -> TapePoint {
 pub fn tape_at_with(p: TapePosition, t: &TapeParams, detail: bool, flakes: bool) -> TapePoint {
     let s = t.seed;
     let y = p.y;
+    let w_tape = t.width;
     let mut lift = t.roughness();
     let mut out = t.remanence();
     let mut film = 0.0f32;
@@ -548,8 +736,8 @@ pub fn tape_at_with(p: TapePosition, t: &TapeParams, detail: bool, flakes: bool)
             let off = dx(p, ci, 400, uni(s, 42, ci, 0)) * 0.1;
             let slant = ((uni(s, 43, ci, 0) - 0.5) * 0.7).tan();
             let from_bottom = uni(s, 44, ci, 0) < 0.5;
-            let extent = W * (0.25 + 0.75 * uni(s, 45, ci, 0));
-            let yy = if from_bottom { y } else { W - y };
+            let extent = w_tape * (0.25 + 0.75 * uni(s, 45, ci, 0));
+            let yy = if from_bottom { y } else { w_tape - y };
             if yy >= extent {
                 continue;
             }
@@ -569,7 +757,7 @@ pub fn tape_at_with(p: TapePosition, t: &TapeParams, detail: bool, flakes: bool)
     if t.edge > 0.0 {
         for side in 0..2u32 {
             let k = 51 + side * 4;
-            let yy = if side == 0 { y } else { W - y };
+            let yy = if side == 0 { y } else { w_tape - y };
             let (c60, f60) = cell(p, 600);
             let stretch = noise1(s, k, c60, f60);
             let damaged = smoothstep(t.edge * 0.85, t.edge * 0.85 - 0.1, stretch);
@@ -594,10 +782,10 @@ pub fn tape_at_with(p: TapePosition, t: &TapeParams, detail: bool, flakes: bool)
             for i in -1..=1 {
                 let (ci, cj) = (cx.wrapping_add(i), cy.wrapping_add(j));
                 let ycen = (cj as f32 + uni(s, 63, ci, cj)) * 4.0;
-                if ycen <= -1.0 || ycen >= W + 1.0 {
+                if ycen <= -1.0 || ycen >= w_tape + 1.0 {
                     continue;
                 }
-                let edge_near = 1.0 - (ycen.abs().min((W - ycen).abs()) / 6.3).min(1.0);
+                let edge_near = 1.0 - (ycen.abs().min((w_tape - ycen).abs()) / 6.3).min(1.0);
                 if uni(s, 61, ci, cj) >= (t.mold * (0.3 + 1.3 * edge_near)).min(0.95) {
                     continue;
                 }
@@ -664,8 +852,8 @@ pub fn folds(field: i64, t: &TapeParams, format: TapeFormat) -> Vec<Fold> {
     let s = t.seed;
     let start = TapeGeometry::track_origin(field, format);
     let lo = (start * 10.0 / 400.0).floor() as i32 - 1;
-    let hi = ((start + TapeGeometry::track_length()) * 10.0 / 400.0).floor() as i32 + 1;
-    let (c, sn) = (TapeGeometry::angle().cos(), TapeGeometry::angle().sin());
+    let hi = ((start + format.track_length()) * 10.0 / 400.0).floor() as i32 + 1;
+    let (c, sn) = (format.angle().cos(), format.angle().sin());
     let mut out = Vec::new();
     for ci in lo..=hi {
         if uni(s, 41, ci, 0) >= t.creases * 0.9 {
@@ -674,20 +862,20 @@ pub fn folds(field: i64, t: &TapeParams, format: TapeFormat) -> Vec<Fold> {
         let xc = (ci as f64 + uni(s, 42, ci, 0) as f64) * 40.0;
         let slant = ((uni(s, 43, ci, 0) - 0.5) * 0.7).tan() as f64;
         let from_bottom = uni(s, 44, ci, 0) < 0.5;
-        let extent = TapeGeometry::WIDTH * (0.25 + 0.75 * uni(s, 45, ci, 0) as f64);
+        let extent = format.width() * (0.25 + 0.75 * uni(s, 45, ci, 0) as f64);
         let w = 0.3 + 2.7 * (uni(s, 46, ci, 0) as f64).powf(1.5);
         let peak = (0.5 + 3.5 * (uni(s, 47, ci, 0) as f64).powf(1.5)) * (0.4 + 0.6 * t.creases as f64);
-        let y0 = TapeGeometry::TRACK_START;
+        let y0 = format.track_start();
         let a = if from_bottom {
             (xc + y0 * slant - start) / (c - sn * slant)
         } else {
-            (xc + (TapeGeometry::WIDTH - y0) * slant - start) / (c + sn * slant)
+            (xc + (format.width() - y0) * slant - start) / (c + sn * slant)
         };
-        if !(0.0..=TapeGeometry::track_length()).contains(&a) {
+        if !(0.0..=format.track_length()).contains(&a) {
             continue;
         }
         let y = y0 + a * sn;
-        let yy = if from_bottom { y } else { TapeGeometry::WIDTH - y };
+        let yy = if from_bottom { y } else { format.width() - y };
         if yy >= extent {
             continue;
         }

@@ -202,6 +202,7 @@ impl Video1Codec {
         e
     }
 
+    const ALL: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     pub const QUARTERS: [[usize; 4]; 4] = [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
 
     /// Code one block's 16 pixels the cheapest way that's within `limit`
@@ -231,9 +232,8 @@ impl Video1Codec {
         if fill_error <= limit {
             return (Video1Mode::Fill, [fill; 16]);
         }
-        const ALL: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let mut two = *src;
-        let two_error = Self::two_colors(src, &ALL, &mut two);
+        let two_error = Self::two_colors(src, &Self::ALL, &mut two);
         let mut eight = *src;
         let mut eight_error = 0f32;
         for q in &Self::QUARTERS {
@@ -247,6 +247,107 @@ impl Video1Codec {
             return (Video1Mode::Two, two);
         }
         (Video1Mode::Eight, eight)
+    }
+
+    // MARK: - a real bitrate (the Bitrate limit)
+
+    /// What each coding of a block costs in the 16-bit format: a 2-byte
+    /// color; a 2-byte map and two colors; the map and eight. Skipped blocks
+    /// share a 2-byte code for up to 1,023 in a row.
+    pub const FILL_BITS: i64 = 16;
+    pub const TWO_BITS: i64 = 48;
+    pub const EIGHT_BITS: i64 = 144;
+    pub const SKIP_BITS: i64 = 16;
+    pub const LONGEST_SKIP: i64 = 1023;
+
+    /// Each block's squared error coded each way (skipped, one color, two,
+    /// eight). Made once a frame, so trying a threshold costs only a count.
+    pub fn block_errors(source: &CodecPicture, reference: Option<&CodecPicture>, g: &CodecGeometry) -> Vec<[f32; 4]> {
+        let w = g.luma_w();
+        let cols = w / 4;
+        let rows = g.luma_h() / 4;
+        let mut out = vec![[0f32; 4]; cols * rows];
+        out.par_chunks_mut(cols).enumerate().for_each(|(by, o)| {
+            let mut src = [V3::ZERO; 16];
+            for (bx, e) in o.iter_mut().enumerate() {
+                let mut skip = if reference.is_none() { f32::INFINITY } else { 0.0 };
+                let mut total = V3::ZERO;
+                for i in 0..16 {
+                    let k = (by * 4 + i / 4) * w + bx * 4 + i % 4;
+                    src[i] = Self::rgb(source, k);
+                    total += src[i];
+                    if let Some(r) = reference {
+                        skip += Self::distance(src[i], Self::rgb(r, k));
+                    }
+                }
+                let fill = Self::q3(total / 16.0);
+                let mut fill_error = 0f32;
+                for p in &src {
+                    fill_error += Self::distance(*p, fill);
+                }
+                let mut coded = src;
+                let two = Self::two_colors(&src, &Self::ALL, &mut coded);
+                let mut eight = 0f32;
+                for q in &Self::QUARTERS {
+                    eight += Self::two_colors(&src, q, &mut coded);
+                }
+                *e = [skip, fill_error, two, eight];
+            }
+        });
+        out
+    }
+
+    /// The bits a frame takes at `limit`: the same choices as `code_block`.
+    pub fn bits(errors: &[[f32; 4]], limit: f32) -> i64 {
+        let mut total = 0;
+        let mut run = 0;
+        for e in errors {
+            if e[0] <= limit {
+                if run == 0 {
+                    total += Self::SKIP_BITS;
+                }
+                run = if run + 1 == Self::LONGEST_SKIP { 0 } else { run + 1 };
+                continue;
+            }
+            run = 0;
+            let good = swift_max(limit, e[3] * 1.05 + 1e-3);
+            total += if e[1] <= good {
+                Self::FILL_BITS
+            } else if e[2] <= good {
+                Self::TWO_BITS
+            } else {
+                Self::EIGHT_BITS
+            };
+        }
+        total
+    }
+
+    /// The finest threshold from `start` up to Quality 0's at which the frame
+    /// fits `budget` bits, and what it then costs.
+    pub fn fit(errors: &[[f32; 4]], start: f32, budget: f64) -> (f32, i64) {
+        let coarsest = Self::threshold(0.0, 1.0) * 48.0;
+        let first = Self::bits(errors, start);
+        if !(first as f64 > budget && start < coarsest) {
+            return (start, first);
+        }
+        let most = Self::bits(errors, coarsest);
+        if !(most as f64 <= budget) {
+            return (coarsest, most);
+        }
+        let mut lo = start.sqrt();
+        let mut hi = coarsest.sqrt();
+        let mut best = (coarsest, most);
+        for _ in 0..8 {
+            let mid = (lo + hi) / 2.0;
+            let cost = Self::bits(errors, mid * mid);
+            if cost as f64 <= budget {
+                hi = mid;
+                best = (mid * mid, cost);
+            } else {
+                lo = mid;
+            }
+        }
+        best
     }
 
     /// Mean absolute luma change against the reference — how much there is
@@ -274,15 +375,39 @@ impl Video1Codec {
     /// drag, so a lost keyframe is coded as one that arrived).
     pub fn step(state: &mut CodecState, source: &CodecPicture, kind: CodecFrameKind, index: i64, s: &FrameSettings) -> Arc<CodecPicture> {
         let g = state.geometry;
-        let lost = DigitalCodec::lost_blocks(s.data_loss, index, &g, s.loss_pattern);
+        let lost = DigitalCodec::lost_blocks(s.data_loss, index, &g, s.loss_pattern, s.pattern);
         let predicted = kind == CodecFrameKind::Predicted && state.encoder.is_some();
         let enc_ref: Option<Arc<CodecPicture>> = if predicted { state.encoder.clone() } else { None };
-        let complexity = match &enc_ref {
-            Some(r) => Self::change(source, r, &g),
-            None => DigitalCodec::detail(source, &g),
-        };
-        let squeeze = DigitalCodec::squeeze(complexity, if predicted { 3.0 } else { 14.0 }, s.fixed_bitrate);
-        let limit = Self::threshold(s.quality, squeeze) * 48.0;
+        let mut squeeze = 1f32;
+        if s.fixed_bitrate > 0.0 {
+            let complexity = match &enc_ref {
+                Some(r) => Self::change(source, r, &g),
+                None => DigitalCodec::detail(source, &g),
+            };
+            squeeze = DigitalCodec::squeeze(complexity, if predicted { 3.0 } else { 14.0 }, s.fixed_bitrate);
+        }
+        let mut limit = Self::threshold(s.quality, squeeze) * 48.0;
+        if s.bits_per_pixel > 0.0 {
+            // The same budget and buffer as the DCT codec's: a frame on its
+            // own gets its share, a keyframe opens a fresh buffer, and the
+            // frames between take what the buffer has left — or, when even
+            // the coarsest is too much, send nothing until it drains.
+            let share = s.bits_per_pixel * (g.width * g.height) as f64;
+            let buffer = if kind == CodecFrameKind::IntraOnly { 0.0 } else { s.buffer_frames * share };
+            let used = if predicted { state.buffer_fill } else { 0.0 };
+            let room = share + swift_max(0.0, buffer - used);
+            let (fitted, bits) = Self::fit(&Self::block_errors(source, enc_ref.as_deref(), &g), limit, room);
+            if predicted && bits as f64 > room && used > 0.0 {
+                if let Some(held) = state.decoder.clone() {
+                    state.buffer_fill = swift_max(0.0, used - share);
+                    return held;
+                }
+            }
+            limit = fitted;
+            state.buffer_fill = swift_min(buffer, swift_max(0.0, used + bits as f64 - share));
+        } else {
+            state.buffer_fill = 0.0;
+        }
 
         let previous = state.encoder.clone();
         let mut enc = CodecPicture::new(&g);

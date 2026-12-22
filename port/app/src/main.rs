@@ -216,6 +216,9 @@ struct App {
     /// The still as opened (exports render it on their own engine), or the clip's path.
     still: Option<Image>,
     source_path: Option<PathBuf>,
+    /// Counts the sources opened, so the Digital stage can tell one clip's
+    /// frames from the last one's.
+    opened: u64,
 
     snapshot: Option<PathBuf>,
     snapshot_requested: bool,
@@ -404,6 +407,7 @@ impl App {
             export_status: String::new(),
             still: None,
             source_path: None,
+            opened: 0,
             snapshot: std::env::var_os("NTSCRT_UI_SNAPSHOT").map(PathBuf::from),
             snapshot_requested: false,
             snapshot_after: std::env::var("NTSCRT_SNAPSHOT_AFTER").ok().and_then(|v| v.parse().ok()).map(|s| (Instant::now(), s)),
@@ -512,6 +516,7 @@ impl App {
         self.source_texture = None;
         self.source_pixels = None;
         self.source_path = Some(path.to_path_buf());
+        self.opened += 1;
         self.still = None;
         self.audio = None;
         self.resume_frame = None;
@@ -925,7 +930,24 @@ impl App {
             source_fps: self.video.map_or(self.timeline_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64),
             capture: ntscrt_engine::DigitalFrame::capture_size(picture, spec.map(|d| (d.width, d.picture_height()))),
             history: self.digital_history(),
+            source: self.video.map(|_| self.clip_id()),
         })
+    }
+
+    /// The clip and crop on screen, as a number: frames of another are
+    /// another scene to the Digital stage's camera (its light and white
+    /// balance start over).
+    fn clip_id(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.opened.hash(&mut hasher);
+        if self.crop_enabled {
+            self.crop.ratio.hash(&mut hasher);
+            for v in [self.crop.x, self.crop.y, self.crop.scale] {
+                v.to_bits().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     /// The shader's parameters and values, loading them on first use: the
@@ -1118,7 +1140,7 @@ impl App {
         if self.open.digital {
             // The Bitrate limit in real terms, for the picture on screen.
             let bitrate = self.picture_size().and_then(|p| self.digital_frame(p)).and_then(|d| d.settings.bitrate_label(d.capture.0, d.capture.1, d.source_fps));
-            ui.add_enabled_ui(self.digital_enabled, |ui| digital_panel::controls(ui, &mut self.digital_values, bitrate.as_deref()));
+            ui.add_enabled_ui(self.digital_enabled, |ui| digital_panel::controls(ui, &mut self.digital_values, &mut self.keys, bitrate.as_deref(), self.video.is_some()));
         }
         ui.separator();
 
@@ -1154,6 +1176,7 @@ impl App {
         });
         if self.open.vcr {
             let on = self.glitch_values.vcr();
+            ui.weak(format!("A {} tape in a real deck", ntscrt_engine::glitch::TapeFormat::new(&self.glitch_values).system.name()));
             ui.add_enabled_ui(on, |ui| vcr_panel::controls(ui, &mut self.glitch_values));
         }
         ui.separator();

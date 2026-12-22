@@ -70,7 +70,7 @@ const fn slider(min: f64, max: f64, percent: bool, unit: &'static str) -> Kind {
     Kind::Slider { min, max, percent, unit }
 }
 
-pub const PARAMS: [GlitchParam; 40] = [
+pub const PARAMS: [GlitchParam; 44] = [
     // The antenna socket (composite.rs).
     GlitchParam { id: "rf", label: "RF input", group: Group::Reception, kind: Kind::Toggle, default: 0.0,
         help: "The picture reaches the TV on channel 3 through its antenna socket, as a game console or VCR sent it: one signal carrying brightness and color together, through the tuner, which the set has to pull apart again. Hard edges get colored fringes that differ from line to line and crawl, the finest detail goes, and the tuner's noise is in it. Signal strength, Ghost and Hum below act on that signal: the snow comes out colored and ragged, the ghost in whatever color its delay gives it. Boldest on a low Downscale (256 or 320 wide).", section: Some("Antenna socket") },
@@ -106,8 +106,10 @@ pub const PARAMS: [GlitchParam; 40] = [
         help: "Play the picture from a simulated VHS tape: it is recorded as an FM signal on the tape's slanted tracks and read back by the deck's two spinning heads, through everything the tape and heads are doing to it.", section: None },
     GlitchParam { id: "tape_seed", label: "Cassette", group: Group::Tape, kind: Kind::Seed, default: 1.0,
         help: "Which cassette: another one in the same condition, with its own flaws in their own places, its tracks bent a little differently and its sticky patches elsewhere. On a clean tape there's nothing to move, so it looks the same.", section: None },
+    GlitchParam { id: "tape_format", label: "Format", group: Group::Tape, kind: Kind::Choice(&super::tape::TapeSystem::NAMES), default: 0.0,
+        help: "The kind of cassette and deck. S-VHS is VHS tape and tracks with the picture recorded on a higher, wider-swinging carrier: about 400 lines of detail instead of 240, the same color. Betamax is the same half-inch tape on a larger drum, so the heads cross it faster. Hi8 is an 8 mm camcorder tape: S-VHS's detail on tracks a third as wide, written by a small drum, so a flaw of the same size covers more of the picture and a worn or dirty head costs more.", section: None },
     GlitchParam { id: "tape_speed", label: "Recorded at", group: Group::Tape, kind: Kind::Choice(&["SP", "LP", "EP"]), default: 0.0,
-        help: "The tape speed it was recorded at. LP and EP move the tape on half or a third as far between fields, so the tracks are narrower and closer: a slightly noisier picture, color crosstalk from the neighboring tracks that the deck's comb filter has to cancel, flaws that take longer to pass (a damaged stretch of tape plays for three times as long in EP), and less forgiveness of tracking errors and skew.", section: None },
+        help: "The tape speed it was recorded at. LP and EP move the tape on half or a third as far between fields, so the tracks are narrower and closer: a slightly noisier picture, color crosstalk from the neighboring tracks that the deck's comb filter has to cancel, flaws that take longer to pass (a damaged stretch of tape plays for three times as long in EP), and less forgiveness of tracking errors and skew. Betamax's three speeds are βI, βII and βIII; Hi8 has SP and LP only.", section: None },
     GlitchParam { id: "tape_generation", label: "Generation", group: Group::Tape, kind: Kind::Choice(&["Original", "Copy", "Copy of a copy", "Third copy"]), default: 0.0,
         help: "How many times the picture was dubbed from tape to tape before this one, at this tape's speed. Each copy is really played back, sent over a composite cable — where the recording deck has to pull picture and color apart again, losing fine detail and mistaking some of it for color — and recorded again: softness, noise, smeared color and every deck's timing errors pile up.", section: None },
     GlitchParam { id: "tape_wear", label: "Wear", group: Group::Tape, kind: slider(0.0, 1.0, true, ""), default: 0.0,
@@ -153,7 +155,23 @@ pub const PARAMS: [GlitchParam; 40] = [
         help: "Fast-forward picture search: the tape runs n× as fast, so each head's sweep crosses n−1 tracks. On the tracks of its own azimuth it reads picture; on the others, noise, with the color gone where the comb filter cancels it. The bars stand still at odd speeds and drift between them.", section: Some("Controls") },
     GlitchParam { id: "dropout_compensation", label: "Dropout compensation", group: Group::Deck, kind: Kind::Toggle, default: 1.0,
         help: "The deck watches the signal coming off the heads and, where it drops out, repeats the line before — its sync pulse too. On, a dropout is a spark and a short smear of the line above; off, it shows as the demodulator's black and white streaks, and one that lands on a sync pulse jogs the picture sideways.", section: Some("Controls") },
+    GlitchParam { id: "deck_sharpness", label: "Sharpness", group: Group::Deck, kind: slider(-1.0, 1.0, true, ""), default: 0.0,
+        help: "The deck's picture control. Toward sharp, edges get a bright and dark outline either side and fine detail stands out — and so does the grain; the top of the travel goes well past what a real deck's knob did. Toward soft, detail and grain both melt away. In the middle the deck plays the tape as it is.", section: Some("Controls") },
+    GlitchParam { id: "deck_noise_reduction", label: "Noise reduction", group: Group::Deck, kind: slider(0.0, 1.0, true, ""), default: 0.5,
+        help: "How much of the picture's faint fine detail the deck takes for noise and removes. Half is what every deck does. Off leaves the tape's grain as it comes off the heads; turned up, grain goes and faint texture goes with it, so skin and walls turn smooth and waxy while strong edges stay.", section: Some("Controls") },
+    GlitchParam { id: "both_fields", label: "Use both fields", group: Group::Deck, kind: Kind::Toggle, default: 0.0,
+        help: "A TV picture is two fields, one from each of the deck's two heads, a sixtieth of a second apart on alternate lines. Off, each frame shows the latest field alone — at 30 frames a second that is always the same head. On, each frame holds the last two fields woven together, as a capture of a tape does: a mismatched or clogged head shows on every other line, and where the two fields sit differently (the jump at the head switch, a wavering tape) edges turn comb-toothed. Takes about twice as long to draw.", section: Some("Controls") },
 ];
+
+/// VCR controls applied when a field is drawn: they change nothing about how
+/// the tape plays over time.
+pub const VCR_DRAW_ONLY: [&str; 3] = ["deck_sharpness", "deck_noise_reduction", "both_fields"];
+
+/// Controls kept out of the panels and out of `describe`: they still work
+/// when a look or the command line sets them. The tape formats and the
+/// deck's Noise reduction make too little difference to be worth their place
+/// (Mac: GlitchParam.hidden, 2026-12-21).
+pub const HIDDEN: [&str; 2] = ["tape_format", "deck_noise_reduction"];
 
 pub fn param(id: &str) -> Option<&'static GlitchParam> {
     PARAMS.iter().find(|p| p.id == id)
@@ -162,6 +180,11 @@ pub fn param(id: &str) -> Option<&'static GlitchParam> {
 /// The controls a panel shows for a group (the VCR switch lives in the VCR
 /// panel's header instead).
 pub fn controls(group: Group) -> impl Iterator<Item = &'static GlitchParam> {
+    everything(group).filter(|p| !HIDDEN.contains(&p.id))
+}
+
+/// Every control of a group, the hidden ones too (what a Reset clears).
+pub fn everything(group: Group) -> impl Iterator<Item = &'static GlitchParam> {
     PARAMS.iter().filter(move |p| p.group == group && p.id != VCR_ID)
 }
 
@@ -173,7 +196,7 @@ pub fn controls(group: Group) -> impl Iterator<Item = &'static GlitchParam> {
 /// never needs the history re-run.
 pub fn is_timing(id: &str) -> bool {
     matches!(id, "signal_strength" | "vertical_hold" | "horizontal_hold" | "afc_speed" | "hum" | "rf" | "rf_offset")
-        || param(id).is_some_and(|p| p.group != Group::Reception)
+        || (!VCR_DRAW_ONLY.contains(&id) && param(id).is_some_and(|p| p.group != Group::Reception))
 }
 
 /// A named condition for the VCR panel's Tape and Deck pickers.

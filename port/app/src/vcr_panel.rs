@@ -3,7 +3,7 @@
 //! the knobs under each adjust it.
 
 use eframe::egui;
-use ntscrt_engine::glitch::{controls as group_controls, GlitchSettings, Group, Kind, VcrCondition, DECKS, DECK_KEYS, TAPES, TAPE_KEYS};
+use ntscrt_engine::glitch::{controls as group_controls, everything, GlitchSettings, Group, Kind, VcrCondition, DECKS, DECK_KEYS, TAPES, TAPE_KEYS};
 
 use crate::glitch_panel::control;
 
@@ -50,10 +50,11 @@ pub fn controls(ui: &mut egui::Ui, values: &mut GlitchSettings) -> bool {
     changed
 }
 
-/// A new tape in a clean deck (the switch and cassette left as they are).
+/// A new tape in a clean deck (the switch and cassette left as they are),
+/// the knobs the panel leaves out included.
 pub fn reset(values: &mut GlitchSettings) {
     for g in [Group::Tape, Group::Deck] {
-        for p in group_controls(g).filter(|p| p.kind != Kind::Seed) {
+        for p in everything(g).filter(|p| p.kind != Kind::Seed) {
             values.values.insert(p.id.to_string(), p.default);
         }
     }

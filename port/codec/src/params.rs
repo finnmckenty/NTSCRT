@@ -39,6 +39,9 @@ pub enum DigitalParamKind {
     Slider { min: f64, max: f64, percent: bool, unit: &'static str },
     /// A list of named choices, stored as the index.
     Choice(&'static [&'static str]),
+    /// A whole number that picks one arrangement of what is random; shown as
+    /// "#3" with a button for the next one.
+    Seed,
 }
 
 /// One control of the Digital video stage. The stage is a small video codec
@@ -70,7 +73,7 @@ const fn pct(min: f64, max: f64) -> DigitalParamKind {
 /// The camera's picture controls (and its optics and sampling) default to
 /// leaving the picture alone, so a double-click returns them there; the rest
 /// default to the Webcam format's values.
-static ALL_PARAMS: [DigitalParam; 32] = [
+static ALL_PARAMS: [DigitalParam; 37] = [
     DigitalParam {
         id: "frame_rate", label: "Frame rate", group: DigitalGroup::Capture,
         kind: slider(1.0, 60.0, false, "fps"), default_value: 15.0,
@@ -126,9 +129,21 @@ static ALL_PARAMS: [DigitalParam; 32] = [
         step: None,
     },
     DigitalParam {
+        id: "exposure_lag", label: "Exposure lag", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "Auto exposure that can't keep up. When the light changes — a cut, a pan past a window, someone walking through — the picture blows out or goes dark, then the camera finds its way back. Low is a good camera catching up in a fraction of a second; high is a cheap one that overshoots and hunts, too bright, too dark, before it settles. Steady shots stay as they are. Needs a clip: a still picture's light never changes.",
+        step: None,
+    },
+    DigitalParam {
         id: "white_balance", label: "White balance", group: DigitalGroup::Picture,
         kind: pct(-1.0, 1.0), default_value: 0.0,
         help: "Warm (positive) or cool (negative): the camera's guess at the light, often wrong.",
+        step: None,
+    },
+    DigitalParam {
+        id: "white_balance_lag", label: "White balance lag", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "Auto white balance that can't keep up. When the color of the scene changes, the camera is still set for the old one: a warm shot comes in orange, a cool one blue, and the color drifts back over a second or more. High overshoots into the opposite color before it settles. Slower than Exposure lag, as it is on real cameras. Needs a clip: a still picture's light never changes.",
         step: None,
     },
     DigitalParam {
@@ -188,7 +203,7 @@ static ALL_PARAMS: [DigitalParam; 32] = [
     DigitalParam {
         id: "keyframe_interval", label: "Keyframe interval", group: DigitalGroup::Compression,
         kind: slider(0.0, 10.0, false, "s"), default_value: 0.0,
-        help: "Seconds between keyframes (whole pictures). Between them the codec only sends what moved, so errors and datamoshing persist until the next one. 0 compresses every frame on its own, like Motion JPEG and DV.",
+        help: "Seconds between keyframes (whole pictures); a cut always gets one of its own. Between them the codec only sends what moved, so errors and datamoshing persist until the next one. 0 compresses every frame on its own, like Motion JPEG and DV.",
         step: None,
     },
     DigitalParam {
@@ -200,7 +215,7 @@ static ALL_PARAMS: [DigitalParam; 32] = [
     DigitalParam {
         id: "bitrate_limit", label: "Bitrate limit", group: DigitalGroup::Compression,
         kind: pct(0.0, 1.0), default_value: 0.0,
-        help: "A real budget of bits, counted from what the codec actually sends. 0% is no limit; from there it tightens from about 2 bits for each pixel of a frame down to a hundredth of one (the panel shows it in kbps for the current size and frame rate). A frame that needs more than its share is compressed harder until it fits, as far as about Quality 46%. Every frame on its own, each frame gets the same bits, as on DV tape, and that floor is reached around the middle of the slider. With a keyframe interval, bits can be borrowed from the Buffer: once it's used up, a cut or a keyframe has to fit in one frame's share, lands as coarse blocks, and sharpens over the frames that follow; tighter still, the codec skips frames and the picture freezes for a moment. It starts to bite sooner at a high Quality.",
+        help: "A real budget of bits, counted from what the codec actually sends. 0% is no limit; from there it tightens evenly (the panel shows it in kbps for the current size and frame rate). A busy frame that needs more than its share is compressed harder until it fits, as far as about Quality 46% (Quality 0% on Block colors), and sharpens again when things settle. Every frame on its own, each frame gets the same bits, as on DV tape, and that floor is reached around the middle of the slider. With a keyframe interval, bits can be borrowed from the Buffer: once it's used up, a cut or a keyframe has to fit in one frame's share, lands as coarse blocks, and sharpens over the frames that follow; tighter still, the codec skips frames and the picture freezes for a moment. It starts to bite sooner at a high Quality.",
         step: None,
     },
     DigitalParam {
@@ -248,7 +263,7 @@ static ALL_PARAMS: [DigitalParam; 32] = [
     DigitalParam {
         id: "datamosh", label: "Datamosh", group: DigitalGroup::Errors,
         kind: pct(0.0, 1.0), default_value: 0.0,
-        help: "Keyframes thrown away. The changes that follow are applied to the old picture instead of the new one: motion drags the previous scene's pixels around until a keyframe gets through. Needs a keyframe interval above 0.",
+        help: "Keyframes thrown away, the ones at cuts included. The changes that follow are applied to the old picture instead of the new one: motion drags the previous scene's pixels around until a keyframe gets through. Needs a keyframe interval above 0.",
         step: None,
     },
     DigitalParam {
@@ -263,7 +278,31 @@ static ALL_PARAMS: [DigitalParam; 32] = [
         help: "How fast the added motion pushes the picture, and which way: right or left, down or up, in or out, clockwise or counterclockwise. At 100% the picture's edge moves a fortieth of its width every frame.",
         step: None,
     },
+    DigitalParam {
+        id: "repeat_motion", label: "Repeat motion", group: DigitalGroup::Errors,
+        kind: slider(0.0, 4.0, false, "s"), default_value: 0.0,
+        help: "The clip's own movement, stuck on repeat: the decoder gets one moment's motion again and again for this long, so whatever was moving then keeps going and drags the picture out into streaks — a datamosher's \"bloom\". Then it takes the next moment that moves. Short is a stutter of smears, long is one slow melt. A cut starts a new one, and so does turning this up from 0 at a timeline keyframe; New pattern picks other moments. Needs a keyframe interval above 0; turn up Datamosh to keep keyframes and cuts from repairing it.",
+        step: None,
+    },
+    DigitalParam {
+        id: "repeat_burn", label: "Burn", group: DigitalGroup::Errors,
+        kind: pct(0.0, 1.0), default_value: 0.5,
+        help: "What the repeats do to color. Each frame carries small corrections as well as motion. At 0% only the motion repeats, and the picture pulls like taffy in its own colors. Turned up, the corrections pile on too, and streaks glow, darken and run to neon. 100% is what a real copied frame does: a long repeat can burn the whole picture out. A lower Quality makes it coarser. Works on Repeat motion, so it needs some.",
+        step: None,
+    },
+    DigitalParam {
+        id: "pattern", label: "Pattern", group: DigitalGroup::Errors,
+        kind: DigitalParamKind::Seed, default_value: 1.0,
+        help: "Which accidents happen: where Data loss and Bit errors land, which keyframes Datamosh throws away, and which moments Repeat motion catches. The amounts stay the same. The same number always gives the same result, so a pattern you like can be found again.",
+        step: None,
+    },
 ];
+
+/// Controls the panel and the command line's list leave out, because another
+/// one does their job. They still work in looks saved with them, which keep
+/// their picture. Fixed bitrate (2026-12-21) guessed how much harder to
+/// compress a busy frame; Bitrate limit counts bits.
+pub const RETIRED: [&str; 1] = ["fixed_bitrate"];
 
 /// The settings the stage starts with in a new window (it starts switched
 /// off), and what a user gets the first time they switch it on: Finn's
@@ -274,7 +313,7 @@ static ALL_PARAMS: [DigitalParam; 32] = [
 /// formats, double-click resets and looks saved before a control existed
 /// rely on. Only this stage's values: the Downscale and the other stages
 /// stay as they are.
-const STARTING_VALUES: [(&str, f64); 32] = [
+const STARTING_VALUES: [(&str, f64); 37] = [
     ("frame_rate", 24.0),
     ("fields", 1.0),
     ("sensor", 2.0),
@@ -284,7 +323,9 @@ const STARTING_VALUES: [(&str, f64); 32] = [
     ("low_light_noise", 0.135962134009009),
     ("noise_reduction", 0.0),
     ("ccd_response", 0.16154631193693694),
+    ("exposure_lag", 0.0),
     ("white_balance", 0.0),
+    ("white_balance_lag", 0.0),
     ("tint", 0.0),
     ("saturation", 1.0),
     ("sharpening", 0.2507859421921922),
@@ -307,6 +348,9 @@ const STARTING_VALUES: [(&str, f64); 32] = [
     ("datamosh", 0.0),
     ("mosh_motion", 0.0),
     ("mosh_speed", 0.5),
+    ("repeat_motion", 0.0),
+    ("repeat_burn", 0.5),
+    ("pattern", 1.0),
 ];
 
 /// Controls that set the stream's structure — when frames are captured,
@@ -325,8 +369,14 @@ impl DigitalParam {
         ALL_PARAMS.iter().find(|p| p.id == id)
     }
 
-    pub fn is_choice(&self) -> bool {
-        matches!(self.kind, DigitalParamKind::Choice(_))
+    /// Holds until the next keyframe instead of sliding to it.
+    pub fn is_discrete(&self) -> bool {
+        !matches!(self.kind, DigitalParamKind::Slider { .. })
+    }
+
+    /// Left out of the panel and the command line's list (`RETIRED`).
+    pub fn is_retired(&self) -> bool {
+        RETIRED.contains(&self.id)
     }
 
     /// Every control's `default_value`.
@@ -345,14 +395,14 @@ impl DigitalParam {
 
     /// Controls that do nothing with a codec, so the panel hides them: Video
     /// 1 keeps full-resolution color, has no deblocking, no motion for a
-    /// datamosh to drag, and (here) only the plain patch for lost blocks, no
-    /// coefficients for bit errors to damage, blocks of one size and no bit
-    /// count for a limit to act on.
+    /// datamosh to drag or to repeat, and (here) only the plain patch for
+    /// lost blocks, no coefficients for bit errors to damage and blocks of
+    /// one size.
     pub fn unused_by(codec: DigitalCodecKind) -> &'static [&'static str] {
         match codec {
             DigitalCodecKind::Dct => &[],
             DigitalCodecKind::BlockColors => &[
-                "chroma", "chroma_upsampling", "deblocking", "datamosh", "concealment", "bit_errors", "mosh_motion", "mosh_speed", "block_size", "bitrate_limit", "rate_buffer",
+                "chroma", "chroma_upsampling", "deblocking", "datamosh", "concealment", "bit_errors", "mosh_motion", "mosh_speed", "repeat_motion", "repeat_burn", "block_size",
             ],
         }
     }
@@ -564,19 +614,23 @@ impl DigitalSettings {
         [4, 8, 16][swift_min(2, swift_max(0, round_to_int(self.get("block_size")))) as usize]
     }
 
-    pub const LOOSEST_BITS_PER_PIXEL: f64 = 2.0;
-    pub const TIGHTEST_BITS_PER_PIXEL: f64 = 0.01;
-
     /// The Bitrate limit as bits for each pixel of a frame; 0 is no limit.
-    /// The slider runs evenly through the ratio: about 2 at its start, 0.01
-    /// at 100%.
+    /// The slider runs evenly through the ratio, from where the codec just
+    /// starts to feel it to where it can barely keep a picture moving.
     pub fn bits_per_pixel(&self) -> f64 {
         let v = swift_min(1.0, self.effective("bitrate_limit"));
-        if v <= 0.0 {
-            0.0
-        } else {
-            Self::LOOSEST_BITS_PER_PIXEL * (Self::TIGHTEST_BITS_PER_PIXEL / Self::LOOSEST_BITS_PER_PIXEL).powf(v)
+        if !(v > 0.0) {
+            return 0.0;
         }
+        let (loosest, tightest) = Self::bits_per_pixel_range(self.codec());
+        loosest * (tightest / loosest).powf(v)
+    }
+
+    /// The limit's loosest and tightest bits per pixel. Video 1 is a far
+    /// simpler codec, and by 0.06 already shows only a few new frames a
+    /// second.
+    pub fn bits_per_pixel_range(codec: DigitalCodecKind) -> (f64, f64) {
+        if codec == DigitalCodecKind::BlockColors { (2.0, 0.06) } else { (2.0, 0.01) }
     }
 
     /// The Bitrate limit in kbps for a capture size and rate, `None` when off.
@@ -597,6 +651,11 @@ impl DigitalSettings {
             format!("{kbps:.1} kbps")
         };
         Some(format!("≈ {rate} at {width} × {height}, {} fps", fps as i64))
+    }
+
+    /// Which arrangement of the random faults (the Pattern control).
+    pub fn pattern(&self) -> i64 {
+        swift_max(1, round_to_int(self.get("pattern")))
     }
 
     /// How many more times the picture is compressed (the Generations control).
@@ -674,7 +733,7 @@ static ALL_FORMATS: [DigitalFormat; 6] = [
                   ("sensor_noise", 0.4), ("noise_reduction", 0.5),
                   ("ccd_response", 0.5), ("white_balance", -0.15), ("saturation", 0.85),
                   ("sharpening", 0.25), ("chroma", 2.0),
-                  ("quality", 0.749), ("keyframe_interval", 0.0), ("fixed_bitrate", 0.0),
+                  ("quality", 0.749), ("keyframe_interval", 0.0),
                   ("deblocking", 0.0), ("data_loss", 0.0), ("datamosh", 0.0)],
         blurb: "320 × 240, 15 fps, a noisy sensor, each frame compressed on its own.",
     },
@@ -682,7 +741,7 @@ static ALL_FORMATS: [DigitalFormat; 6] = [
         id: "video_call", name: "Video call", width: 320,
         values: &[("frame_rate", 15.0), ("sensor_noise", 0.25), ("noise_reduction", 0.6),
                   ("ccd_response", 0.3), ("saturation", 0.9), ("chroma", 2.0),
-                  ("quality", 0.749), ("keyframe_interval", 4.0), ("fixed_bitrate", 0.8),
+                  ("quality", 0.749), ("keyframe_interval", 4.0), ("bitrate_limit", 0.55),
                   ("deblocking", 0.6), ("data_loss", 0.15), ("datamosh", 0.0)],
         blurb: "A squeezed bitrate and lost packets that smear until the next keyframe.",
     },
@@ -692,28 +751,28 @@ static ALL_FORMATS: [DigitalFormat; 6] = [
                   ("sensor_noise", 0.12), ("noise_reduction", 0.0),
                   ("ccd_response", 1.0), ("white_balance", 0.4), ("tint", 0.2), ("saturation", 1.15),
                   ("sharpening", 0.6), ("chroma", 3.0),
-                  ("quality", 0.894), ("keyframe_interval", 0.0), ("fixed_bitrate", 0.3),
+                  ("quality", 0.894), ("keyframe_interval", 0.0),
                   ("deblocking", 0.0), ("data_loss", 0.0), ("datamosh", 0.0)],
         blurb: "The VX1000 skate-video look: one field line-doubled, hard sharpening, aliasing and color moiré, blown highlights, warm saturated color, gray blacks, color at a quarter width (4:1:1).",
     },
     DigitalFormat {
         id: "early_web", name: "Early web video", width: 320,
         values: &[("frame_rate", 15.0), ("sensor_noise", 0.0), ("noise_reduction", 0.0), ("chroma", 2.0),
-                  ("quality", 0.651), ("keyframe_interval", 5.0), ("fixed_bitrate", 0.7),
+                  ("quality", 0.651), ("keyframe_interval", 5.0), ("bitrate_limit", 0.6),
                   ("deblocking", 0.0), ("data_loss", 0.0), ("datamosh", 0.0)],
         blurb: "240p streaming: few bits, coarse blocks, and keyframes that pump.",
     },
     DigitalFormat {
         id: "cd_rom", name: "CD-ROM (Video 1)", width: 240,
         values: &[("codec", 1.0), ("frame_rate", 12.0), ("sensor_noise", 0.0), ("noise_reduction", 0.0),
-                  ("quality", 0.57), ("keyframe_interval", 1.25), ("fixed_bitrate", 0.0),
+                  ("quality", 0.57), ("keyframe_interval", 1.25),
                   ("data_loss", 0.0)],
         blurb: "Video for Windows off a 90s CD-ROM: 240 wide, 12 fps, Microsoft Video 1's flat two-tone blocks and banded 15-bit color, a keyframe every 15 frames.",
     },
     DigitalFormat {
         id: "datamosh", name: "Datamosh", width: 480,
         values: &[("frame_rate", 30.0), ("sensor_noise", 0.0), ("noise_reduction", 0.0), ("chroma", 2.0),
-                  ("quality", 0.826), ("keyframe_interval", 1.0), ("fixed_bitrate", 0.3),
+                  ("quality", 0.826), ("keyframe_interval", 1.0),
                   ("deblocking", 0.0), ("data_loss", 0.0), ("datamosh", 1.0)],
         blurb: "Keyframes removed: motion drags the old picture around.",
     },
