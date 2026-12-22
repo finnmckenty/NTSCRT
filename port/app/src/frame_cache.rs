@@ -46,6 +46,27 @@ pub fn physical_memory() -> Option<u64> {
     None
 }
 
+/// What is left of the PC's memory, for the crash log: free of what it has,
+/// and what Windows can still promise (memory and page file together:
+/// graphics memory counts against it too, so running out of that is an "out
+/// of memory" with a graphics card half empty).
+pub fn memory_left() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+            return Some(format!(
+                "this PC: {} MB free of {}, {} MB left with the page file",
+                status.ullAvailPhys >> 20,
+                status.ullTotalPhys >> 20,
+                status.ullAvailPageFile >> 20
+            ));
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 pub struct FrameCache {
     entries: HashMap<usize, (u64, Arc<Image>)>,

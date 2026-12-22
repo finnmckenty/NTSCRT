@@ -524,6 +524,22 @@ A Core 2 Quad Q8200 (August 2008) with an "AMD Radeon HD 7000 series" on AMD's C
   - *Ask for the adapter's limits by need, and smaller memory blocks* (not taken): the DirectX backend makes its descriptor heap from `max_non_sampler_bindings`, which is 1,000,000 both in what the adapter reports and in wgpu's defaults, so asking for the adapter's limits costs nothing there; the memory blocks are in the 0.30.3 section. Nothing ties either to the software adapter's failure.
   - *The requirements belong in release notes too*: the notes' "Requirements" line should carry the graphics line from the README from the next release on.
 
+## Windows: exports that fail (issue #34, 2026-12-22)
+
+The report, whole: "out of memory after like 2-3 exports", on DirectX 12, in every version, the count starting over with each update. No message, card or log. **Not reproduced, and the cause is not known.**
+
+**What isn't it** (VM: Windows' software DirectX 12, where graphics memory is the process's own, and OpenGL; many exports in one process, its private memory after each): the export job (still and clip, CRT and VHS looks, finished and canceled), the window (five exports on DirectX 12 at 783–864 MB, eight on OpenGL at 60 MB), the clip reader and the MP4 writer, and the encoder object, which the sink writer lets go within 20 ms of being dropped. wgpu's own DirectX 12 leak (gfx-rs/wgpu#11068: a buffer/texture copy at an offset that isn't aligned) is in both versions we ship, and every copy we make starts at offset 0.
+
+**The suspect, not shown:** the graphics card's video encoder. NVIDIA's answers "out of memory" when too many sessions are open, whatever memory is free; the limit was 2 or 3 on GeForce cards for years; and there are reports of its Media Foundation encoder not cleaning up. The VM has no hardware encoder. (A card really short of memory isn't ruled out: an export has its own device beside the window's and the preview's.) A GIF doesn't use the encoder: one that works after an MP4 has failed points at it.
+
+**What a failure does now:**
+
+- **A second try with Windows' own encoder** (`export.rs` `retrying`, `ntscrt_media::Encoder`). An error from any of the encoder's calls carries `EncoderFailure`; the whole export then runs again with `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS` off. From the first frame, because the encoder's trouble can come back frames later or only from `Finalize`. The Export window and Screen Loop say so meanwhile, and the result says which encoder made the file. A full disk isn't the encoder's, and a canceled export is never tried again. It isn't asked first whether the encoder was the card's: on a PC with none the second try is wasted, which is better than a wrong "none".
+- **An entry in the crash log for every export that fails**, rescued or not: which export of this run it was, the step ("writing frame 6 of 12"), the reason, format and size, the encoders Windows lists for the card, the adapter, and each card's memory and the PC's, read before the export lets go of its own. No file names (people post the log). The message ends with where the log is.
+- **The file is checked before the first frame** (`mf_writer::claim`). Media Foundation doesn't say when it can't write to it (open in another program, read-only): it took every frame and `Finalize` never came back, an export at 100% for good. Found on the way; it was there before.
+
+**Tests.** `export.rs` and `media/src/lib.rs` unit tests. Staged with `NTSCRT_TEST_ENCODER=<setup|finish|frame number>[,all]` (that call answers E_OUTOFMEMORY; `all`: from Windows' own too): the rescued MP4s are the unstaged one's picture and sound exactly. **Not tried:** any hardware encoder, real or failing.
+
 ## CRT render size (the preview and exports)
 
 CRT shaders draw scanlines and masks in output pixels, so the size the chain renders at is part of the look. It renders at one size for a picture, and the preview and every export are that render scaled (2026-11-25; Finn: "Export and preview should look exactly the same").

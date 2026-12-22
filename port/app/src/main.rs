@@ -1450,6 +1450,9 @@ impl App {
                 Some((progress, _)) => {
                     let done = progress.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
                     ui.add(egui::ProgressBar::new(done).show_percentage());
+                    if progress.again.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.weak(export::AGAIN);
+                    }
                     if ui.button("Cancel").clicked() {
                         progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }

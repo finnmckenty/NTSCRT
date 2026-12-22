@@ -750,6 +750,9 @@ impl App {
                         let done = r.progress.done.load(Ordering::Relaxed) as f32 / 1000.0;
                         ui.label("Rendering…");
                         ui.add(egui::ProgressBar::new(done).desired_width(120.0));
+                        if r.progress.again.load(Ordering::Relaxed) {
+                            ui.weak(export::AGAIN);
+                        }
                     }
                     None => {
                         if !self.screen_loop.render_status.is_empty() {

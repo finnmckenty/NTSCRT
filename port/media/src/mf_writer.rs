@@ -7,11 +7,12 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use windows::core::{GUID, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
 
 use crate::mf::startup;
-use crate::Codec;
+use crate::{Codec, Encoder, EncoderFailure};
 
 const HNS: f64 = 10_000_000.0;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -29,8 +30,70 @@ struct Audio {
     done: bool,
 }
 
+/// NTSCRT_TEST_ENCODER=<setup|finish|frame number>[,all]: the encoder
+/// refusing there with "out of memory", as a graphics card's does when too
+/// many encoding sessions are open (issue #34; the VM has no such encoder).
+/// Only the hardware attempt, unless `all`.
+fn staged(encoder: Encoder, place: &str) -> windows::core::Result<()> {
+    let Ok(spec) = std::env::var("NTSCRT_TEST_ENCODER") else { return Ok(()) };
+    let mut parts = spec.split(',');
+    if parts.next() == Some(place) && (encoder == Encoder::Hardware || parts.next() == Some("all")) {
+        return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+    }
+    Ok(())
+}
+
+/// See that the file can be written, and leave none there. The sink writer
+/// doesn't say when it can't be (another program has it open, it is
+/// read-only): it takes every frame, and `Finalize` never comes back.
+fn claim(path: &Path) -> Result<()> {
+    let mut tries = 0;
+    while let Err(e) = std::fs::File::create(path) {
+        // (An export's second try: the first one's sink lets go of the file
+        // on its own thread, a moment after it is dropped.)
+        tries += 1;
+        if tries > 10 || !path.is_file() {
+            return Err(e).with_context(|| format!("couldn't write {}", path.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(())
+}
+
+/// The names of the encoders Windows has for this codec that run on a
+/// graphics card, for the log.
+pub(crate) fn hardware_encoders(codec: Codec) -> Result<Vec<String>> {
+    startup()?;
+    let made = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let mut names = Vec::new();
+    unsafe {
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(&made), &mut list, &mut count)?;
+        for i in 0..count as usize {
+            // (Taken out of the list, so each is released here.)
+            let Some(activate) = std::ptr::read(list.add(i)) else { continue };
+            let mut name = [0u16; 128];
+            let mut len = 0u32;
+            let named = activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, Some(&mut len)).is_ok();
+            names.push(if named { String::from_utf16_lossy(&name[..(len as usize).min(name.len())]) } else { "unnamed".into() });
+        }
+        CoTaskMemFree(Some(list as *const _));
+    }
+    Ok(names)
+}
+
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::H264 => MFVideoFormat_H264,
+    }
+}
+
 pub struct Writer {
     sink: IMFSinkWriter,
+    encoder: Encoder,
     video: u32,
     size: (u32, u32),
     fps: (u32, u32),
@@ -67,6 +130,7 @@ impl Writer {
         size: (u32, u32),
         fps: (u32, u32),
         codec: Codec,
+        encoder: Encoder,
         bitrate: u32,
         audio_from: Option<&Path>,
         loops: usize,
@@ -80,9 +144,9 @@ impl Writer {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 3)?;
             let attrs = attrs.context("attributes")?;
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, (encoder == Encoder::Hardware) as u32)?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-            let _ = std::fs::remove_file(path);
+            claim(path)?;
             let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attrs)
                 .with_context(|| format!("couldn't write {}", path.display()))?;
 
@@ -90,17 +154,17 @@ impl Writer {
             let rate = (fps.0 as u64) << 32 | fps.1 as u64;
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, if codec == Codec::Hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
+            out.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, frame_size)?;
             out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1)?;
-            let video = sink.AddStream(&out).context(if codec == Codec::Hevc {
+            let video = sink.AddStream(&out).context(EncoderFailure(if codec == Codec::Hevc {
                 "no HEVC encoder on this PC (Windows needs the HEVC Video Extensions)"
             } else {
                 "no H.264 encoder"
-            })?;
+            }))?;
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -110,7 +174,9 @@ impl Writer {
             input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1)?;
             // Positive stride: rows top to bottom.
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, w * 4)?;
-            sink.SetInputMediaType(video, &input, None).context("the encoder won't take RGB frames")?;
+            staged(encoder, "setup")
+                .and_then(|_| sink.SetInputMediaType(video, &input, None))
+                .context(EncoderFailure("the encoder won't take RGB frames"))?;
 
             let mut audio = None;
             if let Some(src) = audio_from {
@@ -132,8 +198,8 @@ impl Writer {
                     }
                 }
             }
-            sink.BeginWriting().context("couldn't start writing")?;
-            Ok(Self { sink, video, size, fps, frame: 0, audio })
+            sink.BeginWriting().context(EncoderFailure("couldn't start writing"))?;
+            Ok(Self { sink, encoder, video, size, fps, frame: 0, audio })
         }
     }
 
@@ -162,7 +228,9 @@ impl Writer {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(t0)?;
             sample.SetSampleDuration(t1 - t0)?;
-            self.sink.WriteSample(self.video, &sample).context("encode")?;
+            staged(self.encoder, &(self.frame + 1).to_string())
+                .and_then(|_| self.sink.WriteSample(self.video, &sample))
+                .context(EncoderFailure("encode"))?;
         }
         self.frame += 1;
         self.pump_audio(t1)
@@ -198,7 +266,9 @@ impl Writer {
             let at = stamp - start + a.pass as i64 * a.clip;
             unsafe {
                 sample.SetSampleTime(at)?;
-                self.sink.WriteSample(a.stream, &sample).context("encode sound")?;
+                // (The sink works on its own threads: the video encoder's
+                // failure can come back from whichever call is next.)
+                self.sink.WriteSample(a.stream, &sample).context(EncoderFailure("encode sound"))?;
             }
             if at >= until {
                 break;
@@ -210,6 +280,8 @@ impl Writer {
     pub fn finish(mut self) -> Result<()> {
         // The rest of the sound, then close the file.
         self.pump_audio(i64::MAX)?;
-        unsafe { self.sink.Finalize().context("couldn't finish the file") }
+        staged(self.encoder, "finish")
+            .and_then(|_| unsafe { self.sink.Finalize() })
+            .context(EncoderFailure("couldn't finish the file"))
     }
 }

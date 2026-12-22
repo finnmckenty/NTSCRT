@@ -167,8 +167,9 @@ pub fn watch_window(state: &eframe::egui_wgpu::RenderState) {
 /// what it has, and what this app holds of what Windows will let it hold
 /// (whichever of DirectX 12, Vulkan and OpenGL the app draws with: Windows
 /// counts them together). A card short of memory is one way to lose a
-/// device, and nothing in the log said how much there was. Call it on one
-/// thread (the window's): it keeps the adapters it found there.
+/// device, and nothing in the log said how much there was. It keeps the
+/// adapters it found for the thread that asked: call it on the window's, or
+/// once (an export that failed, export.rs).
 pub fn video_memory() -> Option<String> {
     #[cfg(windows)]
     unsafe {

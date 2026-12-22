@@ -381,8 +381,15 @@ fn run_job(job: export::Job, report: bool) -> CliResult<String> {
     let p = progress.clone();
     let worker = std::thread::spawn(move || export::run(job, p).map_err(|e| format!("{e:#}")));
     let mut reporter = ProgressReporter::new();
+    let mut again = false;
     while !worker.is_finished() {
         std::thread::sleep(Duration::from_millis(100));
+        if !again && progress.again.load(Ordering::Relaxed) {
+            // Counted from here: the first try's time says nothing of this one's.
+            again = true;
+            log(export::AGAIN);
+            reporter = ProgressReporter::new();
+        }
         if report {
             reporter.report(progress.done.load(Ordering::Relaxed) as f64 / 1000.0);
         }

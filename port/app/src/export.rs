@@ -2,18 +2,24 @@
 //! running): PNG, MP4 (H.264/HEVC through Media Foundation, with the clip's
 //! sound) and GIF. Frame by frame as the Mac's exporters do: a clip's frame
 //! n is seeded n + 1; a still becomes a video `seconds` long.
+//!
+//! An MP4 whose encoder fails is made again with Windows' own (`retrying`),
+//! and every export that fails is written to the crash log with what it was
+//! doing and the memory there was (issue #34: "out of memory" after two or
+//! three exports, and nothing to say whose memory).
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ntscrt_engine::crop::Crop;
 use std::collections::HashMap;
 
 use ntscrt_engine::timeline::{Evaluator, Keyframe, ShaderMeta};
 use ntscrt_engine::{ntsc_values_json, DownscaleSpec, Engine, HowlRender, Image, NtscSetting, NtscSettings, Settings};
-use ntscrt_media::{Codec, VideoReader, VideoWriter};
+use ntscrt_media::{Codec, Encoder, VideoReader, VideoWriter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -67,10 +73,165 @@ pub struct Progress {
     /// Thousandths done.
     pub done: AtomicU32,
     pub cancel: AtomicBool,
+    /// The encoder failed, and the export has started over with Windows' own.
+    pub again: AtomicBool,
 }
 
+/// What the window says while an export is on its second try.
+pub const AGAIN: &str = "The video encoder failed. Starting over with Windows' own encoder, which is slower.";
+
+/// What an export is doing, for the log when it fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Device,
+    Open,
+    Encoder,
+    /// Frame n of so many (from 1).
+    Render(usize, usize),
+    Write(usize, usize),
+    Finish,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Step::Device => f.write_str("starting the graphics device"),
+            Step::Open => f.write_str("opening the picture or clip"),
+            Step::Encoder => f.write_str("starting the video encoder"),
+            Step::Render(n, of) => write!(f, "rendering frame {n} of {of}"),
+            Step::Write(n, of) => write!(f, "writing frame {n} of {of}"),
+            Step::Finish => f.write_str("finishing the file"),
+        }
+    }
+}
+
+/// An export that failed: why, at what, and the memory there was while it
+/// still held what it was using.
+struct Failure {
+    error: anyhow::Error,
+    step: Step,
+    /// The graphics adapter it rendered on, once there was one.
+    device: Option<String>,
+    memory: String,
+}
+
+/// Exports started since the app was.
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
 pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
-    let mut engine = Engine::new()?;
+    let nth = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
+    retrying(&progress, |encoder| attempt(&job, &progress, encoder), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
+        if progress.cancel.load(Ordering::Relaxed) {
+            return e;
+        }
+        anyhow!("{e:#} (details in {})", crate::crash::log_path().display())
+    })
+}
+
+/// Try with the graphics card's encoder; if the encoder is what failed, the
+/// whole export again with Windows' own. (From the first frame: the
+/// encoder's trouble can come back many frames after the one that caused
+/// it, or only as the file is closed, and what was written by then is no
+/// use.) Each failure is logged; a canceled export is none.
+fn retrying(
+    progress: &Progress,
+    mut attempt: impl FnMut(Encoder) -> std::result::Result<String, Failure>,
+    mut log: impl FnMut(&Failure, Encoder),
+) -> Result<String> {
+    let first = match attempt(Encoder::Hardware) {
+        Ok(said) => return Ok(said),
+        Err(failure) => failure,
+    };
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err(first.error);
+    }
+    log(&first, Encoder::Hardware);
+    if !ntscrt_media::encoder_failed(&first.error) {
+        return Err(first.error);
+    }
+    progress.done.store(0, Ordering::Relaxed);
+    progress.again.store(true, Ordering::Relaxed);
+    let second = match attempt(Encoder::Software) {
+        Ok(said) => return Ok(format!("{said}. The video encoder failed on the first try, so Windows' own encoder made this file.")),
+        Err(failure) => failure,
+    };
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err(second.error);
+    }
+    log(&second, Encoder::Software);
+    // (No encoder for this codec at all: said once.)
+    let (one, two) = (format!("{:#}", first.error), format!("{:#}", second.error));
+    Err(if one == two { first.error } else { anyhow!("{one}; and with Windows' own encoder: {two}") })
+}
+
+/// A failed export's entry in the crash log. People post that file, so it
+/// says what kind of file was being made and not where or of what.
+fn entry(job: &Job, nth: u32, failure: &Failure, encoder: Encoder) -> String {
+    let mut error = format!("{:#}", failure.error);
+    let source = match &job.media {
+        Media::Video(p) => Some(p),
+        Media::Still(_) => None,
+    };
+    for path in std::iter::once(&job.path).chain(source) {
+        let path = path.display().to_string();
+        if !path.is_empty() {
+            error = error.replace(&path, "<file>");
+        }
+    }
+    let kind = match job.format {
+        Format::Png => "PNG",
+        Format::Mp4(Codec::H264) => "MP4 (H.264)",
+        Format::Mp4(Codec::Hevc) => "MP4 (HEVC)",
+        Format::Gif => "GIF",
+        Format::Frames => "Screen Loop draft",
+    };
+    let mut lines = vec![
+        format!("export {nth} of this run failed while {}: {error}", failure.step),
+        format!("  {kind}, {} × {}, from a {}", job.size.0, job.size.1, if source.is_some() { "video" } else { "still" }),
+    ];
+    if let Format::Mp4(codec) = job.format {
+        let with = match encoder {
+            Encoder::Hardware => "the graphics card's, if it has one",
+            Encoder::Software => "Windows' own",
+        };
+        let has = match ntscrt_media::hardware_encoders(codec) {
+            Some(names) if names.is_empty() => "none".to_string(),
+            Some(names) => names.join(", "),
+            None => "not known".to_string(),
+        };
+        lines.push(format!("  encoder: {with}; graphics card encoders on this PC: {has}"));
+    }
+    lines.push(format!("  rendering on: {}", failure.device.as_deref().unwrap_or("no device yet")));
+    lines.push(format!("  memory then: {}", failure.memory));
+    if encoder == Encoder::Hardware && ntscrt_media::encoder_failed(&failure.error) {
+        lines.push("  starting over with Windows' own encoder (another entry follows if that fails too)".into());
+    }
+    lines.join("\n")
+}
+
+/// The memory there is: each graphics card's, and the PC's.
+fn memory_now() -> String {
+    let said: Vec<String> = [crate::recover::video_memory(), crate::frame_cache::memory_left()].into_iter().flatten().collect();
+    if said.is_empty() { "not known".into() } else { said.join("; ") }
+}
+
+/// One try at the export. On a failure the memory is read before anything
+/// it used is let go.
+fn attempt(job: &Job, progress: &Progress, encoder: Encoder) -> std::result::Result<String, Failure> {
+    let step = Cell::new(Step::Device);
+    let failed = |error, engine: Option<&Engine>| Failure {
+        error,
+        step: step.get(),
+        device: engine.map(|e| format!("{} ({:?})", e.adapter_info().name, e.adapter_info().backend)),
+        memory: memory_now(),
+    };
+    let mut engine = Engine::new().map_err(|e| failed(e, None))?;
+    let mut writer = None;
+    make(job, progress, encoder, &step, &mut engine, &mut writer).map_err(|e| failed(e, Some(&engine)))
+}
+
+fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, engine: &mut Engine, writer: &mut Option<VideoWriter>) -> Result<String> {
+    step.set(Step::Open);
     let mut reader = match &job.media {
         Media::Video(p) => Some(VideoReader::open(p)?),
         Media::Still(_) => None,
@@ -203,8 +364,10 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
             if let Some(g) = s.glitch.as_mut() {
                 g.history = history;
             }
+            step.set(Step::Render(1, 1));
             engine.set_source(pic);
             let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
+            step.set(Step::Finish);
             image::RgbaImage::from_raw(img.width, img.height, img.rgba).context("image")?.save(&job.path)?;
             progress.done.store(1000, Ordering::Relaxed);
             Ok(format!("Saved {} ({} × {})", job.path.display(), job.size.0, job.size.1))
@@ -219,12 +382,13 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
             };
             // A draft stops early, so it goes without the clip's sound.
             let audio = if job.frame_limit.is_some() { None } else { audio };
-            let mut writer = match job.format {
-                Format::Mp4(codec) => Some(VideoWriter::create(&job.path, job.size, fps, codec, job.bitrate, audio.as_deref(), loops)?),
-                _ => None,
-            };
+            if let Format::Mp4(codec) = job.format {
+                step.set(Step::Encoder);
+                *writer = Some(VideoWriter::create(&job.path, job.size, fps, codec, encoder, job.bitrate, audio.as_deref(), loops)?);
+            }
             let total = (frames * loops).min(limit);
             for i in 0..total {
+                step.set(Step::Render(i + 1, total));
                 let clip_frame = i % frames;
                 // Each pass renders the same frames again (seeded alike).
                 // The Digital stage: a clip's frame at its rate (the Mac's
@@ -236,17 +400,19 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
                 // The camera's clock: a clip's frame at its own rate (the
                 // Mac's frameIndex / frameRate), a still's at the still's.
                 let camera_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
-                source(&mut engine, &s, pic, i as f64 / camera_fps, camera_fps)?;
+                source(engine, &s, pic, i as f64 / camera_fps, camera_fps)?;
                 let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
                 engine.howl_advance();
-                match (&mut writer, &job.sink) {
+                step.set(Step::Write(i + 1, total));
+                match (writer.as_mut(), &job.sink) {
                     (Some(w), _) => w.write(&img.rgba)?,
                     (None, Some(sink)) => sink.lock().expect("sink").push(img),
                     _ => {}
                 }
                 tick(i, total)?;
             }
-            if let Some(w) = writer {
+            step.set(Step::Finish);
+            if let Some(w) = writer.take() {
                 w.finish()?;
             }
             Ok(format!("Saved {} ({} × {}, {total} frames)", job.path.display(), job.size.0, job.size.1))
@@ -271,6 +437,7 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
             // GIF delays are whole hundredths of a second.
             let delay = (100.0 / gif_fps).round() as u16;
             for i in 0..frames {
+                step.set(Step::Render(i + 1, frames));
                 let f = clip_frame(i);
                 let seed = if info.is_some() { f + 1 } else { i + 1 };
                 // A clip's own frame number (GIFs skip frames) at its rate; a
@@ -286,9 +453,10 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
                 };
                 animate(&mut s, i as f64 / frames.saturating_sub(1).max(1) as f64, seconds);
                 let camera_fps = info.map_or(gif_fps, |v| (v.fps as f32).max(1.0) as f64);
-                source(&mut engine, &s, pic, seconds, camera_fps)?;
+                source(engine, &s, pic, seconds, camera_fps)?;
                 let mut img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
                 engine.howl_advance();
+                step.set(Step::Write(i + 1, frames));
                 let mut frame = gif::Frame::from_rgba_speed(w, h, &mut img.rgba, 10);
                 frame.delay = delay;
                 enc.write_frame(&frame)?;
@@ -298,5 +466,115 @@ pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
             let bytes = std::fs::metadata(&job.path).map(|m| m.len()).unwrap_or(0);
             Ok(format!("Saved {} ({} × {}, {frames} frames, {:.1} MB)", job.path.display(), w, h, bytes as f64 / 1e6))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntscrt_media::EncoderFailure;
+
+    fn failure(error: anyhow::Error) -> Failure {
+        Failure { error, step: Step::Write(3, 12), device: Some("Test card (Dx12)".into()), memory: "Test card: 8000 MB".into() }
+    }
+
+    fn refused(what: &str) -> Failure {
+        failure(Err::<(), _>(std::io::Error::other(what.to_string())).context(EncoderFailure("encode")).unwrap_err())
+    }
+
+    /// Run `retrying` over these answers; what it said, which encoders were
+    /// asked for, and how many failures were logged.
+    fn tried(progress: &Progress, answers: Vec<std::result::Result<String, Failure>>) -> (Result<String>, Vec<Encoder>, usize) {
+        let (mut asked, mut logged) = (Vec::new(), 0);
+        let mut answers = answers.into_iter();
+        let said = retrying(
+            progress,
+            |encoder| {
+                asked.push(encoder);
+                answers.next().expect("no more tries than answers")
+            },
+            |_, _| logged += 1,
+        );
+        (said, asked, logged)
+    }
+
+    #[test]
+    fn an_encoder_that_fails_is_replaced_by_windows_own() {
+        let progress = Progress::default();
+        progress.done.store(1000, Ordering::Relaxed);
+        let (said, asked, logged) = tried(&progress, vec![Err(refused("not enough memory")), Ok("Saved a.mp4".into())]);
+        assert_eq!(asked, [Encoder::Hardware, Encoder::Software]);
+        assert_eq!(logged, 1, "the first failure is still written down");
+        assert!(said.unwrap().starts_with("Saved a.mp4. The video encoder failed on the first try"));
+        assert!(progress.again.load(Ordering::Relaxed));
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0, "it starts over");
+    }
+
+    #[test]
+    fn nothing_else_is_tried_again() {
+        let progress = Progress::default();
+        let (said, asked, logged) = tried(&progress, vec![Ok("Saved".into())]);
+        assert_eq!((said.unwrap().as_str(), asked.len(), logged), ("Saved", 1, 0));
+        let (said, asked, logged) = tried(&progress, vec![Err(failure(anyhow!("the graphics device was lost")))]);
+        assert_eq!((said.unwrap_err().to_string().as_str(), asked.len(), logged), ("the graphics device was lost", 1, 1));
+        assert!(!progress.again.load(Ordering::Relaxed));
+    }
+
+    /// Canceled is not failed: no second try and nothing in the log, even
+    /// when the encoder is what noticed.
+    #[test]
+    fn a_canceled_export_is_not_a_failed_one() {
+        let progress = Progress::default();
+        progress.cancel.store(true, Ordering::Relaxed);
+        let (said, asked, logged) = tried(&progress, vec![Err(refused("stopped"))]);
+        assert!(said.is_err());
+        assert_eq!((asked.len(), logged), (1, 0));
+    }
+
+    #[test]
+    fn both_encoders_failing_says_both_reasons() {
+        let (said, _, logged) = tried(&Progress::default(), vec![Err(refused("not enough memory")), Err(refused("too large"))]);
+        assert_eq!(said.unwrap_err().to_string(), "encode: not enough memory; and with Windows' own encoder: encode: too large");
+        assert_eq!(logged, 2);
+        // (No encoder at all fails the same way twice.)
+        let (said, _, _) = tried(&Progress::default(), vec![Err(refused("none")), Err(refused("none"))]);
+        assert_eq!(format!("{:#}", said.unwrap_err()), "encode: none");
+    }
+
+    fn job(path: &str, media: Media) -> Job {
+        Job {
+            format: Format::Mp4(Codec::H264),
+            path: path.into(),
+            size: (640, 480),
+            media,
+            crop: None,
+            settings: Settings { ntsc: None, downscale: None, shader: None, frame: 1, glitch: None, digital: None },
+            png_frame: 1,
+            png_t: 0.0,
+            bitrate: 1_000_000,
+            loops: 1,
+            still_seconds: 1.0,
+            still_fps: 30,
+            gif_fps: 15,
+            timeline: None,
+            howl: None,
+            frame_limit: None,
+            sink: None,
+        }
+    }
+
+    /// The entry says what failed, at what and with what memory, and not
+    /// whose files they were.
+    #[test]
+    fn the_entry_says_the_step_and_no_file_names() {
+        let job = job("/Users/someone/Private/out.mp4", Media::Video("/Users/someone/Private/holiday.mov".into()));
+        let e = failure(anyhow!("couldn't write /Users/someone/Private/out.mp4 from /Users/someone/Private/holiday.mov"));
+        let said = entry(&job, 3, &e, Encoder::Hardware);
+        assert!(said.starts_with("export 3 of this run failed while writing frame 3 of 12: couldn't write <file> from <file>\n"), "{said}");
+        assert!(said.contains("MP4 (H.264), 640 × 480, from a video") && said.contains("rendering on: Test card (Dx12)") && said.contains("memory then: Test card: 8000 MB"), "{said}");
+        assert!(!said.contains("someone") && !said.contains("starting over"), "{said}");
+        // An encoder's failure says what happens next, once.
+        assert!(entry(&job, 1, &refused("no"), Encoder::Hardware).ends_with("(another entry follows if that fails too)"));
+        assert!(!entry(&job, 1, &refused("no"), Encoder::Software).contains("starting over"));
     }
 }

@@ -106,6 +106,61 @@ pub enum Codec {
     Hevc,
 }
 
+/// Which encoder an MP4's picture goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoder {
+    /// The graphics card's, where Windows has one (else Windows' own).
+    Hardware,
+    /// Windows' own, on the processor: slower, and nothing to do with the
+    /// graphics card, its driver or how many encoders are already open.
+    Software,
+}
+
+/// What an MP4's encoder was at when it failed: the context on every error
+/// that another encoder might not have (`encoder_failed`).
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderFailure(pub &'static str);
+
+impl std::fmt::Display for EncoderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Whether this error is the encoder's, so that the same export may work
+/// with Windows' own. (A full disk comes back from the same calls, and is
+/// no encoder's doing.)
+pub fn encoder_failed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<EncoderFailure>().is_some() && !disk_full(error)
+}
+
+fn disk_full(error: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL, as HRESULTs.
+        error.chain().any(|e| e.downcast_ref::<windows::core::Error>().is_some_and(|e| matches!(e.code().0 as u32, 0x8007_0070 | 0x8007_0027)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// The names of the graphics card's encoders for this codec, for the log
+/// (None: Windows wouldn't say).
+pub fn hardware_encoders(codec: Codec) -> Option<Vec<String>> {
+    #[cfg(windows)]
+    {
+        mf_writer::hardware_encoders(codec).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = codec;
+        None
+    }
+}
+
 /// An MP4 being written: frames in order, and the source clip's audio
 /// (decoded and re-encoded as AAC, once per loop) alongside.
 pub struct VideoWriter {
@@ -116,22 +171,24 @@ pub struct VideoWriter {
 impl VideoWriter {
     /// `fps` as (numerator, denominator). `audio_from`: the clip whose
     /// sound to carry, `loops` times over.
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         path: &std::path::Path,
         size: (u32, u32),
         fps: (u32, u32),
         codec: Codec,
+        encoder: Encoder,
         bitrate: u32,
         audio_from: Option<&std::path::Path>,
         loops: usize,
     ) -> Result<Self> {
         #[cfg(windows)]
         {
-            Ok(Self { inner: mf_writer::Writer::create(path, size, fps, codec, bitrate, audio_from, loops)? })
+            Ok(Self { inner: mf_writer::Writer::create(path, size, fps, codec, encoder, bitrate, audio_from, loops)? })
         }
         #[cfg(not(windows))]
         {
-            let _ = (path, size, fps, codec, bitrate, audio_from, loops);
+            let _ = (path, size, fps, codec, encoder, bitrate, audio_from, loops);
             anyhow::bail!("MP4 export needs the Windows build (Media Foundation)")
         }
     }
@@ -295,6 +352,31 @@ mod tests {
         let odd = VideoInfo { fps_rational: (0, 0), ..clip((30, 1), 90) };
         assert_eq!(odd.frame_at(1.0), 30);
         assert!((odd.seconds(45) - 1.5).abs() < 1e-12);
+    }
+
+    /// An encoder's failure is known as one under whatever is said on top
+    /// of it, and reads as it did; other failures aren't.
+    #[test]
+    fn an_encoders_failure_is_told_from_others() {
+        use anyhow::Context;
+        let refused = || Err::<(), _>(std::io::Error::other("not enough memory"));
+        let e = refused().context(EncoderFailure("encode")).unwrap_err();
+        assert!(encoder_failed(&e));
+        assert_eq!(format!("{e:#}"), "encode: not enough memory");
+        assert!(encoder_failed(&e.context("frame 3")));
+        assert!(!encoder_failed(&refused().context("couldn't write the file").unwrap_err()));
+        assert!(!encoder_failed(&anyhow::anyhow!("cancelled")));
+    }
+
+    /// A full disk isn't the encoder's doing, though the same calls say so.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_disk_is_not_the_encoders() {
+        use anyhow::Context;
+        use windows::core::{Error, HRESULT};
+        let said = |code: u32| Err::<(), _>(Error::from_hresult(HRESULT(code as i32))).context(EncoderFailure("encode")).unwrap_err();
+        assert!(encoder_failed(&said(0x8007_000E)));
+        assert!(!encoder_failed(&said(0x8007_0070)));
     }
 
     #[test]

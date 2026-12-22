@@ -30,6 +30,7 @@ fn main() -> Result<()> {
             (info.width, info.height),
             info.fps_rational,
             ntscrt_media::Codec::H264,
+            ntscrt_media::Encoder::Hardware,
             40_000_000,
             None,
             1,
