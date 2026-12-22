@@ -43,17 +43,20 @@ fn staged(encoder: Encoder, place: &str) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// See that the file can be written, and leave none there. The sink writer
-/// doesn't say when it can't be (another program has it open, it is
-/// read-only): it takes every frame, and `Finalize` never comes back.
+/// Clear the way for the file, or say why it can't be written. The sink
+/// writer says so itself for most reasons, but not when a folder has the
+/// file's name: it takes every frame, and `Finalize` never comes back.
 fn claim(path: &Path) -> Result<()> {
     let mut tries = 0;
-    while let Err(e) = std::fs::File::create(path) {
-        // (An export's second try: the first one's sink lets go of the file
-        // on its own thread, a moment after it is dropped.)
-        tries += 1;
-        if tries > 10 || !path.is_file() {
-            return Err(e).with_context(|| format!("couldn't write {}", path.display()));
+    loop {
+        // (First, so that a read-only file is replaced like any other.)
+        let _ = std::fs::remove_file(path);
+        match std::fs::File::create(path) {
+            Ok(_) => break,
+            // An export's second try: the first one's sink lets go of the
+            // file on its own thread, a moment after it is dropped.
+            Err(_) if path.is_file() && tries < 10 => tries += 1,
+            Err(e) => return Err(e).with_context(|| format!("couldn't write {}", path.display())),
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -283,5 +286,30 @@ impl Writer {
         staged(self.encoder, "finish")
             .and_then(|_| unsafe { self.sink.Finalize() })
             .context(EncoderFailure("couldn't finish the file"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim;
+
+    #[test]
+    fn a_file_is_replaced_and_a_folder_refused() {
+        let dir = std::env::temp_dir().join(format!("ntscrt-claim-{}", std::process::id()));
+        let file = dir.join("a.mp4");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(claim(&file).is_ok());
+        std::fs::write(&file, "old").unwrap();
+        let mut rights = std::fs::metadata(&file).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&file, rights).unwrap();
+        assert!(claim(&file).is_ok(), "a read-only file is replaced");
+        assert!(!file.exists());
+        let inside = file.join("keep.txt");
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(&inside, "keep").unwrap();
+        assert!(claim(&file).is_err(), "a folder with the file's name");
+        assert!(inside.is_file(), "and what is in it stays");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
