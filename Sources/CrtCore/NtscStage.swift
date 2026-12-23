@@ -148,16 +148,22 @@ public final class NtscStage {
         if let prefilter {
             bytes.withUnsafeMutableBytes { prefilter($0.baseAddress!, w, h, rowBytes) }
         }
-        var ok = false
-        bytes.withUnsafeMutableBytes { raw in
-            ok = filter.processBGRA8(raw.baseAddress!, width: UInt(w), height: UInt(h),
-                                     rowBytes: UInt(rowBytes), frameIndex: frameIndex)
+        try bytes.withUnsafeMutableBytes { raw in
+            try processPixels(raw.baseAddress!, width: w, height: h, rowBytes: rowBytes, frameIndex: frameIndex)
         }
-        guard ok else { throw Error.processFailed }
 
         // CPU → GPU: replace() is coherent for both shared (unified memory)
         // and managed (Metal uploads the dirtied region) textures.
         tex.replace(region: region, mipmapLevel: 0, withBytes: bytes, bytesPerRow: rowBytes)
         return tex
+    }
+
+    /// A movie's CPU-visible pixels already live in the texture the GPU will read.
+    func processPixels(_ pixels: UnsafeMutableRawPointer, width: Int, height: Int,
+                       rowBytes: Int, frameIndex: Int) throws {
+        guard filter.processBGRA8(pixels, width: UInt(width), height: UInt(height),
+                                  rowBytes: UInt(rowBytes), frameIndex: frameIndex) else {
+            throw Error.processFailed
+        }
     }
 }

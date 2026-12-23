@@ -288,7 +288,7 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
             (Media::Still(img), _) => img.clone(),
             _ => bail!("nothing to export"),
         };
-        let pic = job.crop.map_or(pic.clone(), |c| c.apply(&pic));
+        let pic = match job.crop { Some(c) => c.apply(&pic), None => pic };
         let mut s = job.settings.clone();
         if let Some(d) = s.downscale {
             let spec = DownscaleSpec::for_width(d.width, (pic.width, pic.height), d.method);
@@ -387,29 +387,59 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 *writer = Some(VideoWriter::create(&job.path, job.size, fps, codec, encoder, job.bitrate, audio.as_deref(), loops)?);
             }
             let total = (frames * loops).min(limit);
-            for i in 0..total {
-                step.set(Step::Render(i + 1, total));
+            let pipeline = job.howl.is_none() && writer.is_some();
+            let mut digital = ntscrt_engine::codec::DigitalVideoRenderer::new();
+            let mut prepare = |i: usize, clip: &mut Option<crate::clip_frames::ClipFrames>| -> Result<(Settings, Image)> {
                 let clip_frame = i % frames;
                 // Each pass renders the same frames again (seeded alike).
                 // The Digital stage: a clip's frame at its rate (the Mac's
                 // passFrame), a still's at the still's rate.
                 let digital_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
-                let (mut s, pic) = picture(clip_frame, clip_frame + 1, Some((clip_frame as i64, digital_fps)))?;
+                let (mut s, mut pic) = picture(clip_frame, clip_frame + 1, Some((clip_frame as i64, digital_fps)))?;
                 let seconds = i as f64 * fps.1 as f64 / fps.0 as f64;
                 animate(&mut s, clip_frame as f64 / frames.saturating_sub(1).max(1) as f64, seconds);
-                // The camera's clock: a clip's frame at its own rate (the
-                // Mac's frameIndex / frameRate), a still's at the still's.
-                let camera_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
-                source(engine, &s, pic, i as f64 / camera_fps, camera_fps)?;
-                let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
-                engine.howl_advance();
-                step.set(Step::Write(i + 1, total));
-                match (writer.as_mut(), &job.sink) {
-                    (Some(w), _) => w.write(&img.rgba)?,
-                    (None, Some(sink)) => sink.lock().expect("sink").push(img),
-                    _ => {}
+                if pipeline {
+                    // This frame belongs only to the export. Process it in
+                    // place and keep a single codec across loop boundaries.
+                    crate::clip_frames::with_visitor(clip, |v| ntscrt_engine::cpu_stages(&mut digital, &s, &mut pic, v))?;
                 }
-                tick(i, total)?;
+                Ok((s, pic))
+            };
+            // Screen Loop feeds the previous TV picture back into the camera.
+            // Drafts also keep their whole Image rather than writing a file.
+            if pipeline {
+                let w = writer.as_mut().expect("movie writer");
+                step.set(Step::Render(1, total));
+                let mut next = (total > 0).then(|| prepare(0, &mut clip));
+                for i in 0..total {
+                    step.set(Step::Render(i + 1, total));
+                    let (s, pic) = next.take().expect("prepared frame")?;
+                    next = engine.movie_frame(pic, &s, job.size, || {
+                        (i + 1 < total && !progress.cancel.load(Ordering::Relaxed)).then(|| prepare(i + 1, &mut clip))
+                    }, |rgba| {
+                        step.set(Step::Write(i + 1, total));
+                        w.write(rgba)
+                    })?;
+                    tick(i, total)?;
+                }
+            } else {
+                for i in 0..total {
+                    step.set(Step::Render(i + 1, total));
+                    let (s, pic) = prepare(i, &mut clip)?;
+                    // The camera's clock: a clip's frame at its own rate (the
+                    // Mac's frameIndex / frameRate), a still's at the still's.
+                    let camera_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
+                    source(engine, &s, pic, i as f64 / camera_fps, camera_fps)?;
+                    let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
+                    engine.howl_advance();
+                    step.set(Step::Write(i + 1, total));
+                    match (writer.as_mut(), &job.sink) {
+                        (Some(w), _) => w.write(&img.rgba)?,
+                        (None, Some(sink)) => sink.lock().expect("sink").push(img),
+                        _ => {}
+                    }
+                    tick(i, total)?;
+                }
             }
             step.set(Step::Finish);
             if let Some(w) = writer.take() {

@@ -412,13 +412,8 @@ final class DigitalVideoTests: XCTestCase {
         let px = frame(0)
         // (Fields default to One field — the stage's look, not neutral —
         // so they're set to Progressive here.)
-        var small = DigitalVideoRenderer.scale(UnsafeMutableRawPointer(mutating: px), width: size.width,
-                                               height: size.height, rowBytes: size.width * 4,
-                                               to: capture, optics: DigitalSettings(values: ["fields": 0]))
-        let viaVImage = small
-        small = DigitalVideoRenderer.scale(UnsafeMutableRawPointer(mutating: px), width: size.width,
-                                           height: size.height, rowBytes: size.width * 4, to: capture,
-                                           optics: DigitalSettings(values: ["aliasing": 0, "fields": 0]))
+        let viaVImage = scaled(px, ["fields": 0])
+        let small = scaled(px, ["aliasing": 0, "fields": 0])
         XCTAssertTrue(small == viaVImage)
         let a = camera(small, capture.width, capture.height, [:])
         let b = camera(small, capture.width, capture.height, ["ccd_response": 0, "white_balance": 0, "tint": 0,
@@ -563,10 +558,19 @@ final class DigitalVideoTests: XCTestCase {
         return px
     }
 
+    // Keep the array storage alive through the full scale call in optimized builds.
+    private func scaled(_ px: [UInt8], _ values: [String: Double],
+                        from: (width: Int, height: Int)? = nil, to: (Int, Int)? = nil) -> [UInt8] {
+        let source = from ?? size
+        return px.withUnsafeBytes { bytes in
+            DigitalVideoRenderer.scale(UnsafeMutableRawPointer(mutating: bytes.baseAddress!),
+                                       width: source.width, height: source.height, rowBytes: source.width * 4,
+                                       to: to ?? capture, optics: DigitalSettings(values: values))
+        }
+    }
+
     func sampled(_ px: [UInt8], _ aliasing: Double, w: Int = 640, h: Int = 64) -> [UInt8] {
-        DigitalVideoRenderer.scale(UnsafeMutableRawPointer(mutating: px), width: w, height: h,
-                                   rowBytes: w * 4, to: (160, 16),
-                                   optics: DigitalSettings(values: ["aliasing": aliasing]))
+        scaled(px, ["aliasing": aliasing], from: (w, h), to: (160, 16))
     }
 
     func testAliasingTurnsFineStripesIntoFalseColor() {
@@ -602,9 +606,7 @@ final class DigitalVideoTests: XCTestCase {
     }
 
     func testOneFieldDoublesEveryOtherLine() {
-        let small = DigitalVideoRenderer.scale(UnsafeMutableRawPointer(mutating: frame(3)), width: size.width,
-                                               height: size.height, rowBytes: size.width * 4, to: capture,
-                                               optics: DigitalSettings(values: ["fields": 1]))
+        let small = scaled(frame(3), ["fields": 1])
         let rowBytes = capture.width * 4
         for y in stride(from: 0, to: capture.height - 1, by: 2) {
             XCTAssertTrue(small[(y * rowBytes)..<((y + 1) * rowBytes)] == small[((y + 1) * rowBytes)..<((y + 2) * rowBytes)])

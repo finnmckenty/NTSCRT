@@ -293,8 +293,8 @@ public final class VcrStage {
         self.device = device
         let library = try device.makeLibrary(source: Self.metalSource, options: nil)
         var p: [String: MTLComputePipelineState] = [:]
-        for name in ["vcr_record", "vcr_tape", "vcr_magnet", "vcr_play", "vcr_fmband",
-                     "vcr_line", "vcr_comb", "vcr_acc", "vcr_out"] {
+        for name in ["vcr_input", "vcr_record", "vcr_tape", "vcr_magnet", "vcr_play", "vcr_fmband",
+                     "vcr_demod", "vcr_line", "vcr_comb", "vcr_burst", "vcr_acc", "vcr_out"] {
             guard let fn = library.makeFunction(name: name) else {
                 throw NSError(domain: "VcrStage", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "missing kernel \(name)"])
@@ -503,10 +503,10 @@ public final class VcrStage {
               let enc = cb.makeComputeCommandEncoder()
         else { return }
 
-        func perRow(_ name: String) {
+        func perRow(_ name: String, lanes: Int = 1) {
             let p = pipes[name]!
             enc.setComputePipelineState(p)
-            enc.dispatchThreads(MTLSize(width: rows, height: 1, depth: 1),
+            enc.dispatchThreads(MTLSize(width: rows, height: lanes, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: min(32, p.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         }
         func grid(_ name: String, _ w: Int, _ h: Int) {
@@ -536,13 +536,16 @@ public final class VcrStage {
         enc.setTexture(input, index: 0)
         enc.setTexture(output, index: 1)
 
-        perRow("vcr_record")
+        grid("vcr_input", n, rows)
+        perRow("vcr_record", lanes: plan.linked ? 2 : 1)
         grid("vcr_tape", segs, rows)
         grid("vcr_magnet", n, rows)
         grid("vcr_play", n, rows)
-        grid("vcr_fmband", n, rows)
-        perRow("vcr_line")
-        perRow("vcr_comb")
+        grid("vcr_fmband", (n + 3) / 4, rows)
+        grid("vcr_demod", n, rows)
+        perRow("vcr_line", lanes: 3)
+        grid("vcr_comb", n, rows)
+        perRow("vcr_burst")
         let acc = pipes["vcr_acc"]!
         enc.setComputePipelineState(acc)
         enc.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1),
@@ -886,78 +889,99 @@ public final class VcrStage {
         return r;
     }
 
-    // ---- 1: record each line (one thread per row, along the line) ----
+    // ---- 1: sample the incoming signal in parallel ----
+    // Borrow playback's luma/chroma buffers until vcr_demod. A first
+    // recording needs no composite separation. Write its Y and IQ directly.
+    kernel void vcr_input(constant VcrU& U [[buffer(0)]],
+                          device float* rf [[buffer(2)]],
+                          device float* inputY [[buffer(7)]],
+                          device float2* inputC [[buffer(8)]],
+                          device float2* iq [[buffer(13)]],
+                          texture2d<float, access::read> src [[texture(0)]],
+                          uint2 gid [[thread_position_in_grid]])
+    {
+        uint i = gid.x, y = gid.y;
+        if (i >= U.n || y >= U.rows) return;
+        int w = int(U.width);
+        uint j = y * U.n + i;
+        float u = (float(i) + 0.5) * U.dt;
+        float ire = 0.0;
+        float2 c = float2(0.0);
+        if (u < SYNC_END) ire = -40.0;
+        else if (u < ACT_S) {
+            if (u >= BURST_S && u < BURST_E) c = BURST_DIR * U.burstAmp;
+        } else if (u < ACT_S + ACT_L) {
+            float xs = (u - ACT_S) / U.usPerPixel - 0.5;
+            float x0 = floor(xs);
+            float f = xs - x0;
+            int ix = int(x0);
+            float3 a = src.read(uint2(uint(clamp(ix, 0, w - 1)), y)).rgb;
+            float3 b = src.read(uint2(uint(clamp(ix + 1, 0, w - 1)), y)).rgb;
+            float3 q = rgb2yiq(mix(a, b, f));
+            ire = 7.5 + 92.5 * q.x;
+            c = q.yz;
+        }
+        if (U.link != 0u) {
+            // A copy arrives over composite: color on the 3.58 MHz
+            // subcarrier, inverted on alternate lines. The recorder traps
+            // it out of the picture and demodulates it for the color.
+            float th = 0.78539816 * float(i & 7u) + 3.14159265 * float(y & 1u);
+            float cs = cos(th), sn = sin(th);
+            float comp = ire + 92.5 * (c.x * cs + c.y * sn);
+            inputY[j] = comp;
+            inputC[j] = (2.0 / 92.5) * comp * float2(cs, sn);
+        } else {
+            rf[j] = ire;
+            iq[j] = c;
+        }
+    }
+
+    // Only the recursive filters and FM phase need scan order. On a
+    // copy, run the two independent signal paths concurrently.
     kernel void vcr_record(constant VcrU& U [[buffer(0)]],
                            device float* rf [[buffer(2)]],
+                           device const float* inputY [[buffer(7)]],
+                           device const float2* inputC [[buffer(8)]],
                            device float2* iq [[buffer(13)]],
-                           texture2d<float, access::read> src [[texture(0)]],
-                           uint y [[thread_position_in_grid]])
+                           uint2 gid [[thread_position_in_grid]])
     {
+        uint y = gid.x;
         if (y >= U.rows) return;
-        int w = int(U.width);
         uint row = y * U.n;
-        // First the signal arriving at the deck (IRE into rf, chroma into
-        // iq), then, in place, what the deck records of it.
-        // A copy: the deck's composite input (see VcrStage.inputTrap).
-        float4 sTrap = float4(-40.0), sI1 = float4(0.0), sI2 = float4(0.0), sQ1 = float4(0.0), sQ2 = float4(0.0);
-        float ring[32];
-        for (int k = 0; k < 32; k++) ring[k] = -40.0;
-        // The color filters lag by `lag`; the deck delays the picture to
-        // match (lumaDelay, which misses by a little), and everything is
-        // timed from sync, so the lag itself goes.
-        uint lag = U.link != 0u ? 13u : 0u;           // VcrStage.inputChromaDelay
-        for (uint i = 0; i < U.n + lag; i++) {
-            float u = (float(min(i, U.n - 1u)) + 0.5) * U.dt;
-            float ire = 0.0;
-            float2 c = float2(0.0);
-            if (u < SYNC_END) ire = -40.0;
-            else if (u < ACT_S) {
-                if (u >= BURST_S && u < BURST_E) c = BURST_DIR * U.burstAmp;
-            } else if (u < ACT_S + ACT_L) {
-                float xs = (u - ACT_S) / U.usPerPixel - 0.5;
-                float x0 = floor(xs);
-                float f = xs - x0;
-                int ix = int(x0);
-                float3 a = src.read(uint2(uint(clamp(ix, 0, w - 1)), y)).rgb;
-                float3 b = src.read(uint2(uint(clamp(ix + 1, 0, w - 1)), y)).rgb;
-                float3 q = rgb2yiq(mix(a, b, f));
-                ire = 7.5 + 92.5 * q.x;
-                c = q.yz;
-            }
-            if (U.link != 0u) {
-                // It arrives as one composite signal, color on the 3.58 MHz
-                // subcarrier (227.5 cycles a line, so inverted line to
-                // line). The picture is what a trap at the subcarrier lets
-                // through — fine detail near it goes — and the color is what
-                // demodulating there finds, picture detail included
-                // (cross-color).
-                float th = 0.78539816 * float(i & 7u) + 3.14159265 * float(y & 1u);
-                float cs = cos(th), sn = sin(th);
-                float comp = ire + 92.5 * (c.x * cs + c.y * sn);
-                float l = bq(sTrap, comp, U.nb0, U.nb1, U.nb2, U.na1, U.na2);
-                float2 d = (2.0 / 92.5) * comp * float2(cs, sn);
+        const uint lag = \(VcrStage.inputChromaDelay)u;
+        if (gid.y == 1u) {
+            float4 sI1 = float4(0.0), sI2 = sI1, sQ1 = sI1, sQ2 = sI1;
+            for (uint i = 0; i < U.n + lag; i++) {
+                // The line ends in blanking. Flush with zero composite.
+                float2 d = i < U.n ? inputC[row + i] : float2(0.0);
                 d.x = bq(sI2, bq(sI1, d.x, U.kb0, U.kb1, U.kb2, U.ka1, U.ka2), U.kb0, U.kb1, U.kb2, U.ka1, U.ka2);
                 d.y = bq(sQ2, bq(sQ1, d.y, U.kb0, U.kb1, U.kb2, U.ka1, U.ka2), U.kb0, U.kb1, U.kb2, U.ka1, U.ka2);
-                ring[i & 31u] = l;
-                if (i < lag) continue;
-                rf[row + i - lag] = ring[(i + 32u - U.lumaDelay) & 31u];
-                iq[row + i - lag] = d;
-            } else {
-                rf[row + i] = ire;
-                iq[row + i] = c;
+                if (i >= lag) iq[row + i - lag] = d;
+            }
+            return;
+        }
+        // Align the trap output to the delayed chroma by shifting the
+        // write index. Samples before sync are at the sync tip (-40 IRE).
+        if (U.link != 0u) {
+            int shift = int(U.lumaDelay) - int(lag);
+            for (int i = 0; i < shift; i++) rf[row + uint(i)] = -40.0;
+            float4 trapState = float4(-40.0);
+            for (int i = 0; i < int(U.n) - shift; i++) {
+                float comp = i < int(U.n) ? inputY[row + uint(i)] : 0.0;
+                float l = bq(trapState, comp, U.nb0, U.nb1, U.nb2, U.na1, U.na2);
+                if (i + shift >= 0) rf[row + uint(i + shift)] = l;
             }
         }
-        // The deck's record filter: nothing above the band the format
-        // carries reaches the modulator (its sidebands would land on the
-        // color).
+        // The record low-pass precedes the modulator on formats that use it.
         if (U.recLP != 0.0) {
-            float4 s1 = float4(rf[row]), s2 = float4(rf[row]);
-            for (uint i = 0; i < U.n; i++)
+            float4 s1 = float4(rf[row]), s2 = s1;
+            for (uint i = 0; i < U.n; i++) {
                 rf[row + i] = bq(s2, bq(s1, rf[row + i], U.r1b0, U.r1b1, U.r1b2, U.r1a1, U.r1a2),
                                  U.r2b0, U.r2b1, U.r2b2, U.r2a1, U.r2a2);
+            }
         }
         float phase = 6.2831853 * tuni(U.seed ^ 0xA5A5u, U.field, int(y), 1);
-        float xPrev = rf[row], ePrev = rf[row];
+        float xPrev = rf[row], ePrev = xPrev;
         for (uint i = 0; i < U.n; i++) {
             float ire = rf[row + i];
             // Main emphasis, then the white and dark clips.
@@ -1168,12 +1192,13 @@ public final class VcrStage {
         float lv = sqrt(clamp(d / U.maxSpacing, 0.0, 1.0)) * float(U.levels - 1);
         int l0 = min(int(floor(lv)), int(U.levels) - 2);
         float t = lv - float(l0);
-        int R = int(U.reach);
+        const int R = \(VcrChannel.reach);
         uint taps = uint(2 * R + 1);
         device const float* k0 = bank + (lines[gid.y].head * U.levels + uint(l0)) * taps;
         device const float* k1 = k0 + taps;
         float acc = 0.0;
         int last = int(U.n) - 1;
+        #pragma clang loop unroll_count(8)
         for (int k = -R; k <= R; k++) {
             int j = clamp(i - k, 0, last);
             float w = mix(k0[k + R], k1[k + R], t);
@@ -1190,17 +1215,28 @@ public final class VcrStage {
                            device const float2* taps [[buffer(12)]],
                            uint2 gid [[thread_position_in_grid]])
     {
-        if (gid.x >= U.n || gid.y >= U.rows) return;
+        uint start = 4u * gid.x;
+        if (start >= U.n || gid.y >= U.rows) return;
         uint row = gid.y * U.n;
-        int i = int(gid.x);
-        int R = int(U.fmReach);
+        int i = int(start);
+        const int R = \(VcrChannel.fmReach);
         int last = int(U.n) - 1;
-        float2 acc = float2(0.0);
+        // Four adjacent outputs share 94 of 95 input samples. Slide the
+        // window one sample per tap, keeping each sum in its original order.
+        float4 window = float4(pb[row + uint(min(i + R + 1, last))],
+                               pb[row + uint(min(i + R + 2, last))],
+                               pb[row + uint(min(i + R + 3, last))], 0.0);
+        float4 re = float4(0.0), im = float4(0.0);
+        #pragma clang loop unroll_count(8)
         for (int k = -R; k <= R; k++) {
             int j = clamp(i - k, 0, last);
-            acc += taps[k + R] * pb[row + uint(j)];
+            window = float4(pb[row + uint(j)], window.xyz);
+            float2 tap = taps[k + R];
+            re += tap.x * window;
+            im += tap.y * window;
         }
-        z[row + uint(i)] = acc;
+        for (uint j = 0; j < 4u && start + j < U.n; j++)
+            z[row + start + j] = float2(re[j], im[j]);
     }
 
     inline float biquad(thread float4& s, float x, float b0, float b1, float b2, float a1, float a2) {
@@ -1210,96 +1246,24 @@ public final class VcrStage {
         return y;
     }
 
-    // ---- 6: the deck's electronics, along each line ----
-    // FM demodulation, luma low-pass (zero-phase) and de-emphasis, the
-    // dropout detector; color-under brought back to baseband (zero-phase
-    // low-pass) and its burst measured.
-    kernel void vcr_line(constant VcrU& U [[buffer(0)]],
-                         device const VcrLine* lines [[buffer(1)]],
-                         device const float* pb [[buffer(5)]],
-                         device const float2* z [[buffer(6)]],
-                         device float* luma [[buffer(7)]],
-                         device float2* chroma [[buffer(8)]],
-                         device float2* burst [[buffer(9)]],
-                         uint y [[thread_position_in_grid]])
+    // Each sample uses only the current and preceding FM values and its
+    // own playback sample. Leave the recursive filters in scan order below.
+    kernel void vcr_demod(constant VcrU& U [[buffer(0)]],
+                          device const VcrLine* lines [[buffer(1)]],
+                          device const float* pb [[buffer(5)]],
+                          device const float2* z [[buffer(6)]],
+                          device float* luma [[buffer(7)]],
+                          device float2* chroma [[buffer(8)]],
+                          uint2 gid [[thread_position_in_grid]])
     {
-        if (y >= U.rows) return;
+        uint i = gid.x, y = gid.y;
+        if (i >= U.n || y >= U.rows) return;
         uint row = y * U.n;
-        uint N = U.n;
-        // Instantaneous frequency → IRE; the dropout detector on the
-        // envelope (sign bit of luma marks a flagged sample later).
-        // The detector compares the envelope with its own recent level (a
-        // peak follower that decays over ~30 µs), so it reacts to sudden
-        // drops — a flaw, a clog — not to a uniformly weak signal, which
-        // plays as noise.
-        float2 prev = z[row];
-        float env = length(prev);
-        float ref = env;
-        for (uint i = 0; i < min(N, 120u); i++) ref = max(ref, length(z[row + i]));
-        bool flagged = false;
-        int hold = 0;
-        for (uint i = 0; i < N; i++) {
-            float2 c = z[row + i];
-            float dphi = atan2(prev.x * c.y - prev.y * c.x, prev.x * c.x + prev.y * c.y);
-            prev = c;
-            float mhz = clamp(dphi / (6.2831853 * U.dt), U.fmLo, U.fmHi);
-            luma[row + i] = (mhz - U.fmTip) * U.irePerMHz - 40.0;
-            env += DOC_STEP * (length(c) - env);
-            ref = env > ref ? ref + 0.05 * (env - ref) : ref * 0.99885;
-            // Floors against the head's own noise (a narrow LP or EP head's
-            // carrier and noise are both lower): below them it is noise.
-            float on = max(0.9 * U.noise, U.docOn * ref), off = max(1.36 * U.noise, U.docOff * ref);
-            if (flagged) {
-                if (env > off) { hold -= 1; if (hold <= 0) flagged = false; }
-                else hold = 14;
-            } else if (env < on) { flagged = true; hold = 14; }
-            chroma[row + i] = float2(flagged ? 1.0 : 0.0, 0.0);
-        }
-        // Luma: zero-phase low-pass (two sections forward, then backward),
-        // de-emphasis, and the noise canceller.
-        float4 s = float4(luma[row]), s2 = float4(luma[row]);
-        for (uint i = 0; i < N; i++)
-            luma[row + i] = biquad(s2, biquad(s, luma[row + i], U.lb0, U.lb1, U.lb2, U.la1, U.la2),
-                                   U.l2b0, U.l2b1, U.l2b2, U.l2a1, U.l2a2);
-        s = float4(luma[row + N - 1]); s2 = s;
-        for (int i = int(N) - 1; i >= 0; i--)
-            luma[row + uint(i)] = biquad(s2, biquad(s, luma[row + uint(i)], U.lb0, U.lb1, U.lb2, U.la1, U.la2),
-                                         U.l2b0, U.l2b1, U.l2b2, U.l2a1, U.l2a2);
-        float xp = luma[row], yp = luma[row], low = luma[row];
-        for (uint i = 0; i < N; i++) {
-            float x = luma[row + i];
-            float v = U.deB0 * x + U.deB1 * xp - U.deA1 * yp;
-            xp = x; yp = v;
-            luma[row + i] = v;
-            // (The canceller's low-pass, forward; chroma.y is free here.)
-            low += NC_STEP * (v - low);
-            chroma[row + i].y = low;
-        }
-        // The canceller: what lies above its corner, clipped, comes off.
-        // (Its low-pass runs both ways, as the luma filter does, so what it
-        // takes from an edge it takes evenly from both sides.)
-        low = chroma[row + N - 1].y;
-        for (int i = int(N) - 1; i >= 0; i--) {
-            low += NC_STEP * (chroma[row + uint(i)].y - low);
-            float v = luma[row + uint(i)];
-            v -= clamp(v - low, -U.ncClip, U.ncClip);
-            // Flagged samples are stored as v + 10000 (decoded in vcr_out).
-            luma[row + uint(i)] = chroma[row + uint(i)].x > 0.5 ? v + 10000.0 : v;
-            chroma[row + uint(i)].y = v;
-        }
-        // The Sharpness control: aperture correction, as decks did it —
-        // each sample against the mean of the two a fixed delay either side
-        // of it, added back (sharp: edges overshoot, fine detail and grain
-        // come up) or taken off (soft). (chroma.y holds the picture here.)
-        if (U.sharp != 0.0) {
-            int d = int(U.sharpStep), last = int(N) - 1;
-            for (int i = 0; i <= last; i++) {
-                float v = chroma[row + uint(i)].y;
-                float side = 0.5 * (chroma[row + uint(max(i - d, 0))].y + chroma[row + uint(min(i + d, last))].y);
-                v += U.sharp * (v - side);
-                luma[row + uint(i)] = chroma[row + uint(i)].x > 0.5 ? v + 10000.0 : v;
-            }
-        }
+        float2 prev = z[row + (i > 0u ? i - 1u : 0u)];
+        float2 c = z[row + i];
+        float dphi = atan2(prev.x * c.y - prev.y * c.x, prev.x * c.x + prev.y * c.y);
+        float mhz = clamp(dphi / (6.2831853 * U.dt), U.fmLo, U.fmHi);
+        luma[row + i] = (mhz - U.fmTip) * U.irePerMHz - 40.0;
         // Color-under: mix down, turning this line's phase back the way the
         // head's own track turned it, then zero-phase low-pass twice (8th
         // order).
@@ -1317,30 +1281,101 @@ public final class VcrStage {
         int q = turns(lines[y].head == 0u ? 1 : -1, int(y));
         float boost = lines[y].colorBoost, rise = lines[y].colorNoise;
         float ph0 = lines[y].colorPhase, phs = lines[y].colorSlope * U.dt;
-        for (uint i = 0; i < N; i++) {
-            float a = U.cuStep * float(i) + ph0 + phs * (float(i) + 0.5);
-            float2 cs = quarter(cos(a), sin(a), q);
-            float x = pb[row + i];
-            if (boost != 1.0) x = boost * x - (boost - rise) * U.noise * gauss(U.seed ^ 0x51u, U.field, int(i), int(y));
-            chroma[row + i] = x * float2(cs.x, -cs.y);
+        float a = U.cuStep * float(i) + ph0 + phs * (float(i) + 0.5);
+        float2 cs = quarter(cos(a), sin(a), q);
+        float x = pb[row + i];
+        if (boost != 1.0) x = boost * x - (boost - rise) * U.noise * gauss(U.seed ^ 0x51u, U.field, int(i), int(y));
+        chroma[row + i] = x * float2(cs.x, -cs.y);
+    }
+
+    // Three independent lanes per line. Reuse the record and playback
+    // buffers for the canceller and detector after demodulation.
+    kernel void vcr_line(constant VcrU& U [[buffer(0)]],
+                         device const float2* z [[buffer(6)]],
+                         device float* luma [[buffer(7)]],
+                         device float2* chroma [[buffer(8)]],
+                         device float* lowPass [[buffer(2)]],
+                         device float* flags [[buffer(5)]],
+                         uint2 gid [[thread_position_in_grid]])
+    {
+        uint y = gid.x;
+        if (y >= U.rows) return;
+        uint row = y * U.n, N = U.n;
+        if (gid.y == 1u) {
+            for (int pass = 0; pass < 2; pass++) {
+                float4 sr = float4(0.0), si = float4(0.0);
+                for (uint i = 0; i < N; i++) {
+                    float2 c = chroma[row + i];
+                    chroma[row + i] = float2(biquad(sr, c.x, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2),
+                                             biquad(si, c.y, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2));
+                }
+                sr = float4(0.0); si = float4(0.0);
+                for (int i = int(N) - 1; i >= 0; i--) {
+                    float2 c = chroma[row + uint(i)];
+                    chroma[row + uint(i)] = float2(biquad(sr, c.x, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2),
+                                                   biquad(si, c.y, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2));
+                }
+            }
+            // Mixing halves the amplitude; recover chroma units.
+            float k = 2.0 / U.chromaLevel;
+            for (uint i = 0; i < N; i++) chroma[row + i] *= k;
+            return;
         }
-        for (int pass = 0; pass < 2; pass++) {
-            float4 sr = float4(0.0), si = float4(0.0);
+        if (gid.y == 2u) {
+            // The detector compares the envelope with its own recent level (a
+            // peak follower that decays over ~30 µs), so it reacts to sudden
+            // drops — a flaw, a clog — not to a uniformly weak signal, which
+            // plays as noise.
+            float env = length(z[row]);
+            float ref = env;
+            for (uint i = 0; i < min(N, 120u); i++) ref = max(ref, length(z[row + i]));
+            bool flagged = false;
+            int hold = 0;
             for (uint i = 0; i < N; i++) {
-                float2 c = chroma[row + i];
-                chroma[row + i] = float2(biquad(sr, c.x, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2),
-                                         biquad(si, c.y, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2));
+                float2 c = z[row + i];
+                env += DOC_STEP * (length(c) - env);
+                ref = env > ref ? ref + 0.05 * (env - ref) : ref * 0.99885;
+                // Floors against the head's own noise (a narrow LP or EP head's
+                // carrier and noise are both lower): below them it is noise.
+                float on = max(0.9 * U.noise, U.docOn * ref), off = max(1.36 * U.noise, U.docOff * ref);
+                if (flagged) {
+                    if (env > off) { hold -= 1; if (hold <= 0) flagged = false; }
+                    else hold = 14;
+                } else if (env < on) { flagged = true; hold = 14; }
+                flags[row + i] = flagged ? 1.0 : 0.0;
             }
-            sr = float4(0.0); si = float4(0.0);
-            for (int i = int(N) - 1; i >= 0; i--) {
-                float2 c = chroma[row + uint(i)];
-                chroma[row + uint(i)] = float2(biquad(sr, c.x, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2),
-                                               biquad(si, c.y, U.cb0, U.cb1, U.cb2, U.ca1, U.ca2));
-            }
+            return;
         }
-        // Mixing halves the amplitude; recover chroma units.
-        float k = 2.0 / U.chromaLevel;
-        for (uint i = 0; i < N; i++) chroma[row + i] *= k;
+        // Luma: zero-phase low-pass (two sections forward, then backward),
+        // de-emphasis, and the noise canceller.
+        float4 s = float4(luma[row]), s2 = float4(luma[row]);
+        for (uint i = 0; i < N; i++)
+            luma[row + i] = biquad(s2, biquad(s, luma[row + i], U.lb0, U.lb1, U.lb2, U.la1, U.la2),
+                                   U.l2b0, U.l2b1, U.l2b2, U.l2a1, U.l2a2);
+        s = float4(luma[row + N - 1]); s2 = s;
+        for (int i = int(N) - 1; i >= 0; i--)
+            luma[row + uint(i)] = biquad(s2, biquad(s, luma[row + uint(i)], U.lb0, U.lb1, U.lb2, U.la1, U.la2),
+                                         U.l2b0, U.l2b1, U.l2b2, U.l2a1, U.l2a2);
+        float xp = luma[row], yp = luma[row], low = luma[row];
+        for (uint i = 0; i < N; i++) {
+            float x = luma[row + i];
+            float v = U.deB0 * x + U.deB1 * xp - U.deA1 * yp;
+            xp = x; yp = v;
+            luma[row + i] = v;
+            // The canceller's low-pass, forward.
+            low += NC_STEP * (v - low);
+            lowPass[row + i] = low;
+        }
+        // The canceller: what lies above its corner, clipped, comes off.
+        // (Its low-pass runs both ways, as the luma filter does, so what it
+        // takes from an edge it takes evenly from both sides.)
+        low = lowPass[row + N - 1];
+        for (int i = int(N) - 1; i >= 0; i--) {
+            low += NC_STEP * (lowPass[row + uint(i)] - low);
+            float v = luma[row + uint(i)];
+            v -= clamp(v - low, -U.ncClip, U.ncClip);
+            lowPass[row + uint(i)] = v;
+        }
     }
 
     // ---- 6b: the comb filter ----
@@ -1350,27 +1385,56 @@ public final class VcrStage {
     // recorded) comes back reversed on alternate lines, and cancels. It
     // costs half the color's vertical detail, as on every VHS deck.
     kernel void vcr_comb(constant VcrU& U [[buffer(0)]],
+                         device const float* picture [[buffer(2)]],
+                         device const float* flags [[buffer(5)]],
+                         device float* luma [[buffer(7)]],
                          device const float2* chroma [[buffer(8)]],
-                         device float2* burst [[buffer(9)]],
                          device float2* combed [[buffer(14)]],
-                         uint y [[thread_position_in_grid]])
+                         uint2 gid [[thread_position_in_grid]])
+    {
+        uint i = gid.x, y = gid.y;
+        if (i >= U.n || y >= U.rows) return;
+        // Aperture correction and dropout tagging are independent per
+        // sample once both the luma filter and detector have finished.
+        uint row = y * U.n;
+        float v = picture[row + i];
+        if (U.sharp != 0.0) {
+            uint left = i - min(i, U.sharpStep), right = min(i + U.sharpStep, U.n - 1u);
+            float side = 0.5 * (picture[row + left] + picture[row + right]);
+            v += U.sharp * (v - side);
+        }
+        luma[row + i] = flags[row + i] > 0.5 ? v + 10000.0 : v;
+        uint prev = y > 0u ? y - 1u : y;
+        combed[y * U.n + i] = 0.5 * (chroma[y * U.n + i] + chroma[prev * U.n + i]);
+    }
+
+    // Measure the burst on each line in the original summation order.
+    // The detector checks the enclosing whole samples, the average only
+    // the centers inside the gate. Only the control loop depends on y-1.
+    kernel void vcr_burst(constant VcrU& U [[buffer(0)]],
+                          device const float* luma [[buffer(7)]],
+                          device float2* burst [[buffer(9)]],
+                          device float4* color [[buffer(10)]],
+                          device const float2* combed [[buffer(14)]],
+                          uint y [[thread_position_in_grid]])
     {
         if (y >= U.rows) return;
+        uint b0 = uint((BURST_S + 0.3) / U.dt), b1 = min(U.n, uint((BURST_E - 0.3) / U.dt) + 1u);
         uint row = y * U.n, prev = (y > 0u ? y - 1u : y) * U.n;
         float2 b = float2(0.0);
         int cnt = 0;
-        for (uint i = 0; i < U.n; i++) {
-            float2 c = 0.5 * (chroma[row + i] + chroma[prev + i]);
-            combed[row + i] = c;
+        bool lost = false;
+        for (uint i = b0; i < b1; i++) {
             float u = (float(i) + 0.5) * U.dt;
-            if (u >= BURST_S + 0.3 && u < BURST_E - 0.3) { b += c; cnt++; }
+            if (u >= BURST_S + 0.3 && u < BURST_E - 0.3) { b += combed[row + i]; cnt++; }
+            lost = lost || luma[row + i] > 5000.0 || luma[prev + i] > 5000.0;
         }
         burst[y] = b / float(max(cnt, 1));
+        color[y] = float4(0.0, 0.0, 0.0, lost ? 1.0 : 0.0);
     }
 
     // ---- 7: ACC, APC and color killer, down the field ----
     kernel void vcr_acc(constant VcrU& U [[buffer(0)]],
-                        device const float* luma [[buffer(7)]],
                         device const float2* burst [[buffer(9)]],
                         device float4* color [[buffer(10)]],
                         uint tid [[thread_position_in_grid]])
@@ -1380,17 +1444,13 @@ public final class VcrStage {
         float nominal = U.burstAmp;
         float gain = 1.0, phase = 0.0, killer = 1.0, level = -1.0;
         bool on = true;
-        uint b0 = uint((BURST_S + 0.3) / U.dt), b1 = min(U.n, uint((BURST_E - 0.3) / U.dt) + 1u);
         for (uint y = 0; y < U.rows; y++) {
             // A dropout over the burst (on this line or the one the comb
             // filter averaged it with, as the dropout detector flagged it):
             // the loops hold rather than chase a burst that isn't there —
             // chasing it, ACC turned the next lines' color up as far as 20×
             // (bands of saturated color behind every big flaw).
-            bool lost = false;
-            uint prev = y > 0u ? y - 1u : y;
-            for (uint i = b0; i < b1 && !lost; i++)
-                lost = luma[y * U.n + i] > 5000.0 || luma[prev * U.n + i] > 5000.0;
+            bool lost = color[y].w > 0.5;
             float2 b = burst[y];
             float mag = length(b);
             // Nor do they follow a burst that dips for a line or two (a

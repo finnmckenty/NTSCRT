@@ -278,6 +278,7 @@ public final class VideoSource {
             public let presentationTime: CMTime
             // Hold the underlying CVPixelBuffer alive until the texture is consumed.
             let _retain: CVPixelBuffer
+            let _cvTexture: CVMetalTexture?
             /// The cropped copy's memory, when the reader crops.
             let cropped: (buffer: MTLBuffer, rowBytes: Int)?
 
@@ -287,7 +288,7 @@ public final class VideoSource {
                 if let cropped {
                     return body(cropped.buffer.contents(), texture.width, texture.height, cropped.rowBytes)
                 }
-                CVPixelBufferLockBaseAddress(_retain, .readOnly)
+                guard CVPixelBufferLockBaseAddress(_retain, .readOnly) == kCVReturnSuccess else { return nil }
                 defer { CVPixelBufferUnlockBaseAddress(_retain, .readOnly) }
                 guard let base = CVPixelBufferGetBaseAddress(_retain) else { return nil }
                 return body(base, CVPixelBufferGetWidth(_retain), CVPixelBufferGetHeight(_retain),
@@ -305,7 +306,7 @@ public final class VideoSource {
             if let crop, let ring, crop.crops(width: w, height: h) {
                 guard let slot = ring.copy(crop, from: pb) else { return nil }
                 return Frame(texture: slot.texture, presentationTime: pts, _retain: pb,
-                             cropped: (slot.buffer, slot.rowBytes))
+                             _cvTexture: nil, cropped: (slot.buffer, slot.rowBytes))
             }
 
             var cvtex: CVMetalTexture?
@@ -317,7 +318,7 @@ public final class VideoSource {
                   let mtl = CVMetalTextureGetTexture(cvtex) else {
                 return nil
             }
-            return Frame(texture: mtl, presentationTime: pts, _retain: pb, cropped: nil)
+            return Frame(texture: mtl, presentationTime: pts, _retain: pb, _cvTexture: cvtex, cropped: nil)
         }
     }
 

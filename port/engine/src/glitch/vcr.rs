@@ -389,7 +389,7 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster:
     out
 }
 
-/// The nine kernels, compiled once, and their working buffers.
+/// The kernels, compiled once, and their working buffers.
 pub struct VcrGpu {
     pipes: Vec<(&'static str, wgpu::ComputePipeline, &'static [u32])>,
     /// The FM band-pass's taps, by format.
@@ -405,15 +405,18 @@ pub struct VcrGpu {
 /// Each kernel and the bindings it uses (only those: WebGPU allows 8
 /// storage buffers per stage). 13 and 14 are the input and output
 /// pictures.
-pub(crate) const KERNELS: [(&str, &[u32]); 9] = [
-    ("vcr_record", &[0, 2, 13, 15]),
+pub(crate) const KERNELS: [(&str, &[u32]); 12] = [
+    ("vcr_input", &[0, 2, 7, 8, 13, 15]),
+    ("vcr_record", &[0, 2, 7, 8, 15]),
     ("vcr_tape", &[0, 1, 3]),
     ("vcr_magnet", &[0, 1, 2, 3, 4, 15]),
     ("vcr_play", &[0, 1, 4, 5, 11]),
     ("vcr_fmband", &[0, 5, 6, 12]),
-    ("vcr_line", &[0, 1, 5, 6, 7, 8]),
-    ("vcr_comb", &[0, 8, 9, 16]),
-    ("vcr_acc", &[0, 7, 9, 10]),
+    ("vcr_demod", &[0, 1, 5, 6, 7, 8]),
+    ("vcr_line", &[0, 2, 5, 6, 7, 8]),
+    ("vcr_comb", &[0, 2, 5, 7, 8, 16]),
+    ("vcr_burst", &[0, 7, 9, 10, 16]),
+    ("vcr_acc", &[0, 9, 10]),
     ("vcr_out", &[0, 7, 10, 14, 16]),
 ];
 
@@ -619,11 +622,43 @@ impl VcrGpu {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("vcr"), timestamp_writes: None });
         let per_row = rows.div_ceil(64);
         let per_sample = SAMPLES_PER_LINE.div_ceil(64);
-        let dispatch = [(per_row, 1), (SEGMENTS.div_ceil(64), rows), (per_sample, rows), (per_sample, rows), (per_sample, rows), (per_row, 1), (per_row, 1), (1, 1), (width.div_ceil(64), rows)];
-        for (i, ((_, p, _), g)) in self.pipes.iter().zip(&groups).enumerate() {
+        for ((name, p, _), g) in self.pipes.iter().zip(&groups) {
+            let (x, y) = match *name {
+                "vcr_record" => (per_row, if plan.linked { 2 } else { 1 }),
+                "vcr_burst" => (per_row, 1),
+                "vcr_tape" => (SEGMENTS.div_ceil(64), rows),
+                "vcr_fmband" => (SAMPLES_PER_LINE.div_ceil(4 * 64), rows),
+                "vcr_line" => (per_row, 3),
+                "vcr_acc" => (1, 1),
+                "vcr_out" => (width.div_ceil(64), rows),
+                _ => (per_sample, rows),
+            };
             pass.set_pipeline(p);
             pass.set_bind_group(0, g, &[]);
-            pass.dispatch_workgroups(dispatch[i].0, dispatch[i].1, 1);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+
+    #[test]
+    fn shader_bindings_match_each_dispatch_even_without_a_gpu() {
+        let module = wgsl::parse_str(include_str!("vcr.wgsl")).unwrap();
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module).unwrap();
+        assert_eq!(module.entry_points.len(), KERNELS.len());
+        for (i, (name, bindings)) in KERNELS.iter().enumerate() {
+            let entry = &module.entry_points[i];
+            assert_eq!(entry.name, *name);
+            assert_eq!(entry.workgroup_size, [if *name == "vcr_acc" { 1 } else { 64 }, 1, 1]);
+            let used = info.get_entry_point(i);
+            let actual: Vec<_> = module.global_variables.iter()
+                .filter(|(handle, _)| !used[*handle].is_empty())
+                .filter_map(|(_, var)| var.binding.as_ref().map(|b| b.binding)).collect();
+            assert_eq!(&actual, bindings, "{name}");
         }
     }
 }

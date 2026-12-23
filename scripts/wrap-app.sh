@@ -3,29 +3,29 @@
 # launches as a proper foreground macOS app (window gets focus, dock entry,
 # Cmd-Q quits).
 #
-# Usage: wrap-app.sh [release|debug]   (default: release)
+# Usage: wrap-app.sh [release|debug] [swift build options]   (default: release)
 #
-# Output: build/NTSCRT.app — drag to /Applications or `open` it directly.
+# Output: build/NTSCRT.app — pin this bundle in the Dock to follow rebuilds.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
+if (( $# )); then shift; fi
 
 # Always build: this script used to wrap whatever binary the last build
 # left, and stamp it with the current git version — so a stale binary went
 # out titled as the new code (2026-10-05: the Screen Loop dots "missing").
-swift build -c "$CONFIG" --product crt-app
+swift build -c "$CONFIG" --product crt-app "$@"
+BIN="$(swift build -c "$CONFIG" --show-bin-path "$@")"
 
-APP=build/NTSCRT.app
-# Keep the bundle folder itself and replace only its contents: the Dock, the
-# Desktop link and Finder aliases hold on to this folder, and deleting it
-# each rebuild left a Dock item that no longer opened the app (2026-11-19).
-mkdir -p "$APP"
-rm -rf "$APP/Contents"
+mkdir -p build
+STAGE="$(mktemp -d "$PWD/build/.wrap-XXXXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/NTSCRT.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
 
-cp ".build/$CONFIG/crt-app" "$APP/Contents/MacOS/NTSCRT"
+cp "$BIN/crt-app" "$APP/Contents/MacOS/NTSCRT"
 cp Vendor/librashader/librashader.dylib "$APP/Contents/Frameworks/librashader.dylib"
 cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Bundled look presets: whatever is in presets/ at build time shows up in the
@@ -44,7 +44,8 @@ fi
 # here: without them, rewrapping underneath it broke its next export
 # ("preset_create … No such file", 2026-10-05). Launched from this bundle,
 # the dev build still prefers CRT_PRESETS below — the live Vendor tree.
-mkdir -p "$APP/Contents/Resources/slang-shaders"
+mkdir -p "$APP/Contents/Resources/slang-shaders/blurs/shaders"
+cp -R Vendor/slang-shaders/blurs/shaders/royale "$APP/Contents/Resources/slang-shaders/blurs/shaders/"
 cp -R Vendor/slang-shaders/crt Vendor/slang-shaders/include "$APP/Contents/Resources/slang-shaders/"
 # Licenses: the app's own (MIT) and the notices the bundled libraries and
 # shaders require to travel with binary copies (THIRD_PARTY_NOTICES.md).
@@ -65,7 +66,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleDevelopmentRegion</key>      <string>en</string>
     <key>CFBundleExecutable</key>             <string>NTSCRT</string>
-    <key>CFBundleIdentifier</key>             <string>local.ntscrt</string>
+    <key>CFBundleIdentifier</key>             <string>academy.urm.ntscrt</string>
     <key>CFBundleInfoDictionaryVersion</key>  <string>6.0</string>
     <key>CFBundleName</key>                   <string>NTSCRT</string>
     <key>CFBundleDisplayName</key>            <string>NTSCRT</string>
@@ -101,12 +102,9 @@ VERSION="$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null | 
 
 # Ad-hoc sign so Gatekeeper lets it run.
 codesign --force --deep --sign - "$APP" >/dev/null
-# Tell Launch Services the bundle changed (its version, icon and executable).
-touch "$APP"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "$APP" 2>/dev/null || true
-
-echo "built: $APP"
+./scripts/install-local-app.sh "$APP"
+APP=build/NTSCRT.app
 echo "run:   open $APP"
-if pgrep -f "$PWD/$APP/Contents/MacOS/NTSCRT" >/dev/null; then
+if pgrep -f "$PWD/$APP/Contents/MacOS/NTSCRT" >/dev/null 2>&1; then
   echo "note:  NTSCRT is running from this bundle — quit and reopen it to get this build."
 fi

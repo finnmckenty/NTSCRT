@@ -44,7 +44,7 @@ The sidebar runs top to bottom in signal order. A section's checkbox or switch t
 - **Downscale**: the retro resolution the CRT sees (SNES 256 px, VGA 320 px, or any width). **Chunky** keeps hard pixel edges; **Smooth** is softer and steadier on video.
 - **Digital video** (off by default): a digital camera and codec ahead of the analog signal, like webcam footage dubbed to VHS. See [Digital video](#digital-video) below.
 - **NTSC (TV)**: the analog signal, with composite noise, chroma bleed and about fifty more settings. They're ntsc-rs's own, so presets paste both ways with the [ntsc-rs app](https://github.com/ntsc-rs/ntsc-rs/releases). (Its VHS settings are retired: the VCR replaces them. Older looks that use them still render the same.)
-- **VCR** (off by default): the picture recorded onto a simulated VHS tape and played back by a simulated deck. See [VCR](#vcr) below.
+- **VCR** records the picture onto simulated VHS tape and plays it back through a simulated deck. The app starts with the original EP recording. Each copy adds another recording and playback pass. See [VCR](#vcr) below.
 - **Glitch**: a simulated TV, for dramatic failures like rolling, tearing, bending and snow. The circuits themselves are simulated, so glitches combine the way real ones did. With every knob healthy, the picture is untouched.
   - **RF input** sends the picture through the TV's antenna socket as a game console's signal, at the picture's own pixel scale: colored fringes on hard edges that crawl, and the tuner's noise.
   - **Edge crawl** adds crawling dots and harder outlines. **Color** sets the picture's own color, from black and white to garish.

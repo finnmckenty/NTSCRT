@@ -116,3 +116,51 @@ fn a_large_picture_with_the_downscale_off_is_not_black() {
         }
     }
 }
+
+/// Check the bytes going into the movie writer, before lossy compression.
+/// Exercise both a tight readback and a padded row, including buffer reuse.
+#[test]
+fn movie_writer_gets_the_previews_vcr_pixels_in_order() {
+    use ntscrt_engine::{codec, cpu_stages, glitch, NtscSettings};
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut preview = match Engine::new() {
+        Ok(engine) => engine,
+        Err(error) if !cfg!(windows) => {
+            eprintln!("movie comparison skipped: {error:#}");
+            return;
+        }
+        Err(error) => panic!("movie comparison requires a working Windows adapter: {error:#}"),
+    };
+    let mut movie = Engine::new().unwrap();
+    let mut digital = codec::DigitalVideoRenderer::new();
+    let mut tape = glitch::GlitchSettings::default();
+    tape.values.insert(glitch::VCR_ID.into(), 1.0);
+    tape.values.insert("tape_speed".into(), 2.0);
+    tape.values.insert("tape_dropouts".into(), 0.6);
+    for (i, width) in [128, 128, 130, 130, 128].into_iter().enumerate() {
+        let size = (width * 2, 192);
+        let mut source = picture(320, 240);
+        source.rgba.rotate_left(i * 4);
+        tape.values.insert("tape_generation".into(), (i % 4) as f64);
+        tape.values.insert("both_fields".into(), (i % 2) as f64);
+        tape.values.insert("deck_sharpness".into(), (i as f64 - 2.0) / 3.0);
+        let settings = Settings {
+            shader: None, frame: i + 1, digital: None, ntsc: Some(NtscSettings::Default),
+            downscale: Some(DownscaleSpec { width, height: 96, method: DownscaleMethod::Area, line_height: 1 }),
+            glitch: Some(glitch::GlitchFrame { settings: tape.clone(), time: i as f64 / 30.0, history: None }),
+        };
+        let plan = preview::PreviewPlan {
+            render_width: size.0, render_height: size.1, display_width: size.0, display_height: size.1,
+            display_multiple: 2, render_multiple: 2,
+        };
+        preview.set_source(source.clone());
+        let expected = preview.render_preview(&settings, plan, false, None).unwrap();
+        cpu_stages(&mut digital, &settings, &mut source, None).unwrap();
+        let prepared = std::cell::Cell::new(false);
+        movie.movie_frame(source, &settings, size, || prepared.set(true), |rgba| {
+            assert!(prepared.get());
+            assert!(rgba == expected.rgba, "movie frame {i} differed from the preview");
+            Ok(())
+        }).unwrap();
+    }
+}

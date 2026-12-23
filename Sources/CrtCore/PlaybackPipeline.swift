@@ -436,6 +436,36 @@ public final class PlaybackPipeline {
         let height: Int
         let rowBytes: Int
         var bytes: UnsafeMutableRawPointer { buffer.contents() }
+
+        init?(device: MTLDevice, width: Int, height: Int) {
+            // Buffer-backed textures need 256-byte-aligned rows.
+            let rowBytes = (width * 4 + 255) & ~255
+            guard let buf = device.makeBuffer(length: rowBytes * height,
+                                              options: .storageModeShared) else { return nil }
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            d.usage = [.shaderRead]
+            d.storageMode = .shared
+            guard let tex = buf.makeTexture(descriptor: d, offset: 0, bytesPerRow: rowBytes) else {
+                return nil
+            }
+            self.buffer = buf
+            self.texture = tex
+            self.width = width
+            self.height = height
+            self.rowBytes = rowBytes
+        }
+
+        func copy(from base: UnsafeRawPointer, rowBytes srcRowBytes: Int) {
+            if srcRowBytes == rowBytes {
+                memcpy(bytes, base, srcRowBytes * height)
+            } else {
+                for y in 0..<height {
+                    memcpy(bytes.advanced(by: y * rowBytes),
+                           base.advanced(by: y * srcRowBytes), width * 4)
+                }
+            }
+        }
     }
 
     private var slotPool: [PoolSlot] = []
@@ -447,14 +477,7 @@ public final class PlaybackPipeline {
     private func preparedSlot(for frame: VideoSource.SequentialReader.Frame) -> PoolSlot? {
         frame.withPixels { base, w, h, srcRowBytes -> PoolSlot? in
             guard let slot = nextSlot(width: w, height: h) else { return nil }
-            if srcRowBytes == slot.rowBytes {
-                memcpy(slot.bytes, base, srcRowBytes * h)
-            } else {
-                for y in 0..<h {
-                    memcpy(slot.bytes.advanced(by: y * slot.rowBytes),
-                           base.advanced(by: y * srcRowBytes), w * 4)
-                }
-            }
+            slot.copy(from: base, rowBytes: srcRowBytes)
             return slot
         } ?? nil
     }
@@ -467,19 +490,7 @@ public final class PlaybackPipeline {
             slotIndex = 0
         }
         if slotPool.count < poolDepth {
-            // Buffer-backed textures need 256-byte-aligned rows.
-            let rowBytes = (width * 4 + 255) & ~255
-            guard let buf = device.makeBuffer(length: rowBytes * height,
-                                              options: .storageModeShared) else { return nil }
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-            d.usage = [.shaderRead]
-            d.storageMode = .shared
-            guard let tex = buf.makeTexture(descriptor: d, offset: 0, bytesPerRow: rowBytes) else {
-                return nil
-            }
-            let slot = PoolSlot(buffer: buf, texture: tex,
-                                width: width, height: height, rowBytes: rowBytes)
+            guard let slot = PoolSlot(device: device, width: width, height: height) else { return nil }
             slotPool.append(slot)
             return slot
         }

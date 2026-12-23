@@ -272,7 +272,6 @@ public final class Mp4Exporter {
         let totalFrames = source.totalFrames
         let loops = max(1, settings.loopCount)
         let clipDuration = CMTime(seconds: source.durationSeconds, preferredTimescale: 600)
-        var frameIndex = 0
 
         // Guard against scanline banding at small output sizes (ScanlineGrid).
         let chainInput = ScanlineGrid.chainInputSize(width: Int(source.pixelSize.width),
@@ -291,20 +290,6 @@ public final class Mp4Exporter {
         }
         let aspect = Double(source.pixelSize.width) / Double(max(1, source.pixelSize.height))
 
-        // Render target reused across frames (private).
-        guard let target = makeRenderTarget(device: context.device,
-                                            width: settings.outputWidth,
-                                            height: settings.outputHeight) else {
-            throw Error.encodeFailed("makeRenderTarget")
-        }
-
-        // Texture cache reused across frames (allocating per-frame is ~10× slower).
-        var sharedCacheOpt: CVMetalTextureCache?
-        CVMetalTextureCacheCreate(nil, nil, context.device, nil, &sharedCacheOpt)
-        guard let sharedCache = sharedCacheOpt else {
-            throw Error.encodeFailed("CVMetalTextureCacheCreate")
-        }
-
         // Drive video AND audio drains concurrently. AVAssetWriter back-
         // pressures when only one stream is being fed, so we cannot drain
         // them serially.
@@ -312,134 +297,76 @@ public final class Mp4Exporter {
             // -- video task --
             group.addTask {
                 try await Task.detached { () throws -> Void in
-            var pass = 0
-            var reader = videoReader
-            var passFrame = 0
-            var ranUp = false
-            while true {
-                if !videoInput.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.005)
-                    continue
-                }
-                if howl?.isCancelled == true { throw CancellationError() }
-                if let limit = settings.howlaround?.frameLimit, frameIndex >= limit {
-                    videoInput.markAsFinished()
-                    return
-                }
-                guard let frame = reader.nextFrame() else {
-                    // End of this pass. Loop again from the top if asked,
-                    // with a fresh reader; the clip's own timestamps restart
-                    // at zero, so each pass is shifted by its duration.
-                    pass += 1
-                    if pass < loops, let next = try? source.makeSequentialReader(crop: settings.crop) {
-                        reader = next
-                        passFrame = 0
-                        continue
-                    }
-                    videoInput.markAsFinished()
-                    return
-                }
-
-                var frameGlitch = settings.glitch
-                if let perFrame = frameParams?(passFrame, totalFrames) {
-                    if settings.glitch != nil, let g = perFrame.glitch { frameGlitch = g }
-                    if let shader = perFrame.shader {
-                        if let chain { for (n, v) in shader { try? chain.setParameter(n, value: v) } }
-                        howl?.setShaderParams(shader)
-                    }
-                    if let json = perFrame.ntscJSON, let stage = ntscStage {
-                        try stage.setSettingsJSON(json)
-                    }
-                }
-                let seconds = Double(frameIndex) / Double(max(1, source.frameRate))
-                if let howl, !ranUp {
-                    // Build the tunnel on the first frame before writing it.
-                    ranUp = true
-                    try howl.runUp(aspect: aspect, chainHeight: chainInput.height,
-                                   fps: Double(source.frameRate),
-                                   scene: frame.texture, pipeline: self.pipeline, ntsc: ntscStage,
-                                   glitch: zip(glitchRenderer, frameGlitch).map {
-                                       GlitchFrame(renderer: $0.0, time: 0, settings: $0.1)
-                                   },
-                                   downscale: settings.downscale)
-                }
-                let scene = try howl?.cameraImage(scene: frame.texture, time: seconds) ?? frame.texture
-                guard let cb = self.context.queue.makeCommandBuffer() else {
-                    throw Error.encodeFailed("commandBuffer")
-                }
-                var frameInput = scene
-                var frameDownscale = settings.downscale
-                if ntscStage != nil || digitalStage != nil {
-                    let digitalFrame = zip(digitalStage, digital).map { stage, d in
-                        (stage, d.input(frame: passFrame, width: scene.width, height: scene.height,
-                                        downscale: frameDownscale, sourceFPS: Double(source.frameRate),
-                                        earlier: clipFrames?.visitor))
-                    }
-                    frameInput = try self.pipeline.prepareChainInput(
-                        source: scene, downscale: frameDownscale,
-                        ntsc: ntscStage, digital: digitalFrame, frameCount: passFrame + 1)
-                    frameDownscale = nil
-                }
-                let glitchFrame = zip(glitchRenderer, frameGlitch).map { pair in
-                    GlitchFrame(renderer: pair.0, time: seconds, settings: pair.1)
-                }
-                try ExportFrame.encode(into: cb, pipeline: self.pipeline,
-                                       chain: chain, bypass: bypass, supersample: supersample,
-                                       glitch: glitchFrame,
-                                       inputTexture: frameInput, outputTexture: target,
-                                       downscale: frameDownscale, frameCount: frameIndex + 1,
-                                       feedback: howl?.feedback)
-
-                var pb: CVPixelBuffer?
-                if let pool = adaptor.pixelBufferPool {
-                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
-                }
-                guard let pb else {
-                    throw Error.encodeFailed("pixel buffer pool")
-                }
-
-                var cvtex: CVMetalTexture?
-                let rc = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, sharedCache, pb, nil,
-                    .bgra8Unorm,
-                    CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb),
-                    0, &cvtex
-                )
-                guard rc == kCVReturnSuccess, let cvtex,
-                      let pbTex = CVMetalTextureGetTexture(cvtex),
-                      let blit = cb.makeBlitCommandEncoder() else {
-                    throw Error.encodeFailed("cv tex / blit")
-                }
-                blit.copy(from: target,
-                          sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                          sourceSize: MTLSize(width: settings.outputWidth,
-                                              height: settings.outputHeight, depth: 1),
-                          to: pbTex,
-                          destinationSlice: 0, destinationLevel: 0,
-                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-                blit.endEncoding()
-                cb.commit()
-                cb.waitUntilCompleted()
-                howl?.advance()
-
-                let pts = pass == 0
-                    ? frame.presentationTime
-                    : CMTimeAdd(frame.presentationTime,
-                                CMTimeMultiply(clipDuration, multiplier: Int32(pass)))
-                if !adaptor.append(pb, withPresentationTime: pts) {
-                    throw Error.encodeFailed("adaptor.append: \(writer.error?.localizedDescription ?? "?")")
-                }
-
-                // Release Metal-cached textures so the cache doesn't bloat.
-                CVMetalTextureCacheFlush(sharedCache, 0)
-
-                    frameIndex += 1
-                    passFrame += 1
+                    defer { if writer.status == .writing { videoInput.markAsFinished() } }
+                    let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor, progress: progress)
+                    var frameIndex = 0
+                    var pass = 0
+                    var reader = videoReader
+                    var passFrame = 0
+                    var ranUp = false
                     let planned = min(totalFrames * loops, settings.howlaround?.frameLimit ?? Int.max)
-                    let p = min(1.0, Double(frameIndex) / Double(max(1, planned)))
-                    progress(p)
-                }
+                    while true {
+                        if howl?.isCancelled == true { throw CancellationError() }
+                        if let limit = settings.howlaround?.frameLimit, frameIndex >= limit {
+                            break
+                        }
+                        guard let frame = reader.nextFrame() else {
+                            // End of this pass. Loop again from the top if asked,
+                            // with a fresh reader; the clip's own timestamps restart
+                            // at zero, so each pass is shifted by its duration.
+                            pass += 1
+                            if pass < loops, let next = try? source.makeSequentialReader(crop: settings.crop) {
+                                reader = next
+                                passFrame = 0
+                                continue
+                            }
+                            break
+                        }
+
+                        var frameGlitch = settings.glitch
+                        let perFrame = frameParams?(passFrame, totalFrames)
+                        if let perFrame {
+                            if settings.glitch != nil, let g = perFrame.glitch { frameGlitch = g }
+                            if let shader = perFrame.shader {
+                                howl?.setShaderParams(shader)
+                            }
+                            if let json = perFrame.ntscJSON, let stage = ntscStage {
+                                try stage.setSettingsJSON(json)
+                            }
+                        }
+                        let seconds = Double(frameIndex) / Double(max(1, source.frameRate))
+                        if let howl, !ranUp {
+                            // Build the tunnel on the first frame before writing it.
+                            ranUp = true
+                            try howl.runUp(aspect: aspect, chainHeight: chainInput.height,
+                                           fps: Double(source.frameRate),
+                                           scene: frame.texture, pipeline: self.pipeline, ntsc: ntscStage,
+                                           glitch: zip(glitchRenderer, frameGlitch).map {
+                                               GlitchFrame(renderer: $0.0, time: 0, settings: $0.1)
+                                           },
+                                           downscale: settings.downscale)
+                        }
+                        let scene = try howl?.cameraImage(scene: frame.texture, time: seconds) ?? frame.texture
+                        let digitalFrame = zip(digitalStage, digital).map { stage, d in
+                            (stage, d.input(frame: passFrame, width: scene.width, height: scene.height,
+                                            downscale: settings.downscale, sourceFPS: Double(source.frameRate),
+                                            earlier: clipFrames?.visitor))
+                        }
+                        let glitchFrame = zip(glitchRenderer, frameGlitch).map {
+                            GlitchFrame(renderer: $0.0, time: seconds, settings: $0.1)
+                        }
+                        let pts = pass == 0 ? frame.presentationTime : CMTimeAdd(
+                            frame.presentationTime, CMTimeMultiply(clipDuration, multiplier: Int32(pass)))
+                        try movie.render(scene: scene, frame: frame, ntsc: ntscStage, digital: digitalFrame,
+                                         seed: passFrame + 1, downscale: settings.downscale,
+                                         chain: chain, shader: perFrame?.shader, bypass: bypass,
+                                         supersample: supersample, glitch: glitchFrame, howl: howl,
+                                         frameCount: frameIndex + 1, time: pts,
+                                         fraction: min(1, Double(frameIndex + 1) / Double(max(1, planned))))
+                        frameIndex += 1
+                        passFrame += 1
+                    }
+                    try movie.drain()
                 }.value
             }
 
@@ -448,12 +375,14 @@ public final class Mp4Exporter {
                 let makeAudio = makeAudioReader
                 group.addTask {
                     try await Task.detached { () throws -> Void in
+                        defer { if writer.status == .writing { audioInput.markAsFinished() } }
                         var output = audioOutput
                         var keepAlive: AVAssetReader? = firstAudioReader
                         var pass = 0
                         while true {
                             if !audioInput.isReadyForMoreMediaData {
-                                Thread.sleep(forTimeInterval: 0.005)
+                                guard writer.status == .writing else { return }
+                                try await Task.sleep(nanoseconds: 5_000_000)
                                 continue
                             }
                             if let sb = output.copyNextSampleBuffer() {
@@ -474,7 +403,6 @@ public final class Mp4Exporter {
                                     _ = keepAlive
                                     continue
                                 }
-                                audioInput.markAsFinished()
                                 return
                             }
                         }
@@ -575,34 +503,23 @@ public final class Mp4Exporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        guard let target = makeRenderTarget(device: context.device,
-                                            width: settings.outputWidth,
-                                            height: settings.outputHeight) else {
-            throw Error.encodeFailed("makeRenderTarget")
-        }
         let supersample = settings.shaderEnabled
             ? SupersampledPass.make(device: context.device,
                                     chainInput: chainInput,
                                     target: (settings.outputWidth, settings.outputHeight))
             : nil
 
-        var sharedCacheOpt: CVMetalTextureCache?
-        CVMetalTextureCacheCreate(nil, nil, context.device, nil, &sharedCacheOpt)
-        guard let sharedCache = sharedCacheOpt else {
-            throw Error.encodeFailed("CVMetalTextureCacheCreate")
-        }
-
         try await Task.detached { () throws -> Void in
+            let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor, progress: progress)
+            var shader: [String: Float]?
             /// The keyframed values for one frame, applied to every copy of
             /// each stage; returns the frame's glitch settings.
             func applyFrameParams(_ frameIndex: Int) throws -> GlitchSettings? {
                 var frameGlitch = settings.glitch
                 if let perFrame = frameParams?(frameIndex, totalFrames) {
                     if settings.glitch != nil, let g = perFrame.glitch { frameGlitch = g }
-                    if let shader = perFrame.shader {
-                        if let chain { for (n, v) in shader { try? chain.setParameter(n, value: v) } }
-                        howl?.setShaderParams(shader)
-                    }
+                    shader = perFrame.shader
+                    if let shader { howl?.setShaderParams(shader) }
                     if let json = perFrame.ntscJSON, let stage = ntscStage {
                         try stage.setSettingsJSON(json)
                     }
@@ -620,9 +537,6 @@ public final class Mp4Exporter {
                                downscale: settings.downscale)
             }
             for frameIndex in 0..<totalFrames {
-                while !videoInput.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.005)
-                }
                 if howl?.isCancelled == true { throw CancellationError() }
 
                 let frameGlitch = try applyFrameParams(frameIndex)
@@ -631,74 +545,22 @@ public final class Mp4Exporter {
                 // and it's new every frame.
                 let scene = try howl?.cameraImage(scene: source, time: seconds) ?? source
 
-                guard let cb = self.context.queue.makeCommandBuffer() else {
-                    throw Error.encodeFailed("commandBuffer")
+                let digitalFrame = zip(digitalStage, digital).map { stage, d in
+                    (stage, d.input(frame: frameIndex, width: scene.width, height: scene.height,
+                                    downscale: settings.downscale, sourceFPS: Double(fps), earlier: nil))
                 }
-                var frameInput = scene
-                var frameDownscale = settings.downscale
-                if ntscStage != nil || digitalStage != nil {
-                    let digitalFrame = zip(digitalStage, digital).map { stage, d in
-                        (stage, d.input(frame: frameIndex, width: scene.width, height: scene.height,
-                                        downscale: frameDownscale, sourceFPS: Double(fps), earlier: nil))
-                    }
-                    frameInput = try self.pipeline.prepareChainInput(
-                        source: scene, downscale: frameDownscale,
-                        ntsc: ntscStage, digital: digitalFrame, frameCount: frameIndex + 1,
-                        // Stills: one fixed image for every frame.
-                        sourceVersion: howl == nil ? 0 : nil)
-                    frameDownscale = nil
+                let glitchFrame = zip(glitchRenderer, frameGlitch).map {
+                    GlitchFrame(renderer: $0.0, time: seconds, settings: $0.1)
                 }
-                let glitchFrame = zip(glitchRenderer, frameGlitch).map { pair in
-                    GlitchFrame(renderer: pair.0, time: seconds, settings: pair.1)
-                }
-                try ExportFrame.encode(into: cb, pipeline: self.pipeline,
-                                       chain: chain, bypass: bypass, supersample: supersample,
-                                       glitch: glitchFrame,
-                                       inputTexture: frameInput, outputTexture: target,
-                                       downscale: frameDownscale, frameCount: frameIndex + 1,
-                                       feedback: howl?.feedback)
-
-                var pb: CVPixelBuffer?
-                if let pool = adaptor.pixelBufferPool {
-                    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
-                }
-                guard let pb else {
-                    throw Error.encodeFailed("pixel buffer pool")
-                }
-
-                var cvtex: CVMetalTexture?
-                let rc = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, sharedCache, pb, nil,
-                    .bgra8Unorm,
-                    CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb),
-                    0, &cvtex
-                )
-                guard rc == kCVReturnSuccess, let cvtex,
-                      let pbTex = CVMetalTextureGetTexture(cvtex),
-                      let blit = cb.makeBlitCommandEncoder() else {
-                    throw Error.encodeFailed("cv tex / blit")
-                }
-                blit.copy(from: target,
-                          sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                          sourceSize: MTLSize(width: settings.outputWidth,
-                                              height: settings.outputHeight, depth: 1),
-                          to: pbTex,
-                          destinationSlice: 0, destinationLevel: 0,
-                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-                blit.endEncoding()
-                cb.commit()
-                cb.waitUntilCompleted()
-
-                howl?.advance()
-
                 let time = CMTime(value: CMTimeValue(frameIndex), timescale: CMTimeScale(fps))
-                if !adaptor.append(pb, withPresentationTime: time) {
-                    throw Error.encodeFailed("adaptor.append: \(writer.error?.localizedDescription ?? "?")")
-                }
-                CVMetalTextureCacheFlush(sharedCache, 0)
-                progress(min(1.0, Double(frameIndex + 1) / Double(totalFrames)))
+                try movie.render(scene: scene, frame: nil, ntsc: ntscStage, digital: digitalFrame,
+                                 seed: frameIndex + 1, downscale: settings.downscale,
+                                 chain: chain, shader: shader, bypass: bypass,
+                                 supersample: supersample, glitch: glitchFrame, howl: howl,
+                                 frameCount: frameIndex + 1, time: time,
+                                 fraction: Double(frameIndex + 1) / Double(totalFrames))
             }
+            try movie.drain()
             videoInput.markAsFinished()
         }.value
 

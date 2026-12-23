@@ -1580,11 +1580,11 @@ final class AppState {
     }
 
     /// The VCR the app starts with (the VCR panel's Reset is still a new
-    /// tape in a clean deck): Finn's "new defaults" look, 2026-11-17 — an EP
-    /// third copy with some flaws and scratches, values exact.
+    /// tape in a clean deck). Keep the EP tape and flaws of the November
+    /// look, starting on the original recording (one VCR pass).
     static let startingVcr: [String: Double] = GlitchSettings.upgraded([
         GlitchParam.vcrID: 1,
-        "tape_speed": 2, "tape_generation": 3,
+        "tape_speed": 2, "tape_generation": 0,
         "tape_wear": 0.1523092064065363, "tape_dropouts": 0.39689082029664796,
         "tape_scratches": 0.5487225506756757, "tape_creases": 0.2496018770036929,
         "tape_edge_damage": 0.062112894144144136, "tape_mold": 0.14560458896396397,

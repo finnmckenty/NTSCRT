@@ -2435,22 +2435,20 @@ impl Profile {
     }
 }
 
-/// The VCR the app starts with (the VCR panel's Reset is still a new tape in
-/// a clean deck): Finn's "new defaults" look (2026-11-17), an EP third copy
-/// with some flaws and scratches — values exact, as saved (a version 2 look,
-/// so they're read as 0.27.0 did). Mac: AppState.startingVcr.
 /// What is opened as a video (by Windows' Media Foundation; anything else
 /// goes to the picture decoders). MP4 and MOV are the ones every PC plays;
 /// the rest open where Windows has a decoder for them, and say so where it
 /// hasn't.
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "avi", "wmv", "mkv", "webm", "mpg", "mpeg", "ts", "mts", "m2ts", "3gp", "asf"];
 
+/// The original EP recording with the November look's tape and deck
+/// (version 2 values, upgraded as on the Mac in AppState.startingVcr).
 fn starting_vcr() -> ntscrt_engine::glitch::GlitchSettings {
     use ntscrt_engine::glitch::GlitchSettings;
     let saved: std::collections::BTreeMap<String, f64> = [
         (ntscrt_engine::glitch::VCR_ID, 1.0),
         ("tape_speed", 2.0),
-        ("tape_generation", 3.0),
+        ("tape_generation", 0.0),
         ("tape_wear", 0.1523092064065363),
         ("tape_dropouts", 0.39689082029664796),
         ("tape_scratches", 0.5487225506756757),
@@ -2467,4 +2465,12 @@ fn starting_vcr() -> ntscrt_engine::glitch::GlitchSettings {
     let mut g = GlitchSettings::default();
     g.values.extend(GlitchSettings::upgraded(&saved, 2));
     g
+}
+
+#[test]
+fn startup_plays_the_original_ep_recording() {
+    let tape = starting_vcr();
+    assert!(tape.vcr());
+    assert_eq!(tape.get("tape_speed"), 2.0);
+    assert_eq!(tape.get("tape_generation"), 0.0);
 }

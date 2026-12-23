@@ -504,6 +504,7 @@ pub struct Engine {
     source: Option<(u64, Image)>,
     next_source: u64,
     prepared: Option<Prepared>,
+    movie_buffer: Option<wgpu::Buffer>,
     /// Milliseconds the last render spent ahead of the GPU (Digital video,
     /// NTSC, upload), for profiling.
     pub last_prepare_ms: f64,
@@ -746,6 +747,7 @@ impl Engine {
             source: None,
             next_source: 1,
             prepared: None,
+            movie_buffer: None,
             last_prepare_ms: 0.0,
             chain: None,
             howl: None,
@@ -927,20 +929,24 @@ impl Engine {
     /// `chain_input`: the size of the picture the stages get, when it isn't
     /// the Downscale's or the source's (a baked frame).
     fn begin(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>) -> Result<()> {
+        self.begin_with_size(settings, chain_input, self.source_size())
+    }
+
+    fn begin_with_size(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>, source: Option<(u32, u32)>) -> Result<()> {
         self.watch.clear();
         if let Some(why) = self.lost() {
             return Err(anyhow!("the graphics device was lost ({why})"));
         }
         let max = self.max_side;
-        if let Some((_, source)) = &self.source {
-            if source.width == 0 || source.height == 0 {
+        if let Some((width, height)) = source {
+            if width == 0 || height == 0 {
                 return Err(anyhow!("the picture is empty"));
             }
-            if source.width > max || source.height > max {
+            if width > max || height > max {
                 return Err(anyhow!(
                     "this picture is {} × {} px; this PC's graphics device takes at most {max} px on a side. Make it smaller, or crop it, first",
-                    source.width,
-                    source.height
+                    width,
+                    height
                 ));
             }
         }
@@ -956,7 +962,7 @@ impl Engine {
         // buffers alone, on what may be a 4 GB card), and a card that can't
         // give them may answer by dropping the device rather than saying no.
         if let Some(tape) = settings.glitch.as_ref().filter(|g| g.settings.vcr()) {
-            let (width, rows) = chain_input.or(settings.downscale.map(|d| (d.width, d.height))).or(self.source.as_ref().map(|(_, s)| (s.width, s.height))).unwrap_or((0, 0));
+            let (width, rows) = chain_input.or(settings.downscale.map(|d| (d.width, d.height))).or(source).unwrap_or((0, 0));
             let generations = tape.settings.get("tape_generation").round().clamp(0.0, 3.0) as u64;
             let needs = glitch::vcr::stage_bytes(width as u64, rows as u64, generations);
             let limits = self.device.limits();
@@ -1269,6 +1275,37 @@ impl Engine {
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let (enc, tex) = self.encode_export(settings, out, input)?;
+        self.read_back(enc, &tex)
+    }
+
+    /// Movie frames arrive with Digital and NTSC already applied, in order.
+    /// While the GPU works, prepare the next frame on this same thread. No
+    /// second engine, concurrent shader mutation or extra frame queue.
+    pub fn movie_frame<T>(&mut self, pixels: Image, settings: &Settings, out: (u32, u32),
+                          prepare_next: impl FnOnce() -> T, write: impl FnOnce(&[u8]) -> Result<()>) -> Result<T> {
+        self.begin_with_size(settings, None, Some((pixels.width, pixels.height)))?;
+        let input = self.upload(&pixels);
+        drop(pixels);
+        let (mut enc, tex) = self.encode_export(settings, out, input)?;
+        let reuse = self.movie_buffer.take();
+        let read = self.encode_read_into(&mut enc, &tex, reuse);
+        let next = self.submit_and_wait(enc, std::slice::from_ref(&read), prepare_next)?;
+        // A tight, ordinary readback can go straight into Media Foundation.
+        // Padded rows and old drivers use exactly the preview's conversion.
+        let result = if read.stride == out.0 * 4 && !self.stage_srgb_readback && !self.readback_is_srgb {
+            let data = read.buffer.slice(..).get_mapped_range();
+            write(&data)
+        } else {
+            write(&self.read_image(&read).rgba)
+        };
+        read.buffer.unmap();
+        self.movie_buffer = Some(read.buffer);
+        result?;
+        Ok(next)
+    }
+
+    fn encode_export(&mut self, settings: &Settings, out: (u32, u32), input: wgpu::Texture) -> Result<(wgpu::CommandEncoder, wgpu::Texture)> {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let chain_input = match settings.downscale {
             Some(spec) => self.downscale(&mut enc, &input, spec),
@@ -1327,11 +1364,11 @@ impl Engine {
             None => self.dispatch(&mut enc, &self.nearest, &chain_input, &rendered, &[iw, ih, render_size.0, render_size.1], render_size),
         }
         if render_size == out {
-            return self.read_back(enc, &rendered);
+            return Ok((enc, rendered));
         }
         let shown = texture(&self.device, out, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, "export");
         self.dispatch(&mut enc, &self.area, &rendered, &shown, &[render_size.0, render_size.1, out.0, out.1], out);
-        self.read_back(enc, &shown)
+        Ok((enc, shown))
     }
 
     /// The source after the NTSC stage, on the GPU (cached until the source,
@@ -1365,6 +1402,12 @@ impl Engine {
     }
 
     fn upload_prepared(&mut self, key: PreparedKey, pixels: &Image) -> wgpu::Texture {
+        let tex = self.upload(pixels);
+        self.prepared = Some(Prepared { key, texture: tex.clone() });
+        tex
+    }
+
+    fn upload(&self, pixels: &Image) -> wgpu::Texture {
         let tex = texture(
             &self.device,
             (pixels.width, pixels.height),
@@ -1377,7 +1420,6 @@ impl Engine {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pixels.width * 4), rows_per_image: Some(pixels.height) },
             tex.size(),
         );
-        self.prepared = Some(Prepared { key, texture: tex.clone() });
         tex
     }
 
@@ -1479,14 +1521,19 @@ impl Engine {
 
     /// Copy a texture into a buffer the CPU can read, once submitted.
     fn encode_read(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> PendingRead {
+        self.encode_read_into(enc, tex, None)
+    }
+
+    fn encode_read_into(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, reuse: Option<wgpu::Buffer>) -> PendingRead {
         let (w, h) = (tex.width(), tex.height());
         let stride = (w * 4).div_ceil(256) * 256;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let size = u64::from(stride) * u64::from(h);
+        let buffer = reuse.filter(|b| b.size() == size).unwrap_or_else(|| self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: (stride * h) as u64,
+            size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
-        });
+        }));
         enc.copy_texture_to_buffer(
             tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -1501,9 +1548,14 @@ impl Engine {
     /// Submit, wait once, and read every buffer back — or say what the
     /// device made of it: an error it reported, or that it is gone.
     fn finish_reads(&mut self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
+        self.submit_and_wait(enc, &reads, || ())?;
+        Ok(reads.iter().map(|r| self.read_image(r)).collect())
+    }
+
+    fn submit_and_wait<T>(&mut self, enc: wgpu::CommandEncoder, reads: &[PendingRead], overlap: impl FnOnce() -> T) -> Result<T> {
         self.queue.submit([enc.finish()]);
         let mapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for r in &reads {
+        for r in reads {
             let mapped = mapped.clone();
             r.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
                 if result.is_ok() {
@@ -1511,6 +1563,7 @@ impl Engine {
                 }
             });
         }
+        let next = overlap();
         let within = if self.software() { SOFTWARE_ANSWERS_WITHIN } else { DEVICE_ANSWERS_WITHIN };
         // (wgpu panics in `poll` when the device is lost under it — "Error
         // in Device::poll: Validation Error … Parent device is lost", the
@@ -1540,34 +1593,33 @@ impl Engine {
         if mapped.load(std::sync::atomic::Ordering::SeqCst) != reads.len() {
             return Err(anyhow!("the picture couldn't be read back from the graphics device"));
         }
-        Ok(reads
-            .into_iter()
-            .map(|r| {
-                let (w, h) = r.size;
-                let data = r.buffer.slice(..).get_mapped_range();
-                let row = (w * 4) as usize;
-                let mut rgba = Vec::with_capacity(row * h as usize);
-                if r.stride as usize == row {
-                    rgba.extend_from_slice(&data[..row * h as usize]);
-                } else {
-                    for line in data.chunks(r.stride as usize) {
-                        rgba.extend_from_slice(&line[..row]);
-                    }
+        Ok(next)
+    }
+
+    fn read_image(&self, r: &PendingRead) -> Image {
+        let (w, h) = r.size;
+        let data = r.buffer.slice(..).get_mapped_range();
+        let row = (w * 4) as usize;
+        let mut rgba = Vec::with_capacity(row * h as usize);
+        if r.stride as usize == row {
+            rgba.extend_from_slice(&data[..row * h as usize]);
+        } else {
+            for line in data.chunks(r.stride as usize) {
+                rgba.extend_from_slice(&line[..row]);
+            }
+        }
+        drop(data);
+        // (Staged for tests: the old driver's encoding. Then, where
+        // the self-test found it, real or staged: undone.)
+        let (encode, decode) = srgb_tables();
+        for table in [self.stage_srgb_readback.then_some(encode), self.readback_is_srgb.then_some(decode)].into_iter().flatten() {
+            for px in rgba.chunks_exact_mut(4) {
+                for c in &mut px[..3] {
+                    *c = table[*c as usize];
                 }
-                drop(data);
-                // (Staged for tests: the old driver's encoding. Then, where
-                // the self-test found it, real or staged: undone.)
-                let (encode, decode) = srgb_tables();
-                for table in [self.stage_srgb_readback.then_some(encode), self.readback_is_srgb.then_some(decode)].into_iter().flatten() {
-                    for px in rgba.chunks_exact_mut(4) {
-                        for c in &mut px[..3] {
-                            *c = table[*c as usize];
-                        }
-                    }
-                }
-                Image::new(w, h, rgba)
-            })
-            .collect())
+            }
+        }
+        Image::new(w, h, rgba)
     }
 }
 

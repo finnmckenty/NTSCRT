@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import Metal
 import CrtAppBridge
 @testable import CrtCore
@@ -46,12 +47,7 @@ final class NtscChainTests: XCTestCase {
         return px
     }
 
-    /// Same frame, same settings: the same chain input, byte for byte.
-    func testPlaybackFramesAreTheChainInputsAnExportGets() async throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ntsc-chain-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let url = tmp.appendingPathComponent("ramp.mp4")
+    private func makeRamp(at url: URL) async throws {
         let picture: MTLTexture = {
             let w = 640, h = 360
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
@@ -70,6 +66,15 @@ final class NtscChainTests: XCTestCase {
                                             glitch: nil, digital: nil, codec: .h264, averageBitrate: 8_000_000)
         try await Mp4Exporter(context: context).exportStill(source: picture, totalFrames: 6, fps: 12,
                                                             paramValues: [:], settings: settings, progress: { _ in })
+    }
+
+    /// Same frame, same settings: the same chain input, byte for byte.
+    func testPlaybackFramesAreTheChainInputsAnExportGets() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ntsc-chain-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appendingPathComponent("ramp.mp4")
+        try await makeRamp(at: url)
         let clip = try await VideoSource(url: url, device: context.device)
         let json = try XCTUnwrap(stage.settingsJSON())
         let config = PlaybackPipeline.Config(enabled: true, baseJSON: json, perFrameJSON: nil,
@@ -88,10 +93,88 @@ final class NtscChainTests: XCTestCase {
             let cb = context.queue.makeCommandBuffer()!
             let played = try XCTUnwrap(pipeline.makeChainInputCopy(source: try XCTUnwrap(frame.processed),
                                                                    downscale: spec, commandBuffer: cb))
-            cb.commit(); cb.waitUntilCompleted()
+            cb.commit()
+            await cb.completed()
             let exported = try pipeline.prepareChainInput(source: frame.clean, downscale: spec, ntsc: stage,
                                                           frameCount: frame.frameIndex + 1)
             XCTAssertTrue(pixels(played) == pixels(exported), "\(spec.width)×\(spec.height): playback = export")
         }
+    }
+
+    /// Compare at the writer boundary, before lossy compression. Use the
+    /// synchronous preview as a reference, with a separate receiver clock.
+    func testMovieBuffersMatchPreviewAndKeepPresentationTimes() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ramp.mp4")
+        try await makeRamp(at: url)
+        let clip = try await VideoSource(url: url, device: context.device)
+        let spec = DownscaleSpec(width: 320, height: 180, method: .area)
+        func tape(_ i: Int) -> GlitchSettings {
+            GlitchSettings(values: [GlitchParam.vcrID: 1, "tape_speed": 2, "tape_generation": Double(i % 4),
+                                    "both_fields": Double(i % 2), "tape_dropouts": 0.6,
+                                    "deck_sharpness": Double(i % 3 - 1) * 0.7])
+        }
+        let preview = try GlitchRenderer(context: context)
+        let reader = try clip.makeSequentialReader()
+        var expected: [(CMTime, [UInt8])] = []
+        while let frame = reader.nextFrame() {
+            let i = expected.count
+            let raster = try pipeline.prepareChainInput(source: frame.texture, downscale: spec,
+                                                        ntsc: stage, frameCount: i + 1)
+            let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+            let shown = try preview.encode(into: cb, chainInput: raster, time: Double(i) / 12, settings: tape(i))
+            cb.commit()
+            await cb.completed()
+            XCTAssertEqual(cb.status, .completed)
+            expected.append((frame.presentationTime, pixels(shown)))
+        }
+        XCTAssertEqual(expected.count, 6)
+        let writer = try AVAssetWriter(outputURL: dir.appendingPathComponent("movie.mp4"), fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: spec.width, AVVideoHeightKey: spec.height
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferWidthKey as String: spec.width, kCVPixelBufferHeightKey as String: spec.height
+        ])
+        writer.add(input)
+        guard writer.startWriting() else { return XCTFail("Movie writer failed to start") }
+        writer.startSession(atSourceTime: .zero)
+        var received = 0
+        let movie = try MovieFrames(pipeline: pipeline, writer: writer, adaptor: adaptor, append: { pb, time in
+            guard received < expected.count, CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return false }
+            let (pts, reference) = expected[received]
+            XCTAssertEqual(time, pts)
+            let base = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+            let row = spec.width * 4
+            for y in 0..<spec.height {
+                let line = UnsafeBufferPointer(start: base + y * CVPixelBufferGetBytesPerRow(pb), count: row)
+                if !line.elementsEqual(reference[(y * row)..<((y + 1) * row)]) {
+                    XCTFail("Movie frame \(received) differs from preview on row \(y)")
+                    break
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            received += 1
+            return adaptor.append(pb, withPresentationTime: time)
+        }, progress: { _ in })
+        let export = try GlitchRenderer(context: context)
+        let bypass = ShaderBypass(context: context)
+        let frames = try clip.makeSequentialReader()
+        for i in 0..<6 {
+            let frame = try XCTUnwrap(frames.nextFrame())
+            try movie.render(scene: frame.texture, frame: frame, ntsc: stage, digital: nil, seed: i + 1,
+                             downscale: spec, chain: nil, shader: nil, bypass: bypass, supersample: nil,
+                             glitch: GlitchFrame(renderer: export, time: Double(i) / 12, settings: tape(i)),
+                             howl: nil, frameCount: i + 1, time: frame.presentationTime, fraction: Double(i + 1) / 6)
+        }
+        try movie.drain()
+        XCTAssertEqual(received, 6)
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
     }
 }
