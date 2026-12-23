@@ -190,7 +190,7 @@ mod tests {
             .collect();
         let digital_start = digital.clone();
         for _ in 0..3 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     controls(ui, &settings, &mut values);
                     for d in digital.iter_mut() {
@@ -203,6 +203,8 @@ mod tests {
                     }
                 });
             });
+            // No painter picks the font texture up in this harness.
+            out.textures_delta.clear();
         }
         assert_eq!(values, start, "the NTSC panel rewrote values just by drawing them");
         assert_eq!(digital, digital_start, "the Digital video panel rewrote values just by drawing them");
