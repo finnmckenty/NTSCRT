@@ -2,7 +2,7 @@
 """Every control's visible strength, against a saved baseline.
 
 For each control of the NTSC, Glitch, VCR and Digital video stages (from
-`NTSCRT describe`), render the app's default look with the control at its
+`NTSCRT describe`), render the baseline look (EP, Third copy) with the control at its
 minimum, middle and maximum (a toggle off and on; a choice at each option)
 and measure how far the picture moves from the default look: the largest
 mean absolute difference in RGB, 0-255. A control that only acts when
@@ -172,6 +172,10 @@ def measure(tmp, sources):
     describe = json.loads(subprocess.run([APP, 'describe'], capture_output=True, text=True).stdout)
     plan, todo = [], {}          # plan: (ctx, key, reference id, [render ids]); todo: id -> (ctx, settings)
     def job(ctx, extra):
+        # The reference images used Third copy. Keep the signal path fixed
+        # when the startup look changes. Explicit Generation cases win.
+        if ctx != 'vcr-off':
+            extra = merge(setting('vcr', 'tape_generation', 3), extra)
         rid = f'{ctx}|{json.dumps(extra, sort_keys=True)}'
         todo[rid] = (ctx, extra)
         return rid
@@ -181,7 +185,7 @@ def measure(tmp, sources):
                 ref = job(ctx, pre)
                 plan.append((ctx, f'{stage}.{cid}', ref,
                              [job(ctx, merge(pre, setting(stage, cid, v))) for v in values]))
-    # Curves, in the default look: sliders that start at their minimum.
+    # Curves, in the baseline look: sliders that start at their minimum.
     curves = []
     for stage in STAGES:
         sliders = {}
