@@ -103,8 +103,13 @@ VERSION="$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null | 
 # Ad-hoc sign so Gatekeeper lets it run.
 codesign --force --deep --sign - "$APP" >/dev/null
 ./scripts/install-local-app.sh "$APP"
-APP=build/NTSCRT.app
-echo "run:   open $APP"
-if pgrep -f "$PWD/$APP/Contents/MacOS/NTSCRT" >/dev/null 2>&1; then
+# install-local-app.sh prints which bundle it updated (the main checkout's).
+# A release made in another checkout leaves this one behind, and its builds
+# then carry the old version number (0.33.2-dirty after 0.33.3 shipped).
+NEWEST="$(git for-each-ref --count=1 --sort=-v:refname --format='%(refname:short)' 'refs/tags/v[0-9]*' 2>/dev/null || true)"
+if [[ -n "$NEWEST" ]] && ! git merge-base --is-ancestor "$NEWEST" HEAD 2>/dev/null; then
+  echo "WARNING: this checkout doesn't include $NEWEST, so the build is labeled $VERSION. Bring it up to $NEWEST and build again." >&2
+fi
+if pgrep -f "/build/NTSCRT.app/Contents/MacOS/NTSCRT\$" >/dev/null 2>&1; then
   echo "note:  NTSCRT is running from this bundle — quit and reopen it to get this build."
 fi
