@@ -541,6 +541,7 @@ public struct HowlaroundRender: Sendable {
     /// Stop after this many written frames (drafts).
     public var frameLimit: Int?
     public var cancel: HowlaroundCancel?
+    public var warmupProgress: (@Sendable (Int, Int) -> Void)?
     public init(settings: HowlaroundSettings, length: Double, frameLimit: Int? = nil,
                 cancel: HowlaroundCancel? = nil) {
         self.settings = settings
@@ -586,6 +587,7 @@ public final class HowlaroundLoop: @unchecked Sendable {
     public var settings: HowlaroundSettings { render.settings }
     private let context: MetalContext
     private let feedbackChain: LRShaderChain?
+    private let quickPreview: Bool
     private let bypass: ShaderBypass
     private let ring: [MTLTexture]
     private let cameraPipeline: MTLComputePipelineState
@@ -594,6 +596,7 @@ public final class HowlaroundLoop: @unchecked Sendable {
     private let meanCamera: MTLTexture
     private let meanScene: MTLTexture
     private var camera: MTLTexture?
+    private var cameraSlot: PlaybackPipeline.PoolSlot?
     private var blurA: MTLTexture?
     private var blurB: MTLTexture?
     private var counterTexture: MTLTexture?
@@ -610,7 +613,8 @@ public final class HowlaroundLoop: @unchecked Sendable {
 
     public init(context: MetalContext, render: HowlaroundRender, presetPath: String,
                 shaderEnabled: Bool, paramValues: [String: Float],
-                chainInputSize: (width: Int, height: Int)) throws {
+                chainInputSize: (width: Int, height: Int), quickPreview: Bool = false) throws {
+        self.quickPreview = quickPreview
         self.context = context
         self.render = render
         self.chainInputSize = chainInputSize
@@ -629,6 +633,7 @@ public final class HowlaroundLoop: @unchecked Sendable {
         let w = max(1, chainInputSize.width), h = max(1, chainInputSize.height)
         var k = max(2, 2 * Int((640.0 / Double(w)).rounded(.up)))
         while k > 1 && w * k > 2048 { k -= 1 }
+        if quickPreview { k = min(k, max(1, 1280 / max(w, h))) }
         feedbackSize = (w * k, h * k)
         var slots: [MTLTexture] = []
         for _ in 0...render.settings.delay {
@@ -699,19 +704,27 @@ public final class HowlaroundLoop: @unchecked Sendable {
         HowlaroundFeedback(chain: feedbackChain, bypass: bypass, texture: ring[writeSlot])
     }
 
-    /// What the camera sees this frame: the scene (the room) with the TV in
-    /// it showing the picture from `delay` frames ago. Encoded and committed
-    /// on its own command buffer, so the NTSC stage's readback — submitted
-    /// after it on the same queue — sees the finished image.
-    /// - Parameter time: seconds into the render, for the counter.
-    public func cameraImage(scene: MTLTexture, time: Double) throws -> MTLTexture {
+    /// Film the scene, then optionally run NTSC in the same storage. The
+    /// camera overwrites every pixel on every shot, so no clean copy is
+    /// needed. The previous feedback pass has finished before this call.
+    public func cameraImage(scene: MTLTexture, time: Double,
+                            ntsc: NtscStage? = nil, frameIndex: Int = 0) throws -> MTLTexture {
         let device = context.device
-        if camera == nil || camera!.width != scene.width || camera!.height != scene.height {
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: scene.width,
-                                                             height: scene.height, mipmapped: false)
-            d.usage = [.shaderRead, .shaderWrite]
-            d.storageMode = .private
-            camera = device.makeTexture(descriptor: d)
+        if camera?.width != scene.width || camera?.height != scene.height {
+            cameraSlot = nil
+            if ntsc != nil || quickPreview, NtscStage.cpuStorageMode(for: device) == .shared {
+                cameraSlot = PlaybackPipeline.PoolSlot(device: device, width: scene.width,
+                                                       height: scene.height, writable: true)
+            }
+            if let cameraSlot {
+                camera = cameraSlot.texture
+            } else {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: scene.width,
+                                                                 height: scene.height, mipmapped: false)
+                d.usage = [.shaderRead, .shaderWrite]
+                d.storageMode = .private
+                camera = device.makeTexture(descriptor: d)
+            }
         }
         guard let camera, let cb = context.queue.makeCommandBuffer() else { throw Self.error("camera texture") }
         let s = settings
@@ -780,6 +793,16 @@ public final class HowlaroundLoop: @unchecked Sendable {
             measured = true
         }
         cb.commit()
+        guard let ntsc else { return camera }
+        guard let slot = cameraSlot else {
+            // Managed memory or no writable linear texture on this device.
+            return try ntsc.process(input: camera, frameIndex: frameIndex, device: device, queue: context.queue)
+        }
+        // Also finishes the exposure meter, which sees the unfiltered shot.
+        cb.waitUntilCompleted()
+        guard cb.status == .completed else { throw NtscStage.Error.commandBuffer }
+        try ntsc.processPixels(slot.bytes, width: slot.width, height: slot.height,
+                               rowBytes: slot.rowBytes, frameIndex: frameIndex)
         return camera
     }
 
@@ -807,7 +830,12 @@ public final class HowlaroundLoop: @unchecked Sendable {
     public func runUp(aspect: Double, chainHeight: Int, fps: Double, scene: MTLTexture,
                       pipeline: Pipeline, ntsc: NtscStage?,
                       glitch: GlitchFrame?, downscale: DownscaleSpec?) throws {
-        let plan = settings.runUpPlan(aspect: aspect, chainHeight: chainHeight)
+        var plan = settings.runUpPlan(aspect: aspect, chainHeight: chainHeight)
+        if quickPreview {
+            // Fill the tunnel before drawing the costly signal effects.
+            // Simply stopping after a handful of passes leaves a black hole.
+            plan = (min(plan.build, 60), min(plan.settle, settings.delay))
+        }
         let frames = plan.build + plan.settle
         defer { lag = settings.delay }
         for k in 0..<frames {
@@ -820,22 +848,19 @@ public final class HowlaroundLoop: @unchecked Sendable {
             lag = k < plan.build ? 1 : settings.delay
             // The camera's moment: before the first frame, so the tunnel
             // already carries the motion that leads into it.
-            let image = try cameraImage(scene: scene, time: Double(k - frames) / max(1, fps))
-            var input = image
-            var spec = downscale
-            if let ntsc {
-                input = try pipeline.prepareChainInput(source: image, downscale: spec, ntsc: ntsc,
-                                                       frameCount: 100_000 + k, sourceVersion: nil)
-                spec = nil
-            }
+            let light = quickPreview && k < frames - 8
+            let input = try cameraImage(scene: scene, time: Double(k - frames) / max(1, fps),
+                                        ntsc: light ? nil : ntsc, frameIndex: 100_000 + k)
             guard let cb = context.queue.makeCommandBuffer() else { throw Self.error("command buffer") }
-            let (chainInput, chainSpec) = try ExportFrame.chainInput(into: cb, glitch: glitch,
-                                                                    inputTexture: input, downscale: spec)
+            let (chainInput, chainSpec) = try ExportFrame.chainInput(into: cb, glitch: light ? nil : glitch,
+                                                                    inputTexture: input, downscale: downscale)
             try feedback.render(into: cb, pipeline: pipeline, input: chainInput,
                                 downscale: chainSpec, frameCount: 100_000 + k)
             cb.commit()
             cb.waitUntilCompleted()
+            guard cb.status == .completed else { throw Self.error("feedback pass failed") }
             advance()
+            if k % 4 == 0 || k + 1 == frames { render.warmupProgress?(k + 1, frames) }
         }
     }
 

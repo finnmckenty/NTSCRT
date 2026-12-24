@@ -51,6 +51,15 @@ struct HowlaroundPanel: View {
             state.howlPanelOpen = false
             Task { @MainActor in
                 await state.stopHowlaroundDraft()
+                guard !state.howlPanelOpen else { return }
+                state.howlCache.clear()
+                state.howlPreview = nil
+                state.howlQuickPreview = false
+                state.howlDraftImage = nil
+                if let old = state.howlDraftURL {
+                    try? FileManager.default.removeItem(at: old)
+                    state.howlDraftURL = nil
+                }
                 if !state.howlRenderWorking { state.exportInProgress = false }
             }
         }
@@ -60,41 +69,18 @@ struct HowlaroundPanel: View {
 
     private var preview: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                Color.black
-                if let url = state.howlDraftURL {
-                    DraftPlayer(url: url)
-                } else {
-                    Text("Rendering the first draft…")
-                        .foregroundStyle(.secondary)
+            HowlaroundDraftSurface()
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                // The vanishing point and drift, dragged on the picture. It
+                // reaches past the picture's edges, so a point in a corner is
+                // still whole and can be grabbed.
+                .overlay {
+                    VanishingPointPad(pictureSize: CGSize(width: state.howlDraftSize.width,
+                                                          height: state.howlDraftSize.height),
+                                      margin: Self.padMargin)
+                        .padding(-Self.padMargin)
                 }
-                if state.howlDraftWorking {
-                    VStack {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text("Updating draft… \(Int((state.howlDraftProgress * 100).rounded()))%")
-                                .font(.caption).monospacedDigit()
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(.black.opacity(0.6), in: Capsule())
-                        .foregroundStyle(.white)
-                        Spacer()
-                    }
-                    .padding(10)
-                    .allowsHitTesting(false)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            // The vanishing point and drift, dragged on the picture. It
-            // reaches past the picture's edges, so a point in a corner is
-            // still whole and can be grabbed.
-            .overlay {
-                VanishingPointPad(pictureSize: CGSize(width: state.howlDraftSize.width,
-                                                      height: state.howlDraftSize.height),
-                                  margin: Self.padMargin)
-                    .padding(-Self.padMargin)
-            }
-            .zIndex(1)                      // a dot at the bottom edge draws over the text below
+                .zIndex(1)                      // a dot at the bottom edge draws over the text below
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.howlaroundReadout)
                     .font(.callout)
@@ -228,6 +214,7 @@ struct HowlaroundPanel: View {
                 HStack(spacing: 4) {
                     Text("Length").font(.callout)
                     NumericField(value: $state.howlaroundSeconds, range: 0.5...60, width: 44)
+                        .onChange(of: state.howlaroundSeconds) { state.scheduleHowlaroundDraft() }
                     Text("s").font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -393,9 +380,46 @@ private extension String {
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 
+/// Keep frame updates local to the movie. The pad and controls retain
+/// their layout while frames arrive and the player replaces the image.
+private struct HowlaroundDraftSurface: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        Color.black.overlay {
+            if let image = state.howlDraftImage {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+            } else if let url = state.howlDraftURL {
+                DraftPlayer(url: url, start: state.howlDraftPosition)
+            } else {
+                Text("Rendering the first draft…")
+                    .foregroundStyle(.secondary)
+            }
+            if state.howlDraftWorking {
+                VStack {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(state.howlQuickPreview ? "Quick preview" : "Updating draft… \(Int((state.howlDraftProgress * 100).rounded()))%")
+                            .font(.caption).monospacedDigit()
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(10)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 /// Plays the latest draft on a loop, silently.
 private struct DraftPlayer: NSViewRepresentable {
     let url: URL
+    let start: Double
 
     final class Coordinator {
         var player = AVQueuePlayer()
@@ -426,6 +450,12 @@ private struct DraftPlayer: NSViewRepresentable {
         c.player.removeAllItems()
         let item = AVPlayerItem(url: url)
         c.looper = AVPlayerLooper(player: c.player, templateItem: item)
+        // Continue from the frame already showing. Only the first pass
+        // starts here. The looper repeats the whole movie after that.
+        if start > 0 {
+            c.player.seek(to: CMTime(seconds: start, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero)
+        }
         c.player.play()
     }
 }

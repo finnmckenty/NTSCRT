@@ -1224,19 +1224,35 @@ struct ContentView: View {
             func settle(_ seconds: Double = 30) async {
                 let end = Date().addingTimeInterval(seconds)
                 try? await Task.sleep(for: .milliseconds(600))   // past the 350 ms debounce
-                while Date() < end && (state.howlDraftWorking || state.howlActiveRenders > 0) {
+                while Date() < end && (state.howlDraftWorking || state.howlRenderWorking || state.howlActiveRenders > 0) {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
             }
             state.stopPlayback()
             state.exportInProgress = true
+            state.howlPanelOpen = true
             state.scheduleHowlaroundDraft(delay: .zero)
-            await settle()
+            var sawQuick = false, sawStream = false
+            let deadline = Date().addingTimeInterval(30)
+            while state.howlDraftWorking && Date() < deadline {
+                if state.howlDraftImage != nil {
+                    if state.howlQuickPreview { sawQuick = true } else { sawStream = true }
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            check("quick picture before the movie", sawQuick)
+            check("exact frames before the movie", sawStream)
+            let firstKey = state.howlCacheKey()
+            let reusable = firstKey.flatMap { state.howlCache.lookup($0) } != nil
             let first = state.howlDraftURL
             check("first draft written", first.map { FileManager.default.fileExists(atPath: $0.path) } ?? false,
                   state.howlDraftStatus)
             // Three turns 100 ms apart: one render, of the last value.
             state.setHowlaroundValue("zoom", 0.6)
+            if reusable, let firstKey {
+                check("a changed setting invalidates the signal", state.howlCacheKey() != firstKey
+                      && state.howlCache.lookup(firstKey) == nil)
+            }
             try? await Task.sleep(for: .milliseconds(100))
             state.setHowlaroundValue("roll", 10)
             try? await Task.sleep(for: .milliseconds(100))
@@ -1244,7 +1260,7 @@ struct ContentView: View {
             let last = state.howlDraftGeneration
             await settle()
             check("quick turns render once, the last setting",
-                  state.howlDraftURL?.lastPathComponent == "ntscrt-feedback-draft-\(last).mp4",
+                  state.howlDraftURL == state.howlDraftFile(last),
                   state.howlDraftURL?.lastPathComponent ?? "no draft")
             check("the old draft file is gone", first.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false)
             // A turn while a draft is rendering cancels it.
@@ -1258,9 +1274,22 @@ struct ContentView: View {
             let final = state.howlDraftGeneration
             await settle()
             check("a turn mid-render cancels it and renders the new setting",
-                  sawWorking && state.howlDraftURL?.lastPathComponent == "ntscrt-feedback-draft-\(final).mp4",
+                  sawWorking && state.howlDraftURL == state.howlDraftFile(final),
                   "saw render: \(sawWorking), draft: \(state.howlDraftURL?.lastPathComponent ?? "none")")
+            // Pressing Render while a picture is provisional and canceling
+            // must still leave a complete movie playing in the open panel.
+            let previous = state.howlDraftURL
+            state.setHowlaroundValue("zoom", 0.65)
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            state.renderHowlaroundFile(to: temp)
+            state.cancelHowlaroundRender()
+            await settle()
+            check("draft resumes after canceling a full render",
+                  state.howlDraftURL != nil && state.howlDraftURL != previous && state.howlDraftImage == nil
+                  && state.howlLastOutput == nil && !state.howlRenderWorking)
+            try? FileManager.default.removeItem(at: temp)
             check("never two renders at once", !state.howlOverlapSeen)
+            if let url = state.howlDraftURL { try? FileManager.default.removeItem(at: url) }
             print(failures == 0 ? "HOWLDRAFT-PASS" : "HOWLDRAFT-FAIL \(failures)")
             exit(failures == 0 ? 0 : 1)
         }
@@ -1268,6 +1297,10 @@ struct ContentView: View {
         // CRT_HOWL) through the panel's own render call and exits
         // (CRT_HOWL_DRAFT=1: the draft's length and size instead).
         if let out = env["CRT_HOWL_RENDER"] {
+            // Cropping a paused video finishes asynchronously. The output
+            // size and the draft must both see the new source aspect.
+            while state.cropReloadRunning { try? await Task.sleep(for: .milliseconds(10)) }
+            if let n = env["CRT_LOOP_N"].flatMap(Int.init) { state.exportLoopCount = n }
             if let secs = env["CRT_HOWL_SECONDS"].flatMap(Double.init) { state.howlaroundSeconds = secs }
             let draft = env["CRT_HOWL_DRAFT"] == "1"
             let gif = out.hasSuffix(".gif")
@@ -1275,12 +1308,23 @@ struct ContentView: View {
             let size = draft ? state.howlDraftSize : (gif ? state.exportGifSize : state.exportVideoSize)
             state.stopPlayback()
             state.exportInProgress = true
+            if env["CRT_HOWL_BENCH"] != nil && !draft {
+                state.howlPanelOpen = true
+                state.scheduleHowlaroundDraft(delay: .zero)
+                await state.howlDraftTask?.value
+                guard let draftURL = state.howlDraftURL else {
+                    print("HOWL FAIL: \(state.howlDraftStatus)")
+                    exit(1)
+                }
+                await state.stopHowlaroundDraft()
+                try? FileManager.default.removeItem(at: draftURL)
+            }
             let started = Date()
             do {
                 try await state.renderHowlaround(to: URL(fileURLWithPath: out), gif: gif, size: size,
                                                  draftSeconds: draft ? AppState.howlDraftSeconds : nil,
                                                  cancel: nil, progress: { _ in })
-                print(String(format: "HOWL wrote %@ %dx%d in %.1f s (copies %@)", out, size.width, size.height,
+                print(String(format: "HOWL wrote %@ %dx%d in %.3f s (copies %@)", out, size.width, size.height,
                              Date().timeIntervalSince(started),
                              state.howlaroundCopies.map(String.init) ?? "growing"))
                 exit(0)

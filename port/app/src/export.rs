@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,7 +33,7 @@ pub enum Format {
 
 #[derive(Clone)]
 pub enum Media {
-    Still(Image),
+    Still(Arc<Image>),
     Video(PathBuf),
 }
 
@@ -65,7 +66,20 @@ pub struct Job {
     /// Stop after this many frames (drafts).
     pub frame_limit: Option<usize>,
     /// Where `Format::Frames` puts its frames.
-    pub sink: Option<Arc<Mutex<Vec<Image>>>>,
+    pub sink: Option<Arc<Mutex<DraftOutput>>>,
+    /// Complete, matching Screen Loop signals from a previous draft.
+    pub replay: Option<Arc<Vec<Image>>>,
+}
+
+/// The UI drains preview frames as they arrive. Signals stay private to
+/// this job until every frame succeeds.
+#[derive(Default)]
+pub struct DraftOutput {
+    pub due: Option<Instant>,
+    pub record: bool,
+    pub quick: Option<Image>,
+    pub frames: Vec<Image>,
+    pub signals: Vec<Image>,
 }
 
 #[derive(Default)]
@@ -73,6 +87,8 @@ pub struct Progress {
     /// Thousandths done.
     pub done: AtomicU32,
     pub cancel: AtomicBool,
+    /// Edits supersede the exact draft but let one quick picture finish.
+    pub abort_preview: AtomicBool,
     /// The encoder failed, and the export has started over with Windows' own.
     pub again: AtomicBool,
 }
@@ -119,8 +135,12 @@ struct Failure {
 static STARTED: AtomicU32 = AtomicU32::new(0);
 
 pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
+    run_with_engine(job, progress, &mut None)
+}
+
+pub fn run_with_engine(job: Job, progress: Arc<Progress>, idle: &mut Option<Engine>) -> Result<String> {
     let nth = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
-    retrying(&progress, |encoder| attempt(&job, &progress, encoder), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
+    retrying(&progress, |encoder| attempt(&job, &progress, encoder, idle), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
         if progress.cancel.load(Ordering::Relaxed) {
             return e;
         }
@@ -217,7 +237,7 @@ fn memory_now() -> String {
 
 /// One try at the export. On a failure the memory is read before anything
 /// it used is let go.
-fn attempt(job: &Job, progress: &Progress, encoder: Encoder) -> std::result::Result<String, Failure> {
+fn attempt(job: &Job, progress: &Progress, encoder: Encoder, idle: &mut Option<Engine>) -> std::result::Result<String, Failure> {
     let step = Cell::new(Step::Device);
     let failed = |error, engine: Option<&Engine>| Failure {
         error,
@@ -225,9 +245,53 @@ fn attempt(job: &Job, progress: &Progress, encoder: Encoder) -> std::result::Res
         device: engine.map(|e| format!("{} ({:?})", e.adapter_info().name, e.adapter_info().backend)),
         memory: memory_now(),
     };
-    let mut engine = Engine::new().map_err(|e| failed(e, None))?;
+    let mut engine = match idle.take() {
+        Some(engine) => engine,
+        None => Engine::new().map_err(|e| failed(e, None))?,
+    };
     let mut writer = None;
-    make(job, progress, encoder, &step, &mut engine, &mut writer).map_err(|e| failed(e, Some(&engine)))
+    let result = make(job, progress, encoder, &step, &mut engine, &mut writer);
+    // A drag can cancel many drafts in a row. Keep just the device warm.
+    if job.format == Format::Frames && (result.is_ok() || progress.cancel.load(Ordering::Relaxed)) {
+        engine.reset_howl();
+        *idle = Some(engine);
+        return result.map_err(|e| failed(e, None));
+    }
+    result.map_err(|e| failed(e, Some(&engine)))
+}
+
+fn fits_signal_cache(size: (u32, u32), frames: usize) -> bool {
+    const LIMIT: usize = 256 * 1024 * 1024;
+    frames > 0 && frames.saturating_mul(size.0 as usize).saturating_mul(size.1 as usize).saturating_mul(4) <= LIMIT
+}
+
+/// A quick picture is disposable. Only the full-size pass below may
+/// populate the signal cache or write a movie.
+fn preview(engine: &mut Engine, render: &HowlRender, pic: &Image, settings: &Settings, fps: f64,
+           job: &Job, progress: &Progress) -> Result<()> {
+    let Some(sink) = &job.sink else { return Ok(()) };
+    let abort = || progress.abort_preview.load(Ordering::Relaxed);
+    if abort() { bail!("cancelled"); }
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(pic.width, pic.height, pic.rgba.as_slice()).context("image")?;
+    let scale = (640.0 / pic.width.max(pic.height) as f64).min(1.0);
+    let side = |v: u32| ((v as f64 * scale).round() as u32).max(1);
+    let (w, h) = (side(pic.width), side(pic.height));
+    let pixels = image::imageops::resize(&source, w, h, image::imageops::FilterType::Nearest);
+    let proxy = Image::new(w, h, pixels.into_raw());
+    let quick = engine.howl_preview(render.clone(), &proxy, settings, fps, job.size, &abort);
+    let due = {
+        let mut draft = sink.lock().expect("sink");
+        draft.quick = quick.ok();
+        draft.due
+    };
+    // A new edit can arrive while the proxy is rendering. Debounce the
+    // expensive work only, and never queue a backlog of mouse positions.
+    while !progress.cancel.load(Ordering::Relaxed) {
+        let remaining = due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+        if remaining.is_zero() { return Ok(()); }
+        std::thread::sleep(remaining.min(Duration::from_millis(8)));
+    }
+    bail!("cancelled")
 }
 
 fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, engine: &mut Engine, writer: &mut Option<VideoWriter>) -> Result<String> {
@@ -277,18 +341,24 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
             }
         }
     };
-    // The picture for a frame (cropped), and the settings with its seed and
-    // the Digital stage's frame (n at `fps`; None keeps the look's, for PNG).
-    let mut picture = |clip_frame: usize, seed: usize, digital: Option<(i64, f64)>| -> Result<(Settings, Image)> {
-        let pic = match (&job.media, reader.as_mut()) {
-            (Media::Video(_), Some(r)) => {
+    // Crop a still once, then borrow the same pixels for every camera pass.
+    let still = match &job.media {
+        Media::Still(img) => Some(match job.crop {
+            Some(c) => Arc::new(c.apply(img)),
+            None => img.clone(),
+        }),
+        Media::Video(_) => None,
+    };
+    let mut picture = |clip_frame: usize, seed: usize, digital: Option<(i64, f64)>| -> Result<(Settings, Arc<Image>)> {
+        let pic = match (&still, reader.as_mut()) {
+            (Some(img), _) => img.clone(),
+            (_, Some(r)) => {
                 let f = r.frame(clip_frame)?;
-                Image::new(f.width, f.height, f.rgba)
+                let pic = Image::new(f.width, f.height, f.rgba);
+                Arc::new(match job.crop { Some(c) => c.apply(&pic), None => pic })
             }
-            (Media::Still(img), _) => img.clone(),
             _ => bail!("nothing to export"),
         };
-        let pic = match job.crop { Some(c) => c.apply(&pic), None => pic };
         let mut s = job.settings.clone();
         if let Some(d) = s.downscale {
             let spec = DownscaleSpec::for_width(d.width, (pic.width, pic.height), d.method);
@@ -305,46 +375,36 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
         s.frame = seed;
         Ok((s, pic))
     };
-    // The frame's picture into the engine: the camera's, with a Screen Loop
-    // (built up on the first frame, before anything is written).
-    let mut ran_up = false;
-    let mut source = |engine: &mut Engine, s: &Settings, pic: Image, seconds: f64, fps: f64| -> Result<()> {
-        if job.howl.is_none() {
-            engine.set_source(pic);
-            return Ok(());
-        }
-        if !ran_up {
-            ran_up = true;
+    let mut started = false;
+    let mut capture = false;
+    let warm_share = if job.howl.is_some() && job.replay.is_none() { 300 } else { 0 };
+    let mut loop_frame = |engine: &mut Engine, s: &Settings, pic: &Image, seconds: f64, fps: f64, frames: usize| -> Result<Image> {
+        let render = job.howl.as_ref().context("no Screen Loop")?;
+        let refresh = started && info.is_some();
+        if !started {
             let mut first = s.clone();
             if let Some(g) = first.glitch.as_mut() {
                 g.time = 0.0;
             }
-            engine.howl_run_up(&pic, &first, fps, &|| progress.cancel.load(Ordering::Relaxed))?;
+            preview(engine, render, pic, &first, fps, job, progress)?;
+            let input = s.downscale.map_or((pic.width, pic.height), |d| (d.width, d.height));
+            capture = fits_signal_cache(input, frames) && job.sink.as_ref().is_some_and(|sink| sink.lock().expect("sink").record);
+            engine.howl_begin(render.clone(), job.settings.shader.as_ref(), input)?;
+            engine.howl_warm_up(pic, &first, fps, &|k, n| {
+                progress.done.store((k * warm_share / n.max(1)) as u32, Ordering::Relaxed);
+                progress.cancel.load(Ordering::Relaxed)
+            })?;
+            started = true;
         }
-        let camera = engine.howl_camera(&pic, seconds)?;
-        engine.set_source(camera);
-        Ok(())
+        let (img, signal) = engine.howl_frame(pic, seconds, refresh, s, job.size, capture)?;
+        if let (Some(sink), Some(signal)) = (&job.sink, signal) {
+            sink.lock().expect("sink").signals.push(signal);
+        }
+        Ok(img)
     };
-    if let Some(render) = &job.howl {
-        // The chain input: the Downscale's size for the (cropped) picture, else the picture's.
-        let size = match (&job.media, info) {
-            (Media::Still(img), _) => (img.width, img.height),
-            (_, Some(v)) => (v.width, v.height),
-            _ => (0, 0),
-        };
-        let size = job.crop.map_or(size, |c| {
-            let (_, _, w, h) = c.rect(size.0, size.1);
-            (w, h)
-        });
-        let chain_input = job.settings.downscale.map_or(size, |d| {
-            let spec = DownscaleSpec::for_width(d.width, size, d.method);
-            (spec.width, spec.height)
-        });
-        engine.howl_begin(render.clone(), job.settings.shader.as_ref(), chain_input)?;
-    }
     let limit = job.frame_limit.unwrap_or(usize::MAX);
     let tick = |i: usize, n: usize| -> Result<()> {
-        progress.done.store(((i + 1) * 1000 / n.max(1)) as u32, Ordering::Relaxed);
+        progress.done.store((warm_share + (i + 1) * (1000 - warm_share) / n.max(1)) as u32, Ordering::Relaxed);
         if progress.cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
@@ -365,7 +425,7 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 g.history = history;
             }
             step.set(Step::Render(1, 1));
-            engine.set_source(pic);
+            engine.set_source(Arc::unwrap_or_clone(pic));
             let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
             step.set(Step::Finish);
             image::RgbaImage::from_raw(img.width, img.height, img.rgba).context("image")?.save(&job.path)?;
@@ -389,7 +449,7 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
             let total = (frames * loops).min(limit);
             let pipeline = job.howl.is_none() && writer.is_some();
             let mut digital = ntscrt_engine::codec::DigitalVideoRenderer::new();
-            let mut prepare = |i: usize, clip: &mut Option<crate::clip_frames::ClipFrames>| -> Result<(Settings, Image)> {
+            let mut prepare = |i: usize, clip: &mut Option<crate::clip_frames::ClipFrames>| -> Result<(Settings, Arc<Image>)> {
                 let clip_frame = i % frames;
                 // Each pass renders the same frames again (seeded alike).
                 // The Digital stage: a clip's frame at its rate (the Mac's
@@ -401,7 +461,7 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 if pipeline {
                     // This frame belongs only to the export. Process it in
                     // place and keep a single codec across loop boundaries.
-                    crate::clip_frames::with_visitor(clip, |v| ntscrt_engine::cpu_stages(&mut digital, &s, &mut pic, v))?;
+                    crate::clip_frames::with_visitor(clip, |v| ntscrt_engine::cpu_stages(&mut digital, &s, Arc::make_mut(&mut pic), v))?;
                 }
                 Ok((s, pic))
             };
@@ -414,7 +474,7 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 for i in 0..total {
                     step.set(Step::Render(i + 1, total));
                     let (s, pic) = next.take().expect("prepared frame")?;
-                    next = engine.movie_frame(pic, &s, job.size, || {
+                    next = engine.movie_frame(Arc::unwrap_or_clone(pic), &s, job.size, || {
                         (i + 1 < total && !progress.cancel.load(Ordering::Relaxed)).then(|| prepare(i + 1, &mut clip))
                     }, |rgba| {
                         step.set(Step::Write(i + 1, total));
@@ -425,18 +485,25 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
             } else {
                 for i in 0..total {
                     step.set(Step::Render(i + 1, total));
-                    let (s, pic) = prepare(i, &mut clip)?;
-                    // The camera's clock: a clip's frame at its own rate (the
-                    // Mac's frameIndex / frameRate), a still's at the still's.
-                    let camera_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
-                    source(engine, &s, pic, i as f64 / camera_fps, camera_fps)?;
-                    let img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
-                    engine.howl_advance();
-                    step.set(Step::Write(i + 1, total));
-                    match (writer.as_mut(), &job.sink) {
-                        (Some(w), _) => w.write(&img.rgba)?,
-                        (None, Some(sink)) => sink.lock().expect("sink").push(img),
-                        _ => {}
+                    if let Some(signals) = job.replay.as_ref().filter(|v| loops == 1 && v.len() == frames) {
+                        let mut s = job.settings.clone();
+                        s.frame = i + 1;
+                        let seconds = i as f64 * fps.1 as f64 / fps.0 as f64;
+                        animate(&mut s, i as f64 / frames.saturating_sub(1).max(1) as f64, seconds);
+                        engine.howl_replay(&signals[i], &s, job.size, |rgba| {
+                            step.set(Step::Write(i + 1, total));
+                            writer.as_mut().expect("movie writer").write(rgba)
+                        })?;
+                    } else {
+                        let (s, pic) = prepare(i, &mut clip)?;
+                        let camera_fps = info.map_or(job.still_fps.max(1) as f64, |v| (v.fps as f32).max(1.0) as f64);
+                        let img = loop_frame(engine, &s, &pic, i as f64 / camera_fps, camera_fps, frames)?;
+                        step.set(Step::Write(i + 1, total));
+                        match (writer.as_mut(), &job.sink) {
+                            (Some(w), _) => w.write(&img.rgba)?,
+                            (None, Some(sink)) => sink.lock().expect("sink").frames.push(img),
+                            _ => {}
+                        }
                     }
                     tick(i, total)?;
                 }
@@ -483,9 +550,12 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 };
                 animate(&mut s, i as f64 / frames.saturating_sub(1).max(1) as f64, seconds);
                 let camera_fps = info.map_or(gif_fps, |v| (v.fps as f32).max(1.0) as f64);
-                source(engine, &s, pic, seconds, camera_fps)?;
-                let mut img = crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?;
-                engine.howl_advance();
+                let mut img = if job.howl.is_some() {
+                    loop_frame(engine, &s, &pic, seconds, camera_fps, frames)?
+                } else {
+                    engine.set_source(Arc::unwrap_or_clone(pic));
+                    crate::clip_frames::with_visitor(&mut clip, |v| engine.render_export(&s, job.size, v))?
+                };
                 step.set(Step::Write(i + 1, frames));
                 let mut frame = gif::Frame::from_rgba_speed(w, h, &mut img.rgba, 10);
                 frame.delay = delay;
@@ -503,6 +573,15 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
 mod tests {
     use super::*;
     use ntscrt_media::EncoderFailure;
+
+    #[test]
+    fn screen_loop_signal_budget_includes_every_frame() {
+        assert!(fits_signal_cache((640, 360), 150));
+        assert!(fits_signal_cache((1024, 1024), 64));
+        assert!(!fits_signal_cache((1024, 1024), 65));
+        assert!(!fits_signal_cache((3840, 2160), usize::MAX));
+        assert!(!fits_signal_cache((640, 360), 0));
+    }
 
     fn failure(error: anyhow::Error) -> Failure {
         Failure { error, step: Step::Write(3, 12), device: Some("Test card (Dx12)".into()), memory: "Test card: 8000 MB".into() }
@@ -590,6 +669,7 @@ mod tests {
             howl: None,
             frame_limit: None,
             sink: None,
+            replay: None,
         }
     }
 

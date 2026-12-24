@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Metal
 import CrtCore
 
 // MARK: - export sizes (shared by the Export popover and the Howlaround panel)
@@ -137,8 +138,9 @@ extension AppState {
     /// Render a howlaround to `url`. `draftSeconds` makes a short render
     /// (of a video: its first seconds); nil renders the whole thing — a still
     /// for `howlaroundSeconds`, a video for its full length.
+    @MainActor
     func renderHowlaround(to url: URL, gif: Bool, size: (width: Int, height: Int),
-                          draftSeconds: Double?, cancel: HowlaroundCancel?,
+                          draftSeconds: Double?, cancel: HowlaroundCancel?, stream: HowlaroundDraftStream? = nil,
                           progress: @escaping @Sendable (Double) -> Void) async throws {
         howlActiveRenders += 1
         if howlActiveRenders > 1 { howlOverlapSeen = true }
@@ -151,6 +153,25 @@ extension AppState {
         // The Export settings' Loop repeats a full render (GIFs loop by
         // themselves); a draft is always one pass.
         let loops = draftSeconds == nil && !gif ? max(1, exportLoopCount) : 1
+        let key = !gif && loops == 1 ? howlCacheKey() : nil
+        let recording = key != nil && (draftSeconds ?? 0) >= howlRenderLength
+        let replay = draftSeconds == nil ? key.flatMap { howlCache.lookup($0) } : nil
+        let cache = recording ? HowlaroundMovieCache() : replay
+        if ProcessInfo.processInfo.environment["CRT_HOWL_BENCH"] != nil && draftSeconds == nil {
+            print("HOWL cache \(replay == nil ? "miss" : "hit")")
+        }
+        func movie(_ render: HowlaroundRender, frames: Int) -> (Mp4Exporter.Settings, @Sendable (Double) -> Void) {
+            var render = render
+            let warm = replay == nil ? render.settings.runUpFrames(aspect: Double(sourceAspect),
+                                      chainHeight: squareDownscaleSpec?.height ?? chainInputSize.height) : 0
+            let total = Double(max(1, frames + warm))
+            render.warmupProgress = { done, count in progress(Double(done) / Double(max(1, count)) * Double(warm) / total) }
+            var settings = howlaroundMp4Settings(outputURL: url, size: size, bitrate: bitrate,
+                                                 codec: codec, render: render, loops: loops)
+            settings.loopCache = cache
+            if let stream { settings.preview = { stream.receive($0, at: $1) } }
+            return (settings, { progress((Double(warm) + $0 * Double(frames)) / total) })
+        }
         if let vs = videoSource {
             let length = vs.durationSeconds
             if gif {
@@ -165,8 +186,7 @@ extension AppState {
                 let limit = draftSeconds.map { max(1, Int(($0 * Double(max(1, vs.frameRate))).rounded())) }
                 let render = HowlaroundRender(settings: howlaroundSettings, length: length,
                                               frameLimit: limit, cancel: cancel)
-                let settings = howlaroundMp4Settings(outputURL: url, size: size, bitrate: bitrate,
-                                                     codec: codec, render: render, loops: loops)
+                let (settings, progress) = movie(render, frames: min(limit ?? Int.max, vs.totalFrames * loops))
                 try await Mp4Exporter(context: context).export(
                     source: vs, paramValues: params, settings: settings, ntscSettingsJSON: ntscJSON,
                     frameParams: frameParams, progress: progress)
@@ -186,8 +206,7 @@ extension AppState {
             } else {
                 let fps = timelineFPS
                 let frames = max(1, Int((seconds * Double(fps)).rounded())) * loops
-                let settings = howlaroundMp4Settings(outputURL: url, size: size, bitrate: bitrate,
-                                                     codec: codec, render: render, loops: loops)
+                let (settings, progress) = movie(render, frames: frames)
                 try await Mp4Exporter(context: context).exportStill(
                     source: source, totalFrames: frames, fps: fps, paramValues: params,
                     settings: settings, ntscSettingsJSON: ntscJSON, frameParams: frameParams,
@@ -197,12 +216,14 @@ extension AppState {
             throw NSError(domain: "VideoFeedback", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Open an image or a video first."])
         }
+        if recording, let key, let cache, cancel?.isCancelled != true, key == howlCacheKey() {
+            howlCache.publish(cache, for: key)
+        }
     }
 
     // MARK: draft
 
-    /// The draft's size: small, so it comes back in a second or two. The
-    /// loop itself runs at a fixed size, so the draft shows the same tunnel
+    /// The exact loop runs at a fixed size, so the draft shows the same tunnel
     /// the full render will — just less sharp.
     var howlDraftSize: (width: Int, height: Int) {
         let aspect = Double(sourceAspect)
@@ -221,61 +242,159 @@ extension AppState {
         min(Self.howlDraftSeconds, videoSource?.durationSeconds ?? howlaroundSeconds)
     }
 
-    /// Re-render the draft shortly after the knobs stop moving. A draft still
-    /// running is canceled and allowed to wind down first: two renders must
-    /// never drive the shared Metal queue (and librashader) at once.
+    // Exclude file settings. Compression and final dimensions are applied
+    // after the cached signal. A crop, a timeline edit or new source pixels
+    // must invalidate the entire history.
+    func howlCacheKey() -> HowlaroundDraftCache.Key? {
+        guard howlRenderLength <= Self.howlDraftSeconds,
+              let look = try? JSONSerialization.data(withJSONObject: lookDictionary(), options: .sortedKeys)
+        else { return nil }
+        let url = videoSource?.url
+        let modified = url.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
+        guard url == nil || modified != nil else { return nil }
+        return .init(sourceVersion: sourceVersion, videoURL: url, modified: modified,
+                     look: look, camera: howlaroundSettings, length: howlRenderLength)
+    }
+
+    /// Snapshot on the main thread, then do all decoding and GPU work on
+    /// the same serial schedule as the exact draft. Film the first video
+    /// frame, even if the transport is parked somewhere else.
+    @MainActor
+    private func quickHowlaroundImage(cancel: HowlaroundCancel) async -> CGImage? {
+        let video = videoSource, still = sourceTexture, crop = activeCrop
+        let render = HowlaroundRender(settings: howlaroundSettings, length: howlRenderLength, cancel: cancel)
+        let fps = video.map { Double($0.frameRate) } ?? Double(timelineFPS)
+        let preview = howlPreview ?? HowlaroundPreview(context: context)
+        howlPreview = preview
+        let version = sourceVersion, size = howlDraftSize, scale = squareDownscaleSpec
+        let preset = presetsRoot.appendingPathComponent(selectedPreset.relativePath).path
+        let shader = shaderEnabled, first = exportFrameParams?(0, 1)
+        let params = first?.shader ?? paramValues
+        let ntsc = exportNtscJSON.map { first?.ntscJSON ?? $0 }
+        let glitch = glitchStageActive ? (first?.glitch ?? stageGlitchSettings) : nil
+        return await Task.detached(priority: .userInitiated) { () -> CGImage? in
+            try? preview.image(still: still, video: video, crop: crop, version: version,
+                               fps: fps, render: render, downscale: scale, presetPath: preset,
+                               shaderEnabled: shader, params: params, ntscJSON: ntsc, glitch: glitch, size: size)
+        }.value
+    }
+
+    /// One worker owns the queue. During a drag, let one quick frame finish
+    /// and take the newest settings next. Canceling it at every mouse event
+    /// would starve the preview. Exact drafts always cancel on the first edit.
     func scheduleHowlaroundDraft(delay: Duration = .milliseconds(350)) {
         guard sourceTexture != nil || videoSource != nil else { return }
-        howlDraftCancel?.cancel()
-        let previous = howlDraftTask
+        howlCache.clear()
+        if howlRenderWorking {
+            howlDraftRequested = true
+            return
+        }
         howlDraftGeneration += 1
-        let generation = howlDraftGeneration
+        howlDraftDue = .now + delay
+        howlDraftRequested = true
+        howlDraftCancel?.cancel()
+        howlDebounce?.cancel()
+        guard howlDraftTask == nil else { return }
+        howlDraftWorking = true
         howlDraftTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: delay)
-            await previous?.value
-            guard let self, generation == self.howlDraftGeneration, !self.howlRenderWorking else { return }
-            let cancel = HowlaroundCancel()
-            self.howlDraftCancel = cancel
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ntscrt-feedback-draft-\(generation).mp4")
-            self.howlDraftWorking = true
-            self.howlDraftProgress = 0
-            self.howlDraftStatus = "Rendering draft…"
-            let started = Date()
-            do {
-                try await self.renderHowlaround(to: url, gif: false, size: self.howlDraftSize,
-                                                draftSeconds: Self.howlDraftSeconds, cancel: cancel,
-                                                progress: { p in
-                                                    Task { @MainActor in
-                                                        if generation == self.howlDraftGeneration {
-                                                            self.howlDraftProgress = p
-                                                        }
-                                                    }
-                                                })
-                guard generation == self.howlDraftGeneration else { return }
-                if let old = self.howlDraftURL, old != url { try? FileManager.default.removeItem(at: old) }
-                self.howlDraftURL = url
-                self.howlDraftStatus = String(format: "Draft · %.1f s at %d px · rendered in %.1f s",
-                                              self.howlDraftLength, self.howlDraftSize.width,
-                                              Date().timeIntervalSince(started))
-            } catch is CancellationError {
-                try? FileManager.default.removeItem(at: url)
-            } catch {
-                if generation == self.howlDraftGeneration {
-                    self.howlDraftStatus = "Draft failed: \(error.localizedDescription)"
+            guard let self else { return }
+            while self.howlDraftRequested && !self.howlRenderWorking {
+                self.howlDraftRequested = false
+                let generation = self.howlDraftGeneration
+                self.howlDraftProgress = 0
+                self.howlDraftStatus = "Updating draft…"
+                if self.howlPanelOpen {
+                    let cancel = HowlaroundCancel()
+                    self.howlQuickCancel = cancel
+                    let started = Date()
+                    if let image = await self.quickHowlaroundImage(cancel: cancel), !cancel.isCancelled {
+                        self.howlQuickPreview = true
+                        self.howlDraftImage = image
+                        self.logHowlTime("quick", from: started)
+                    }
+                    self.howlQuickCancel = nil
                 }
+                guard generation == self.howlDraftGeneration else { continue }
+                let due = self.howlDraftDue
+                if due > .now {
+                    let wait = Task<Void, Never> { try? await Task.sleep(until: due, clock: .continuous) }
+                    self.howlDebounce = wait
+                    await wait.value
+                    self.howlDebounce = nil
+                }
+                guard generation == self.howlDraftGeneration, !self.howlRenderWorking else { continue }
+                await self.writeHowlaroundDraft(generation: generation)
             }
-            if generation == self.howlDraftGeneration { self.howlDraftWorking = false }
+            self.howlDraftWorking = false
+            self.howlDraftTask = nil
         }
     }
 
-    /// Stop any draft and wait for it to finish (before a full render, or
-    /// when the panel closes).
+    private func logHowlTime(_ event: String, from start: Date) {
+        if ProcessInfo.processInfo.environment["CRT_HOWL_BENCH"] != nil {
+            print(String(format: "HOWL %@ %.3f s", event, Date().timeIntervalSince(start)))
+        }
+    }
+
+    func howlDraftFile(_ generation: Int) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ntscrt-feedback-draft-\(howlDraftID)-\(generation).mp4")
+    }
+
+    @MainActor
+    private func writeHowlaroundDraft(generation: Int) async {
+        let cancel = HowlaroundCancel()
+        howlDraftCancel = cancel
+        let url = howlDraftFile(generation)
+        let started = Date()
+        let stream = HowlaroundDraftStream(size: howlDraftSize, duration: howlDraftLength)
+        howlDraftPosition = 0
+        let player = Task { @MainActor in
+            var first = true
+            await stream.play { image, elapsed in
+                guard generation == self.howlDraftGeneration else { return }
+                if first {
+                    self.logHowlTime("first exact", from: started)
+                    first = false
+                }
+                self.howlQuickPreview = false
+                self.howlDraftPosition = elapsed
+                self.howlDraftImage = image
+            }
+        }
+        defer {
+            player.cancel()
+            howlDraftCancel = nil
+        }
+        do {
+            try await renderHowlaround(to: url, gif: false, size: howlDraftSize,
+                                       draftSeconds: Self.howlDraftSeconds, cancel: cancel, stream: stream) { p in
+                Task { @MainActor in
+                    if generation == self.howlDraftGeneration { self.howlDraftProgress = p }
+                }
+            }
+            guard generation == howlDraftGeneration else { throw CancellationError() }
+            if let old = howlDraftURL, old != url { try? FileManager.default.removeItem(at: old) }
+            howlDraftURL = url
+            howlDraftImage = nil
+            howlQuickPreview = false
+            logHowlTime("complete draft", from: started)
+            howlDraftStatus = String(format: "Draft · %.1f s at %d px · rendered in %.1f s",
+                                     howlDraftLength, howlDraftSize.width, Date().timeIntervalSince(started))
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            if generation == howlDraftGeneration { howlDraftStatus = "Draft failed: \(error.localizedDescription)" }
+        }
+    }
+
+    @MainActor
     func stopHowlaroundDraft() async {
         howlDraftGeneration += 1
+        howlDraftRequested = false
+        howlQuickCancel?.cancel()
+        howlDebounce?.cancel()
         howlDraftCancel?.cancel()
         await howlDraftTask?.value
-        howlDraftWorking = false
     }
 
     // MARK: full render
@@ -283,6 +402,7 @@ extension AppState {
     func renderHowlaroundFile(to url: URL) {
         let gif = exportFormat.isGIF
         let size = gif ? exportGifSize : exportVideoSize
+        let interruptedDraft = howlDraftWorking
         let cancel = HowlaroundCancel()
         howlRenderCancel = cancel
         howlRenderWorking = true
@@ -309,7 +429,13 @@ extension AppState {
             self.howlRenderProgress = 1
             self.howlRenderCancel = nil
             // Closed meanwhile: nothing else is holding the preview paused.
-            if !self.howlPanelOpen { self.exportInProgress = false }
+            if !self.howlPanelOpen {
+                self.exportInProgress = false
+            } else if interruptedDraft || self.howlDraftRequested {
+                // Rendering during a drag can leave a provisional still on
+                // screen. Restore the exact movie even if Render was canceled.
+                self.scheduleHowlaroundDraft(delay: .zero)
+            }
         }
     }
 

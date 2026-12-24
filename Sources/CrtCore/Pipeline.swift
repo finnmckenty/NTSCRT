@@ -70,12 +70,7 @@ public final class Pipeline {
                        frameCount: Int) throws -> MTLTexture {
         let chainInput: MTLTexture
         if let spec = downscale {
-            let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: inputTexture.pixelFormat)
-            context.downscaler.encode(into: commandBuffer,
-                                      source: inputTexture,
-                                      destination: scratch,
-                                      method: spec.method)
-            chainInput = scratch
+            chainInput = try downscaled(inputTexture, spec: spec, into: commandBuffer)
         } else {
             chainInput = inputTexture
         }
@@ -148,9 +143,7 @@ public final class Pipeline {
         guard let cb = context.queue.makeCommandBuffer() else {
             throw NtscStage.Error.commandBuffer
         }
-        let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: processed.pixelFormat)
-        context.downscaler.encode(into: cb, source: processed,
-                                  destination: scratch, method: spec.method)
+        let scratch = try downscaled(processed, spec: spec, into: cb)
         cb.commit()
         cb.waitUntilCompleted()
         return scratch
@@ -181,6 +174,13 @@ public final class Pipeline {
             blit.endEncoding()
         }
         return tex
+    }
+
+    /// Valid until the next downscale on this pipeline.
+    func downscaled(_ source: MTLTexture, spec: DownscaleSpec, into cb: MTLCommandBuffer) throws -> MTLTexture {
+        let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: source.pixelFormat)
+        context.downscaler.encode(into: cb, source: source, destination: scratch, method: spec.method)
+        return scratch
     }
 
     private func obtainDownscaleTexture(for spec: DownscaleSpec,

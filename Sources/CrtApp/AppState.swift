@@ -644,7 +644,7 @@ final class AppState {
     /// time: while one runs, further changes just ask for one more after it
     /// — and its result shows even if the crop has moved on meanwhile (a
     /// drag would otherwise discard every decode until it stopped).
-    @ObservationIgnored private var cropReloadRunning = false
+    @ObservationIgnored private(set) var cropReloadRunning = false
     @ObservationIgnored private var cropReloadAgain = false
 
     private func reloadForCrop() {
@@ -849,6 +849,16 @@ final class AppState {
     var howlaroundSeconds: Double = 5
     /// The latest draft (a short, small render of the current settings).
     var howlDraftURL: URL?
+    var howlDraftImage: CGImage?
+    @ObservationIgnored var howlDraftPosition = 0.0
+    var howlQuickPreview = false
+    @ObservationIgnored let howlCache = HowlaroundDraftCache()
+    @ObservationIgnored var howlPreview: HowlaroundPreview?
+    let howlDraftID = UUID().uuidString
+    @ObservationIgnored var howlQuickCancel: HowlaroundCancel?
+    @ObservationIgnored var howlDraftDue = ContinuousClock.now
+    @ObservationIgnored var howlDebounce: Task<Void, Never>?
+    @ObservationIgnored var howlDraftRequested = false
     var howlDraftWorking = false
     var howlDraftProgress: Double = 0
     var howlDraftStatus = ""

@@ -254,6 +254,10 @@ pub fn preset_parameters(preset: &Path) -> Result<Vec<ShaderParam>> {
 /// `ntsc_process_frame` (the Mac runs it on BGRA; the channel order doesn't
 /// matter as long as the reader and writer agree).
 pub fn apply_ntsc(image: &mut Image, settings: &NtscSettings, frame: usize) -> Result<()> {
+    apply_ntsc_into(image, settings, frame, &mut Vec::new())
+}
+
+fn apply_ntsc_into(image: &mut Image, settings: &NtscSettings, frame: usize, yiq: &mut Vec<f32>) -> Result<()> {
     let full = match settings {
         NtscSettings::Default => NtscEffectFullSettings::default(),
         NtscSettings::Json(json) => SettingsList::<NtscEffectFullSettings>::new()
@@ -263,8 +267,11 @@ pub fn apply_ntsc(image: &mut Image, settings: &NtscSettings, frame: usize) -> R
     let effect: NtscEffect = (&full).into();
     let (w, h) = (image.width as usize, image.height as usize);
     let field = effect.use_field.to_yiq_field(frame);
-    let mut yiq = vec![0f32; YiqView::buf_length_for((w, h), field)];
-    let mut view = YiqView::from_parts(&mut yiq, (w, h), field);
+    // Keep the allocation between camera passes, but start the library's
+    // scratch plane and any unfilled field rows at exactly zero as before.
+    yiq.clear();
+    yiq.resize(YiqView::buf_length_for((w, h), field), 0.0);
+    let mut view = YiqView::from_parts(yiq, (w, h), field);
     let blit = BlitInfo::from_full_frame(w, h, w * 4);
     view.set_from_strided_buffer::<Rgbx, u8, _>(&mut image.rgba, blit, ());
     effect.apply_effect_to_yiq(&mut view, frame, [1.0, 1.0]);
@@ -1287,13 +1294,18 @@ impl Engine {
         self.begin_with_size(settings, None, Some((pixels.width, pixels.height)))?;
         let input = self.upload(&pixels);
         drop(pixels);
-        let (mut enc, tex) = self.encode_export(settings, out, input)?;
+        let (enc, tex) = self.encode_export(settings, out, input)?;
+        self.write_movie(enc, &tex, prepare_next, write)
+    }
+
+    fn write_movie<T>(&mut self, mut enc: wgpu::CommandEncoder, tex: &wgpu::Texture,
+                      prepare_next: impl FnOnce() -> T, write: impl FnOnce(&[u8]) -> Result<()>) -> Result<T> {
         let reuse = self.movie_buffer.take();
-        let read = self.encode_read_into(&mut enc, &tex, reuse);
+        let read = self.encode_read_into(&mut enc, tex, reuse);
         let next = self.submit_and_wait(enc, std::slice::from_ref(&read), prepare_next)?;
         // A tight, ordinary readback can go straight into Media Foundation.
         // Padded rows and old drivers use exactly the preview's conversion.
-        let result = if read.stride == out.0 * 4 && !self.stage_srgb_readback && !self.readback_is_srgb {
+        let result = if read.stride == tex.width() * 4 && !self.stage_srgb_readback && !self.readback_is_srgb {
             let data = read.buffer.slice(..).get_mapped_range();
             write(&data)
         } else {
@@ -1314,6 +1326,11 @@ impl Engine {
         let chain_input = self.apply_glitch(&mut enc, chain_input, settings);
         // A Screen Loop also draws this frame's TV picture for the camera.
         self.howl_feed(&mut enc, &chain_input, settings)?;
+        self.encode_output(enc, settings, out, &chain_input)
+    }
+
+    fn encode_output(&mut self, mut enc: wgpu::CommandEncoder, settings: &Settings, out: (u32, u32),
+                     chain_input: &wgpu::Texture) -> Result<(wgpu::CommandEncoder, wgpu::Texture)> {
         let (iw, ih) = (chain_input.width(), chain_input.height());
         let max = self.max_side;
         let fits = |size: (u32, u32)| size.0 >= 1 && size.1 >= 1 && size.0 <= max && size.1 <= max;
@@ -1346,7 +1363,7 @@ impl Engine {
         let rendered = texture(&self.device, render_size, usage, "export render");
         match &settings.shader {
             Some(shader) => {
-                let chain_input = self.shader_input(&mut enc, &chain_input);
+                let chain_input = self.shader_input(&mut enc, chain_input);
                 self.load_chain(shader)?;
                 let chain = &mut self.chain.as_mut().expect("loaded").chain;
                 let view = rendered.create_view(&Default::default());
@@ -1361,7 +1378,7 @@ impl Engine {
                     )
                     .map_err(|e| anyhow!("shader: {e}"))?;
             }
-            None => self.dispatch(&mut enc, &self.nearest, &chain_input, &rendered, &[iw, ih, render_size.0, render_size.1], render_size),
+            None => self.dispatch(&mut enc, &self.nearest, chain_input, &rendered, &[iw, ih, render_size.0, render_size.1], render_size),
         }
         if render_size == out {
             return Ok((enc, rendered));
@@ -1597,10 +1614,15 @@ impl Engine {
     }
 
     fn read_image(&self, r: &PendingRead) -> Image {
+        self.read_image_into(r, Vec::new())
+    }
+
+    fn read_image_into(&self, r: &PendingRead, mut rgba: Vec<u8>) -> Image {
         let (w, h) = r.size;
         let data = r.buffer.slice(..).get_mapped_range();
         let row = (w * 4) as usize;
-        let mut rgba = Vec::with_capacity(row * h as usize);
+        rgba.clear();
+        rgba.reserve(row * h as usize);
         if r.stride as usize == row {
             rgba.extend_from_slice(&data[..row * h as usize]);
         } else {

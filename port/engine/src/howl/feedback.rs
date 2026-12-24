@@ -17,7 +17,7 @@ use crate::{texture, Chain, Engine, Image, Settings, ShaderSpec};
 /// A Screen Loop render: the camera's settings and the whole render's length
 /// in seconds (what a move spans and a loop repeats over; a draft covering
 /// only the start still uses the full length).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HowlRender {
     pub settings: HowlSettings,
     pub length: f64,
@@ -30,6 +30,17 @@ pub(crate) struct HowlState {
     chain_input_size: (u32, u32),
     /// The loop's own copy of the CRT chain (None with the CRT off).
     chain: Option<Chain>,
+    // Private to this loop. No scene, exposure or feedback history is
+    // shared between a provisional picture and the actual simulation.
+    scene: Option<wgpu::Texture>,
+    scene_luma: Option<f64>,
+    camera: Option<wgpu::Texture>,
+    filtered: Option<wgpu::Texture>,
+    blur: Option<(wgpu::Texture, wgpu::Texture)>,
+    camera_buffer: Option<wgpu::Buffer>,
+    signal_buffer: Option<wgpu::Buffer>,
+    pixels: Vec<u8>,
+    yiq: Vec<f32>,
     camera_pipe: wgpu::ComputePipeline,
     blur_pipe: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
@@ -163,7 +174,13 @@ impl Engine {
     /// `chain_input` is the chain input's size (the Downscale's, else the
     /// picture's).
     pub fn howl_begin(&mut self, render: HowlRender, shader: Option<&ShaderSpec>, chain_input: (u32, u32)) -> Result<()> {
-        let feedback_size = feedback_size(chain_input);
+        self.start_howl(render, shader, chain_input, feedback_size(chain_input))
+    }
+
+    fn start_howl(&mut self, render: HowlRender, shader: Option<&ShaderSpec>, chain_input: (u32, u32), feedback_size: (u32, u32)) -> Result<()> {
+        if feedback_size.0.max(feedback_size.1) > self.max_side {
+            anyhow::bail!("Screen Loop feedback exceeds the graphics device's texture limit");
+        }
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -212,6 +229,15 @@ impl Engine {
             feedback_size,
             chain_input_size: chain_input,
             chain,
+            scene: None,
+            scene_luma: None,
+            camera: None,
+            filtered: None,
+            blur: None,
+            camera_buffer: None,
+            signal_buffer: None,
+            pixels: Vec::new(),
+            yiq: Vec::new(),
             camera_pipe: pipe("howl_camera"),
             blur_pipe: pipe("howl_blur"),
             sampler,
@@ -228,11 +254,26 @@ impl Engine {
         self.howl = None;
     }
 
+    /// The draft worker can keep the device and compiled pipelines between
+    /// edits. Feedback, receiver and output shader history belong to one run.
+    pub fn reset_howl(&mut self) {
+        self.howl_end();
+        self.chain = None;
+        self.restart_glitch();
+    }
+
     /// What the camera sees `time` seconds into the render: the scene (the
     /// room) with the TV in it, showing the picture from `delay` frames ago.
     pub fn howl_camera(&mut self, scene: &Image, time: f64) -> Result<Image> {
+        let (enc, camera) = self.film(scene, time, true)?;
+        self.read_shot(enc, &camera)
+    }
+
+    // Only a known still or the held first frame during warm-up can skip
+    // the upload. Never infer identity from an address reused by a decoder.
+    fn film(&mut self, scene: &Image, time: f64, refresh: bool) -> Result<(wgpu::CommandEncoder, wgpu::Texture)> {
         let h = self.howl.as_mut().context("no Screen Loop running")?;
-        let s = h.render.settings.clone();
+        let s = &h.render.settings;
         let aspect = scene.width as f64 / scene.height.max(1) as f64;
         // A render repeated in passes replays a one-way move each pass; a
         // seamless loop repeats by itself.
@@ -240,13 +281,20 @@ impl Engine {
         let t = if time >= 0.0 && !s.looped() { time % l } else { time };
         let pose = s.pose(t, l);
 
-        let scene_tex = texture(&self.device, (scene.width, scene.height), wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, "scene");
-        self.queue.write_texture(
-            scene_tex.as_image_copy(),
-            &scene.rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(scene.width * 4), rows_per_image: Some(scene.height) },
-            scene_tex.size(),
-        );
+        let size = (scene.width, scene.height);
+        let resized = h.scene.as_ref().is_none_or(|t| (t.width(), t.height()) != size);
+        if resized {
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            h.scene = Some(texture(&self.device, size, usage, "scene"));
+            h.camera = Some(texture(&self.device, size, wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, "camera"));
+            h.filtered = None;
+        }
+        let scene_tex = h.scene.as_ref().expect("scene");
+        if refresh || resized {
+            write_pixels(&self.queue, scene_tex, scene);
+            h.scene_luma = (s.get("auto_exposure") > 0.0).then(|| meter_luma(&scene.rgba));
+        }
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
 
         // Defocus, in the TV picture's own pixels: a camera blur of `sigma`
@@ -257,9 +305,11 @@ impl Engine {
         let sigma = (sigma_lines * k / pose.zoom.min(1.0).max(0.25)).min(24.0);
         if s.tv_in_view() && sigma > 0.3 {
             let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-            let a = texture(&self.device, h.feedback_size, usage, "blur a");
-            let b = texture(&self.device, h.feedback_size, usage, "blur b");
-            for (from, to, dir) in [(&tv, &a, [1.0f32, 0.0]), (&a, &b, [0.0, 1.0])] {
+            let (a, b) = &*h.blur.get_or_insert_with(|| (
+                texture(&self.device, h.feedback_size, usage, "blur a"),
+                texture(&self.device, h.feedback_size, usage, "blur b"),
+            ));
+            for (from, to, dir) in [(&tv, a, [1.0f32, 0.0]), (a, b, [0.0, 1.0])] {
                 let mut u = Vec::with_capacity(16);
                 u.extend_from_slice(&dir[0].to_le_bytes());
                 u.extend_from_slice(&dir[1].to_le_bytes());
@@ -280,7 +330,7 @@ impl Engine {
                 pass.set_bind_group(0, &bind, &[]);
                 pass.dispatch_workgroups(h.feedback_size.0.div_ceil(8), h.feedback_size.1.div_ceil(8), 1);
             }
-            tv = b;
+            tv = b.clone();
         }
 
         let sc = HowlSettings::screen(&pose, aspect);
@@ -326,12 +376,7 @@ impl Engine {
         ];
         let bytes: Vec<u8> = uniforms.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = uniform_buffer(&self.device, &self.queue, &bytes);
-        let camera = texture(
-            &self.device,
-            (scene.width, scene.height),
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            "camera",
-        );
+        let camera = h.camera.as_ref().expect("camera").clone();
         let counter_tex = h.counter.as_ref().map(|c| &c.1).unwrap_or(&tv);
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -351,14 +396,101 @@ impl Engine {
             pass.set_bind_group(0, &bind, &[]);
             pass.dispatch_workgroups(scene.width.div_ceil(8), scene.height.div_ceil(8), 1);
         }
-        let auto_exposure = s.get("auto_exposure") > 0.0;
-        let image = self.read_back(enc, &camera)?;
-        if auto_exposure {
-            // The camcorder's exposure meter: its own picture against the room's.
-            let h = self.howl.as_mut().expect("running");
-            h.measured = Some((meter_luma(&scene.rgba), meter_luma(&image.rgba)));
+        Ok((enc, camera))
+    }
+
+    fn read_shot(&mut self, mut enc: wgpu::CommandEncoder, camera: &wgpu::Texture) -> Result<Image> {
+        let buffer = self.howl.as_mut().expect("running").camera_buffer.take();
+        let read = self.encode_read_into(&mut enc, camera, buffer);
+        self.submit_and_wait(enc, std::slice::from_ref(&read), || ())?;
+        let pixels = std::mem::take(&mut self.howl.as_mut().expect("running").pixels);
+        let image = self.read_image_into(&read, pixels);
+        read.buffer.unmap();
+        let h = self.howl.as_mut().expect("running");
+        h.camera_buffer = Some(read.buffer);
+        if let Some(room) = h.scene_luma {
+            h.measured = Some((room, meter_luma(&image.rgba)));
         }
         Ok(image)
+    }
+
+    /// Produce the receiver input in order. NTSC owns the camera pixels
+    /// outright, so it never needs the ordinary preview's clean copy.
+    fn shot(&mut self, scene: &Image, time: f64, refresh: bool, s: &Settings) -> Result<(wgpu::CommandEncoder, wgpu::Texture)> {
+        let (enc, camera) = self.film(scene, time, refresh)?;
+        let corrected = self.stage_srgb_readback || self.readback_is_srgb;
+        if s.ntsc.is_none() && !corrected && self.howl.as_ref().expect("running").scene_luma.is_none() {
+            return Ok((enc, camera));
+        }
+        let mut shot = self.read_shot(enc, &camera)?;
+        let enc = self.device.create_command_encoder(&Default::default());
+        let h = self.howl.as_mut().expect("running");
+        if let Some(ntsc) = &s.ntsc {
+            crate::apply_ntsc_into(&mut shot, ntsc, s.frame, &mut h.yiq)?;
+        } else if !corrected {
+            h.pixels = shot.rgba;
+            return Ok((enc, camera));
+        }
+        let input = h.filtered.get_or_insert_with(|| texture(&self.device, (shot.width, shot.height),
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, "NTSC camera"));
+        write_pixels(&self.queue, input, &shot);
+        h.pixels = shot.rgba;
+        Ok((enc, input.clone()))
+    }
+
+    fn signal(&mut self, enc: &mut wgpu::CommandEncoder, input: wgpu::Texture, s: &Settings) -> Result<wgpu::Texture> {
+        let raster = match s.downscale {
+            Some(spec) => self.downscale(enc, &input, spec),
+            None => input,
+        };
+        let signal = self.apply_glitch(enc, raster, s);
+        self.howl_feed(enc, &signal, s)?;
+        Ok(signal)
+    }
+
+    /// Render one exact movie frame. When recording, copy the lossless
+    /// raster before the output CRT in the same submission as the movie.
+    pub fn howl_frame(&mut self, scene: &Image, seconds: f64, refresh_scene: bool, settings: &Settings,
+                      out: (u32, u32), record: bool) -> Result<(Image, Option<Image>)> {
+        self.begin_with_size(settings, None, Some((scene.width, scene.height)))?;
+        let (mut enc, shot) = self.shot(scene, seconds, refresh_scene, settings)?;
+        let signal = self.signal(&mut enc, shot, settings)?;
+        let (mut enc, tex) = self.encode_output(enc, settings, out, &signal)?;
+        let reuse = self.movie_buffer.take();
+        let output = self.encode_read_into(&mut enc, &tex, reuse);
+        let saved = record && !self.stage_srgb_readback && !self.readback_is_srgb;
+        let mut reads = vec![output];
+        if saved {
+            let reuse = self.howl.as_mut().expect("running").signal_buffer.take();
+            reads.push(self.encode_read_into(&mut enc, &signal, reuse));
+        }
+        self.submit_and_wait(enc, &reads, || ())?;
+        let image = self.read_image(&reads[0]);
+        let cache = if saved {
+            let read = reads.pop().expect("signal");
+            let signal = self.read_image(&read);
+            read.buffer.unmap();
+            self.howl.as_mut().expect("running").signal_buffer = Some(read.buffer);
+            Some(signal)
+        } else {
+            None
+        };
+        let output = reads.swap_remove(0);
+        output.buffer.unmap();
+        self.movie_buffer = Some(output.buffer);
+        self.howl_advance();
+        Ok((image, cache))
+    }
+
+    /// Feed the original signal and frame clock through a fresh output
+    /// chain at the requested resolution. No draft display pixels enter it.
+    pub fn howl_replay(&mut self, signal: &Image, s: &Settings, out: (u32, u32),
+                       write: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+        self.begin_with_size(s, Some((signal.width, signal.height)), None)?;
+        let input = self.upload(signal);
+        let enc = self.device.create_command_encoder(&Default::default());
+        let (enc, tex) = self.encode_output(enc, s, out, &input)?;
+        self.write_movie(enc, &tex, || (), write)
     }
 
     /// One frame has gone round: rotate the loop, and let the auto exposure
@@ -414,14 +546,43 @@ impl Engine {
     /// frame each, then `settle` at the real delay. `settings` is the
     /// export's look at its first moment (the receiver standing still).
     pub fn howl_run_up(&mut self, scene: &Image, settings: &Settings, fps: f64, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        self.warm_up(scene, settings, fps, false, &|_, _| cancelled())
+    }
+
+    /// A progress callback returns true to stop before the next pass.
+    pub fn howl_warm_up(&mut self, scene: &Image, settings: &Settings, fps: f64, stop: &dyn Fn(usize, usize) -> bool) -> Result<()> {
+        self.warm_up(scene, settings, fps, false, stop)
+    }
+
+    /// A proxy is for display only. The cheap passes fill the center of the
+    /// tunnel before the final passes add the receiver and tape effects.
+    pub fn howl_preview(&mut self, render: HowlRender, proxy: &Image, settings: &Settings, fps: f64,
+                        out: (u32, u32), cancelled: &dyn Fn() -> bool) -> Result<Image> {
+        let mut s = settings.clone();
+        let size = (proxy.width, proxy.height);
+        s.downscale = s.downscale.filter(|d| d.width <= size.0 && d.height <= size.1);
+        let input = s.downscale.map_or(size, |d| (d.width, d.height));
+        self.start_howl(render, s.shader.as_ref(), input, size)?;
+        let result = (|| {
+            self.warm_up(proxy, &s, fps, true, &|_, _| cancelled())?;
+            if cancelled() { anyhow::bail!("cancelled"); }
+            self.howl_frame(proxy, 0.0, false, &s, out, false).map(|v| v.0)
+        })();
+        self.reset_howl();
+        result
+    }
+
+    fn warm_up(&mut self, scene: &Image, settings: &Settings, fps: f64, quick: bool, stop: &dyn Fn(usize, usize) -> bool) -> Result<()> {
+        self.begin_with_size(settings, None, Some((scene.width, scene.height)))?;
         let h = self.howl.as_ref().context("no Screen Loop running")?;
         let aspect = scene.width as f64 / scene.height.max(1) as f64;
         let (build, settle) = h.render.settings.run_up_plan(aspect, h.chain_input_size.1);
         let delay = h.render.settings.delay();
+        let (build, settle) = if quick { (build.min(60), settle.min(delay)) } else { (build, settle) };
         let frames = build + settle;
         let result = (|| -> Result<()> {
             for k in 0..frames {
-                if cancelled() {
+                if stop(k, frames) {
                     anyhow::bail!("cancelled");
                 }
                 // Switching to the real delay: fill its history with the
@@ -432,18 +593,15 @@ impl Engine {
                 self.howl.as_mut().expect("running").lag = if k < build { 1 } else { delay };
                 // Before the first frame, so the tunnel already carries the
                 // motion that leads into it.
-                let image = self.howl_camera(scene, (k as f64 - frames as f64) / fps.max(1.0))?;
-                self.set_source(image);
                 let mut s = settings.clone();
                 s.frame = 100_000 + k;
-                let input = self.prepare(&s, None)?;
-                let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                let chain_input = match s.downscale {
-                    Some(spec) => self.downscale(&mut enc, &input, spec),
-                    None => input,
-                };
-                let chain_input = self.apply_glitch(&mut enc, chain_input, &s);
-                self.howl_feed(&mut enc, &chain_input, &s)?;
+                if quick && k + 8 < frames {
+                    s.ntsc = None;
+                    s.glitch = None;
+                }
+                let time = (k as f64 - frames as f64) / fps.max(1.0);
+                let (mut enc, shot) = self.shot(scene, time, k == 0, &s)?;
+                self.signal(&mut enc, shot, &s)?;
                 self.queue.submit([enc.finish()]);
                 self.howl_advance();
             }
@@ -473,6 +631,12 @@ impl Engine {
     pub fn howl_chain_preset(&self) -> Option<PathBuf> {
         self.howl.as_ref()?.chain.as_ref().map(|c| c.preset.clone())
     }
+}
+
+fn write_pixels(queue: &wgpu::Queue, tex: &wgpu::Texture, image: &Image) {
+    queue.write_texture(tex.as_image_copy(), &image.rgba,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.width * 4), rows_per_image: Some(image.height) },
+        tex.size());
 }
 
 fn uniform_buffer(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {

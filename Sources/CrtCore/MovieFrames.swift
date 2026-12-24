@@ -69,6 +69,8 @@ final class MovieFrames {
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let append: (CVPixelBuffer, CMTime) -> Bool
     private let progress: @Sendable (Double) -> Void
+    private let recording: HowlaroundMovieCache?
+    private let preview: Mp4Exporter.Preview?
     private var scratch: MTLTexture?
     private struct Pending {
         let command: MTLCommandBuffer
@@ -81,8 +83,11 @@ final class MovieFrames {
     private var pending: Pending?
 
     init(pipeline: Pipeline, writer: AVAssetWriter, adaptor: AVAssetWriterInputPixelBufferAdaptor,
+         recording: HowlaroundMovieCache? = nil, preview: Mp4Exporter.Preview? = nil,
          append: ((CVPixelBuffer, CMTime) -> Bool)? = nil,
          progress: @escaping @Sendable (Double) -> Void) throws {
+        self.recording = recording
+        self.preview = preview
         self.pipeline = pipeline
         self.writer = writer
         self.adaptor = adaptor
@@ -103,6 +108,7 @@ final class MovieFrames {
         guard p.command.status == .completed else {
             throw Error.encodeFailed(p.command.error?.localizedDescription ?? "GPU frame failed")
         }
+        preview?(p.pixelBuffer, p.time)
         while !adaptor.assetWriterInput.isReadyForMoreMediaData {
             guard writer.status == .writing else {
                 throw Error.encodeFailed(writer.error?.localizedDescription ?? "writer stopped")
@@ -113,6 +119,20 @@ final class MovieFrames {
             throw Error.encodeFailed(writer.error?.localizedDescription ?? "adaptor.append")
         }
         progress(p.fraction)
+    }
+
+    /// Run only the output branch. A fresh shader chain receives each
+    /// original frame number and parameter change, in presentation order.
+    func replay(_ cache: HowlaroundMovieCache, chain: LRShaderChain?, bypass: ShaderBypass,
+                supersample: SupersampledPass?, cancel: HowlaroundCancel?) throws {
+        for (i, frame) in cache.frames.enumerated() {
+            if cancel?.isCancelled == true { throw CancellationError() }
+            try render(scene: frame.input, frame: nil, ntsc: nil, digital: nil, seed: i + 1,
+                       downscale: nil, chain: chain, shader: frame.shader, bypass: bypass,
+                       supersample: supersample, glitch: nil, howl: nil, frameCount: i + 1,
+                       time: frame.time, fraction: Double(i + 1) / Double(cache.frames.count))
+        }
+        try drain()
     }
 
     func render(scene: MTLTexture, frame: VideoSource.SequentialReader.Frame?,
@@ -161,8 +181,19 @@ final class MovieFrames {
         direct = direct && surface.usage.contains(usage)
         if !direct && scratch == nil { scratch = makeRenderTarget(device: context.device, width: w, height: h) }
         guard let target = direct ? surface : scratch else { throw Error.encodeFailed("movie render target") }
+        var receiver = glitch
+        if let recording, recording.recording, howl != nil {
+            (input, scale) = try ExportFrame.chainInput(into: cb, glitch: glitch, inputTexture: input, downscale: scale)
+            receiver = nil
+            if let copy = recording.capture(input, downscale: scale, shader: shader, time: time,
+                                            pipeline: pipeline, into: cb), scale != nil {
+                // No receiver: the capture already did the downscale.
+                input = copy
+                scale = nil
+            }
+        }
         try ExportFrame.encode(into: cb, pipeline: pipeline, chain: chain, bypass: bypass,
-                               supersample: supersample, glitch: glitch, inputTexture: input,
+                               supersample: supersample, glitch: receiver, inputTexture: input,
                                outputTexture: target, downscale: scale, frameCount: frameCount,
                                feedback: howl?.feedback)
         if !direct {

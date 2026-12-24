@@ -1,15 +1,14 @@
 //! Screen Loop: the Mac's HowlaroundPanel and AppState+Howlaround. A
 //! camcorder pointed at the TV that shows its own picture, with your look on
-//! every pass. The knobs set up the camera; a short, small draft re-renders
-//! as you turn them (the same render as the final one, so it shows the same
-//! tunnel), and Render writes the full file with the Export settings.
+//! every pass. A provisional picture follows the knobs. The exact draft
+//! then streams in, with the same feedback as the full render.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use ntscrt_engine::howl::pad::{self, Handle, Pad};
@@ -27,17 +26,70 @@ const DRAFT_SECONDS: f64 = 10.0;
 /// How far the dots may reach past the picture.
 const PAD_MARGIN: f32 = 14.0;
 
+/// Inputs that affect the signal *before* the output CRT. Resolution,
+/// codec, bitrate and file name can change without rebuilding the tunnel.
+#[derive(PartialEq)]
+struct SignalKey {
+    opened: u64,
+    clip: Option<(PathBuf, SystemTime, u64)>,
+    preset_modified: Option<SystemTime>,
+    crop: Option<ntscrt_engine::crop::Crop>,
+    camera: HowlRender,
+    fps: f64,
+    frames: usize,
+    look: ntscrt_engine::Settings,
+    keys: Vec<ntscrt_engine::timeline::Keyframe>,
+}
+
+struct Work {
+    job: export::Job,
+    progress: Arc<Progress>,
+    result: Sender<Result<String, String>>,
+}
+
+/// Keep the device on one thread during a drag. At most one draft is
+/// outstanding, and a full render waits for any cancelled work to stop.
+fn worker() -> Sender<Work> {
+    let (tx, rx) = channel::<Work>();
+    std::thread::spawn(move || {
+        let mut idle = None;
+        for task in rx {
+            let result = export::run_with_engine(task.job, task.progress, &mut idle);
+            let _ = task.result.send(result.map_err(|e| format!("{e:#}")));
+        }
+    });
+    tx
+}
+
 struct Running {
     progress: Arc<Progress>,
     rx: Receiver<Result<String, String>>,
-    sink: Option<Arc<Mutex<Vec<Image>>>>,
+    sink: Option<Arc<Mutex<export::DraftOutput>>>,
+    key: Option<SignalKey>,
     started: Instant,
     generation: u64,
     fps: f64,
     path: PathBuf,
 }
 
+impl Running {
+    fn finished(&self) -> Option<Result<String, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("Screen Loop worker stopped".into())),
+        }
+    }
+
+    fn cancel_draft(&self) {
+        self.progress.abort_preview.store(true, Ordering::Relaxed);
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 struct Draft {
+    quick: bool,
+    generation: u64,
     frames: Vec<Image>,
     fps: f64,
     since: Instant,
@@ -49,6 +101,8 @@ pub struct ScreenLoop {
     /// A still's render length (a clip's is the clip's).
     pub seconds: f64,
     generation: u64,
+    worker: Option<Sender<Work>>,
+    cache: Option<(SignalKey, Arc<Vec<Image>>)>,
     draft_due: Option<Instant>,
     draft: Option<Running>,
     shown: Option<Draft>,
@@ -71,6 +125,8 @@ impl Default for ScreenLoop {
             values: Param::default_values(),
             seconds: 5.0,
             generation: 0,
+            worker: None,
+            cache: None,
             draft_due: None,
             draft: None,
             shown: None,
@@ -144,8 +200,8 @@ impl App {
         self.video.map_or(self.screen_loop.seconds, |v| v.duration)
     }
 
-    /// The draft's size: small, so it comes back in a second or two. The loop
-    /// itself runs at a fixed size, so the draft shows the same tunnel.
+    /// Only the display is small. The exact draft uses the same feedback
+    /// raster as the movie, independent of the export dimensions.
     fn draft_size(&self) -> (u32, u32) {
         let (w, h) = self.picture_size().unwrap_or((640, 480));
         let aspect = w as f64 / h.max(1) as f64;
@@ -169,8 +225,45 @@ impl App {
         if let Some(d) = &self.screen_loop.draft {
             d.progress.cancel.store(true, Ordering::Relaxed);
         }
+        self.screen_loop.cache = None;
         self.screen_loop.generation += 1;
         self.screen_loop.draft_due = Some(Instant::now() + delay);
+    }
+
+    fn signal_key(&self, job: &export::Job, fps: f64) -> Option<SignalKey> {
+        let camera = job.howl.clone()?;
+        if camera.length > DRAFT_SECONDS || self.export_loops > 1 || !matches!(job.format, Format::Frames | Format::Mp4(_)) {
+            return None;
+        }
+        let clip = match &job.media {
+            export::Media::Still(_) => None,
+            export::Media::Video(path) => {
+                let meta = std::fs::metadata(path).ok()?;
+                Some((path.clone(), meta.modified().ok()?, meta.len()))
+            }
+        };
+        let mut look = job.settings.clone();
+        let preset_modified = match &look.shader {
+            Some(shader) => Some(std::fs::metadata(&shader.preset).ok()?.modified().ok()?),
+            None => None,
+        };
+        // The export seeds these from its own clock on every frame.
+        look.frame = 0;
+        if let Some(g) = &mut look.glitch {
+            g.time = 0.0;
+            g.history = None;
+        }
+        Some(SignalKey {
+            opened: self.opened,
+            clip,
+            preset_modified,
+            crop: job.crop,
+            frames: self.video.map_or_else(|| (job.still_seconds * fps).round().max(1.0) as usize, |v| v.total_frames),
+            camera,
+            fps,
+            look,
+            keys: job.timeline.as_ref().map(|t| t.0.clone()).unwrap_or_default(),
+        })
     }
 
     /// A Screen Loop render of the current look: as an export would be, with
@@ -189,7 +282,6 @@ impl App {
                 Some(_) => job.frame_limit = Some(((DRAFT_SECONDS.min(length)) * fps).round().max(1.0) as usize),
                 None => job.still_seconds = self.screen_loop.seconds.min(DRAFT_SECONDS),
             }
-            job.sink = Some(Arc::new(Mutex::new(Vec::new())));
         } else {
             job.still_seconds = self.screen_loop.seconds;
             // A still's repeats are rendered frames (a clip repeats in passes).
@@ -204,21 +296,36 @@ impl App {
         Some((job, fps))
     }
 
-    fn spawn(&self, job: export::Job, fps: f64, generation: u64) -> Running {
+    fn spawn(&mut self, mut job: export::Job, fps: f64, generation: u64) -> Running {
+        let key = self.signal_key(&job, fps);
+        let sl = &mut self.screen_loop;
+        if job.format == Format::Frames {
+            let draft = export::DraftOutput { due: sl.draft_due.take(), record: key.is_some(), ..Default::default() };
+            job.sink = Some(Arc::new(Mutex::new(draft)));
+        } else if let (Some(key), Some((saved, signals))) = (&key, &sl.cache) {
+            if key == saved {
+                job.replay = Some(signals.clone());
+            }
+        }
         let progress = Arc::new(Progress::default());
-        let (tx, rx) = channel();
-        let p = progress.clone();
+        let (result, rx) = channel();
         let sink = job.sink.clone();
         let path = job.path.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(export::run(job, p).map_err(|e| format!("{e:#}")));
-        });
-        Running { progress, rx, sink, started: Instant::now(), generation, fps, path }
+        let task = Work { job, progress: progress.clone(), result };
+        if let Err(e) = sl.worker.get_or_insert_with(worker).send(task) {
+            let fresh = worker();
+            let _ = fresh.send(e.0);
+            sl.worker = Some(fresh);
+        }
+        Running { progress, rx, sink, key, started: Instant::now(), generation, fps, path }
     }
 
     fn start_draft(&mut self) {
         let size = self.draft_size();
-        let Some((job, fps)) = self.howl_job(Format::Frames, PathBuf::from("draft"), size, true) else { return };
+        let Some((job, fps)) = self.howl_job(Format::Frames, PathBuf::from("draft"), size, true) else {
+            self.screen_loop.draft_due = None;
+            return;
+        };
         let generation = self.screen_loop.generation;
         self.screen_loop.draft = Some(self.spawn(job, fps, generation));
         self.screen_loop.draft_status = "Rendering draft…".into();
@@ -243,9 +350,9 @@ impl App {
         let Some(size) = self.export_size() else { return };
         let Some((job, fps)) = self.howl_job(format, path, size, false) else { return };
         if let Some(d) = self.screen_loop.draft.take() {
-            d.progress.cancel.store(true, Ordering::Relaxed);
+            d.cancel_draft();
+            self.screen_loop.draft_due = Some(Instant::now());
         }
-        self.screen_loop.draft_due = None;
         self.screen_loop.render = Some(self.spawn(job, fps, 0));
         self.screen_loop.render_status = "Rendering…".into();
         self.screen_loop.last_output = None;
@@ -262,31 +369,53 @@ impl App {
     fn poll_screen_loop(&mut self, ctx: &egui::Context) {
         let sl = &mut self.screen_loop;
         if let Some(d) = &sl.draft {
-            if let Ok(result) = d.rx.try_recv() {
+            // Receive completion first, then drain. The last frame can be
+            // produced between polls, just before the worker sends success.
+            let finished = d.finished();
+            let current = d.generation == sl.generation;
+            let mut output = d.sink.as_ref().expect("draft").lock().expect("sink");
+            if let Some(image) = output.quick.take() {
+                sl.shown = Some(Draft { quick: true, generation: d.generation, frames: vec![image], fps: d.fps, since: Instant::now() });
+                sl.shown_frame = None;
+                sl.draft_status = "Quick preview · rendering exact draft…".into();
+            }
+            if current && !output.frames.is_empty() {
+                if sl.shown.as_ref().is_none_or(|shown| shown.quick || shown.generation != d.generation) {
+                    sl.shown = Some(Draft { quick: false, generation: d.generation, frames: Vec::new(), fps: d.fps, since: Instant::now() });
+                    sl.shown_frame = None;
+                    sl.draft_status = "Rendering draft…".into();
+                }
+                sl.shown.as_mut().expect("playing").frames.append(&mut output.frames);
+            }
+            if let Some(result) = finished {
+                let signals = std::mem::take(&mut output.signals);
+                drop(output);
                 let d = sl.draft.take().expect("draft");
                 match result {
-                    Ok(_) if d.generation == sl.generation => {
-                        let frames = d.sink.map(|s| std::mem::take(&mut *s.lock().expect("sink"))).unwrap_or_default();
-                        let n = frames.len();
-                        let width = frames.first().map_or(0, |f| f.width);
-                        sl.shown = Some(Draft { frames, fps: d.fps, since: Instant::now() });
-                        sl.shown_frame = None;
-                        sl.draft_status = format!(
-                            "Draft · {:.1} s at {width} px · rendered in {:.1} s",
-                            n as f64 / d.fps.max(1.0),
-                            d.started.elapsed().as_secs_f64()
-                        );
+                    Ok(_) if current => {
+                        if let Some(shown) = &sl.shown {
+                            let n = shown.frames.len();
+                            if let Some(key) = d.key {
+                                if !shown.quick && shown.generation == d.generation && n > 0 && n == key.frames && signals.len() == n {
+                                    sl.cache = Some((key, Arc::new(signals)));
+                                }
+                            }
+                            let width = shown.frames.first().map_or(0, |f| f.width);
+                            sl.draft_status = format!(
+                                "Draft · {:.1} s at {width} px · rendered in {:.1} s",
+                                n as f64 / d.fps.max(1.0), d.started.elapsed().as_secs_f64()
+                            );
+                        }
                     }
-                    Ok(_) => {}
-                    Err(e) if e.contains("cancelled") => {}
-                    Err(e) => sl.draft_status = format!("Draft failed: {e}"),
+                    Err(e) if current && !e.contains("cancelled") => sl.draft_status = format!("Draft failed: {e}"),
+                    _ => {}
                 }
             } else {
-                ctx.request_repaint_after(Duration::from_millis(100));
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
         if let Some(r) = &sl.render {
-            if let Ok(result) = r.rx.try_recv() {
+            if let Some(result) = r.finished() {
                 let r = sl.render.take().expect("render");
                 match result {
                     Ok(msg) => {
@@ -307,15 +436,9 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        if sl.open && sl.render.is_none() && sl.draft.is_none() {
-            if let Some(due) = sl.draft_due {
-                if Instant::now() >= due {
-                    sl.draft_due = None;
-                    self.start_draft();
-                } else {
-                    ctx.request_repaint_after(due - Instant::now());
-                }
-            }
+        if sl.open && sl.render.is_none() && sl.draft.is_none() && sl.draft_due.is_some() {
+            self.start_draft();
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -360,8 +483,13 @@ impl App {
 
     pub(crate) fn close_screen_loop(&mut self) {
         self.screen_loop.open = false;
+        self.screen_loop.worker = None;
+        self.screen_loop.cache = None;
+        self.screen_loop.shown = None;
+        self.screen_loop.texture = None;
+        self.screen_loop.shown_frame = None;
         if let Some(d) = self.screen_loop.draft.take() {
-            d.progress.cancel.store(true, Ordering::Relaxed);
+            d.cancel_draft();
         }
         self.screen_loop.draft_due = None;
     }
@@ -382,7 +510,9 @@ impl App {
         // The draft, playing on a loop.
         if let Some(d) = &self.screen_loop.shown {
             if !d.frames.is_empty() {
-                let i = ((d.since.elapsed().as_secs_f64() * d.fps) as usize) % d.frames.len();
+                let elapsed = (d.since.elapsed().as_secs_f64() * d.fps) as usize;
+                let streaming = self.screen_loop.draft.as_ref().is_some_and(|r| r.generation == d.generation);
+                let i = if streaming { elapsed.min(d.frames.len() - 1) } else { elapsed % d.frames.len() };
                 if self.screen_loop.shown_frame != Some(i) || self.screen_loop.texture.is_none() {
                     let f = &d.frames[i];
                     let image = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
@@ -762,5 +892,82 @@ impl App {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn still() -> App {
+        let mut app = App::headless();
+        app.still = Some(Arc::new(Image::new(8, 4, vec![42; 8 * 4 * 4])));
+        app.original_size = Some((8, 4));
+        app.screen_loop.seconds = 1.0;
+        app.timeline_fps = 2;
+        app
+    }
+
+    #[test]
+    fn only_matching_single_pass_movies_can_use_the_draft() {
+        let mut app = still();
+        let (draft, fps) = app.howl_job(Format::Frames, "draft".into(), (480, 240), true).unwrap();
+        let key = app.signal_key(&draft, fps).unwrap();
+        let (mut movie, _) = app.howl_job(Format::Mp4(Codec::Hevc), "movie.mp4".into(), (1920, 960), false).unwrap();
+        movie.bitrate += 1;
+        movie.settings.frame += 1;
+        assert!(app.signal_key(&movie, fps).as_ref() == Some(&key));
+        assert!(app.signal_key(&movie, fps + 1.0).as_ref() != Some(&key));
+        app.opened += 1;
+        assert!(app.signal_key(&movie, fps).as_ref() != Some(&key));
+        app.opened -= 1;
+        app.export_loops = 2;
+        assert!(app.signal_key(&movie, fps).is_none());
+        app.export_loops = 1;
+        movie.format = Format::Gif;
+        assert!(app.signal_key(&movie, fps).is_none());
+        movie.format = Format::Mp4(Codec::H264);
+        movie.settings.ntsc = None;
+        assert!(app.signal_key(&movie, fps).as_ref() != Some(&key));
+        movie.settings = draft.settings.clone();
+        movie.howl.as_mut().unwrap().settings.values.insert("zoom".into(), 0.51);
+        assert!(app.signal_key(&movie, fps).as_ref() != Some(&key));
+        movie.howl.as_mut().unwrap().length = DRAFT_SECONDS + 1.0;
+        assert!(app.signal_key(&movie, fps).is_none());
+    }
+
+    #[test]
+    fn provisional_partial_and_superseded_frames_never_reach_the_cache() {
+        for (count, cancel) in [(1, false), (2, true), (2, false)] {
+            let mut app = still();
+            let (job, fps) = app.howl_job(Format::Frames, "draft".into(), (480, 240), true).unwrap();
+            let ctx = egui::Context::default();
+            let (tx, rx) = channel();
+            let image = || Image::new(1, 1, vec![0; 4]);
+            let sink = Arc::new(Mutex::new(export::DraftOutput { quick: Some(image()), ..Default::default() }));
+            app.screen_loop.draft = Some(Running {
+                progress: Arc::new(Progress::default()), rx, sink: Some(sink.clone()), key: app.signal_key(&job, fps),
+                generation: app.screen_loop.generation, started: Instant::now(), fps, path: job.path,
+            });
+            app.poll_screen_loop(&ctx);
+            assert!(app.screen_loop.shown.as_ref().unwrap().quick);
+            for n in 1..=count {
+                sink.lock().unwrap().frames.push(image());
+                sink.lock().unwrap().signals.push(image());
+                app.poll_screen_loop(&ctx);
+                let shown = app.screen_loop.shown.as_ref().unwrap();
+                assert!(!shown.quick);
+                assert_eq!(shown.frames.len(), n);
+                assert!(app.screen_loop.cache.is_none());
+            }
+            if cancel {
+                app.schedule_draft(Duration::ZERO);
+            }
+            tx.send(Ok(String::new())).unwrap();
+            app.poll_screen_loop(&ctx);
+            assert_eq!(app.screen_loop.cache.is_some(), !cancel && count == 2);
+            app.close_screen_loop();
+            assert!(app.screen_loop.cache.is_none());
+        }
     }
 }

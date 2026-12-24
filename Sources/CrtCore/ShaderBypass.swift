@@ -102,8 +102,14 @@ public enum ExportFrame {
                               downscale: DownscaleSpec?,
                               frameCount: Int,
                               feedback: HowlaroundFeedback? = nil) throws {
-        let (inputTexture, downscale) = try chainInput(into: cb, glitch: glitch,
+        var (inputTexture, downscale) = try chainInput(into: cb, glitch: glitch,
                                                        inputTexture: inputTexture, downscale: downscale)
+        // When the receiver is off, both branches still need the same
+        // raster. Downscale once in this command buffer for the pair.
+        if feedback != nil, let spec = downscale {
+            inputTexture = try pipeline.downscaled(inputTexture, spec: spec, into: cb)
+            downscale = nil
+        }
         // A howlaround also draws this frame's TV picture for the camera.
         try feedback?.render(into: cb, pipeline: pipeline, input: inputTexture,
                              downscale: downscale, frameCount: frameCount)

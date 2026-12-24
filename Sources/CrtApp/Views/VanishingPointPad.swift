@@ -37,7 +37,7 @@ struct VanishingPointPad: View {
                                     settings: settings)
             ZStack {
                 drawing(pad, settings).allowsHitTesting(false)
-                grabAreas(pad)
+                grabAreas(pad, origin: geo.frame(in: .global).origin)
             }
             .opacity(settings.tvInView ? 1 : 0.35)
             .allowsHitTesting(settings.tvInView)
@@ -156,7 +156,7 @@ struct VanishingPointPad: View {
     /// Where clicks are taken: round the dot, round the ring, along the
     /// arrow (HowlaroundPad.handle decides which). Everywhere else they go
     /// through to the player underneath.
-    private func grabAreas(_ pad: HowlaroundPad) -> some View {
+    private func grabAreas(_ pad: HowlaroundPad, origin: CGPoint) -> some View {
         let ring = pad.stacked ? HowlaroundPad.grabStackedRing : HowlaroundPad.grabRing
         return ZStack {
             if !pad.stacked {
@@ -180,10 +180,13 @@ struct VanishingPointPad: View {
                     .position(pad.startPoint)
             }
         }
-        .gesture(DragGesture(minimumDistance: 0)
+        // A picture or player change during the gesture can move local
+        // coordinates. Track the mouse in the window and hit-test once.
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { value in
                 if drag == nil || drag?.at != value.startLocation {
-                    guard let handle = pad.handle(at: value.startLocation) else { drag = nil; return }
+                    let local = CGPoint(x: value.startLocation.x - origin.x, y: value.startLocation.y - origin.y)
+                    guard let handle = pad.handle(at: local) else { drag = nil; return }
                     drag = (handle, pad, value.startLocation)
                     selected = handle
                     if takesKeys {
@@ -196,7 +199,14 @@ struct VanishingPointPad: View {
                 guard let drag, value.translation != .zero else { return }
                 state.setHowlaroundValues(drag.from.dragged(drag.handle, by: value.translation).values)
             }
-            .onEnded { _ in drag = nil })
+            .onEnded { value in
+                // AppKit can coalesce the last drag events. Commit the
+                // release position even when it was never drawn.
+                if let drag, value.translation != .zero {
+                    state.setHowlaroundValues(drag.from.dragged(drag.handle, by: value.translation).values)
+                }
+                drag = nil
+            })
         .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { value in
             guard let handle = pad.handle(at: value.location) else { return }
             selected = handle

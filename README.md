@@ -131,7 +131,8 @@ Video feedback, the analog way: a camcorder filming a TV that shows the camcorde
 - Drag the green dot on the preview to set the vanishing point. Pull the blue ring out of it to make the point drift during the render.
 - **Zoom** sets how deep the tunnel goes. Other knobs set the camera angle, handheld shake, push, spin, softness, color, and a luma key that keeps your subject solid.
 - **Seamless loop** makes every move go out and back, so a GIF loops without a jump.
-- A short draft re-renders as you work. **Render…** writes the full file with your export settings.
+- **Quick preview** shows an approximate picture while you drag. The exact draft starts playing as soon as its first frames are ready.
+- **Render…** writes the full file with your export settings. If you leave the look and camera unchanged, a movie can reuse the completed draft’s lossless simulation data. The final render never uses the quick preview or the small playback frames.
 - Screen Loop presets are saved separately from looks.
 
 ### Presets

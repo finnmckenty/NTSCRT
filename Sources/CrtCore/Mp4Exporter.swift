@@ -32,7 +32,22 @@ public final class Mp4Exporter {
         var avFileType: AVFileType { isProRes ? .mov : .mp4 }
     }
 
+    /// Called synchronously after Metal finishes and before the writer owns
+    /// the buffer. Copy any pixels needed after the callback returns.
+    public typealias Preview = @Sendable (CVPixelBuffer, CMTime) -> Void
+
     public struct Settings {
+        public var preview: Preview?
+        /// An empty cache records a draft. Pass a completed cache only
+        /// after verifying the source, look, timing and camera still match.
+        public var loopCache: HowlaroundMovieCache?
+
+        fileprivate func replay(for frames: Int) -> HowlaroundMovieCache? {
+            guard let howlaround, howlaround.frameLimit == nil, loopCount == 1,
+                  let loopCache, loopCache.complete, loopCache.frames.count == frames else { return nil }
+            return loopCache
+        }
+
         public var outputURL: URL
         public var outputWidth: Int
         public var outputHeight: Int
@@ -154,8 +169,10 @@ public final class Mp4Exporter {
                        frameParams: FrameParams? = nil,
                        progress: @escaping @Sendable (Double) -> Void) async throws {
 
+        let totalFrames = source.totalFrames
+        let replay = settings.replay(for: totalFrames)
         var ntscStage: NtscStage? = nil
-        if let json = ntscSettingsJSON {
+        if replay == nil, let json = ntscSettingsJSON {
             guard let stage = NtscStage() else {
                 throw Error.encodeFailed("ntsc-rs stage unavailable (dylib not loaded)")
             }
@@ -167,7 +184,7 @@ public final class Mp4Exporter {
         let chain = try Self.makeChain(settings: settings, paramValues: paramValues,
                                        queue: context.queue)
         let bypass = ShaderBypass(context: context)
-        let glitchRenderer = try settings.glitch.map { _ in try GlitchRenderer(context: context) }
+        let glitchRenderer = try replay == nil && settings.glitch != nil ? GlitchRenderer(context: context) : nil
         let digital = settings.howlaround == nil ? settings.digital : nil
         let digitalStage = digital.map { _ in DigitalStage() }
         let clipFrames = digital.map { _ in DigitalClipFrames(source: source, crop: settings.crop) }
@@ -268,8 +285,6 @@ public final class Mp4Exporter {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let videoReader = try source.makeSequentialReader(crop: settings.crop)
-        let totalFrames = source.totalFrames
         let loops = max(1, settings.loopCount)
         let clipDuration = CMTime(seconds: source.durationSeconds, preferredTimescale: 600)
 
@@ -283,7 +298,8 @@ public final class Mp4Exporter {
                                     chainInput: chainInput,
                                     target: (settings.outputWidth, settings.outputHeight))
             : nil
-        let howl = try settings.howlaround.map {
+        settings.loopCache?.prepare(expected: totalFrames, input: chainInput)
+        let howl = try (replay == nil ? settings.howlaround : nil).map {
             try HowlaroundLoop(context: context, render: $0, presetPath: settings.presetPath,
                                shaderEnabled: settings.shaderEnabled, paramValues: paramValues,
                                chainInputSize: chainInput)
@@ -298,10 +314,16 @@ public final class Mp4Exporter {
             group.addTask {
                 try await Task.detached { () throws -> Void in
                     defer { if writer.status == .writing { videoInput.markAsFinished() } }
-                    let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor, progress: progress)
+                    let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor,
+                                                recording: settings.loopCache, preview: settings.preview, progress: progress)
+                    if let replay {
+                        try movie.replay(replay, chain: chain, bypass: bypass, supersample: supersample,
+                                         cancel: settings.howlaround?.cancel)
+                        return
+                    }
                     var frameIndex = 0
                     var pass = 0
-                    var reader = videoReader
+                    var reader = try source.makeSequentialReader(crop: settings.crop)
                     var passFrame = 0
                     var ranUp = false
                     let planned = min(totalFrames * loops, settings.howlaround?.frameLimit ?? Int.max)
@@ -346,7 +368,8 @@ public final class Mp4Exporter {
                                            },
                                            downscale: settings.downscale)
                         }
-                        let scene = try howl?.cameraImage(scene: frame.texture, time: seconds) ?? frame.texture
+                        let scene = try howl?.cameraImage(scene: frame.texture, time: seconds, ntsc: ntscStage,
+                                                          frameIndex: passFrame + 1) ?? frame.texture
                         let digitalFrame = zip(digitalStage, digital).map { stage, d in
                             (stage, d.input(frame: passFrame, width: scene.width, height: scene.height,
                                             downscale: settings.downscale, sourceFPS: Double(source.frameRate),
@@ -357,7 +380,7 @@ public final class Mp4Exporter {
                         }
                         let pts = pass == 0 ? frame.presentationTime : CMTimeAdd(
                             frame.presentationTime, CMTimeMultiply(clipDuration, multiplier: Int32(pass)))
-                        try movie.render(scene: scene, frame: frame, ntsc: ntscStage, digital: digitalFrame,
+                        try movie.render(scene: scene, frame: frame, ntsc: howl == nil ? ntscStage : nil, digital: digitalFrame,
                                          seed: passFrame + 1, downscale: settings.downscale,
                                          chain: chain, shader: perFrame?.shader, bypass: bypass,
                                          supersample: supersample, glitch: glitchFrame, howl: howl,
@@ -367,6 +390,11 @@ public final class Mp4Exporter {
                         passFrame += 1
                     }
                     try movie.drain()
+                    if let cache = settings.loopCache, cache.recording, frameIndex == totalFrames,
+                       reader.reader.status == .completed || (reader.nextFrame() == nil && reader.reader.status == .completed) {
+                        // A nominal frame count alone cannot prove we saw EOF.
+                        cache.finish(expected: totalFrames)
+                    }
                 }.value
             }
 
@@ -437,8 +465,9 @@ public final class Mp4Exporter {
                             frameParams: FrameParams? = nil,
                             progress: @escaping @Sendable (Double) -> Void) async throws {
 
+        let replay = settings.replay(for: totalFrames)
         var ntscStage: NtscStage? = nil
-        if let json = ntscSettingsJSON {
+        if replay == nil, let json = ntscSettingsJSON {
             guard let stage = NtscStage() else {
                 throw Error.encodeFailed("ntsc-rs stage unavailable (dylib not loaded)")
             }
@@ -449,14 +478,15 @@ public final class Mp4Exporter {
         let chain = try Self.makeChain(settings: settings, paramValues: paramValues,
                                        queue: context.queue)
         let bypass = ShaderBypass(context: context)
-        let glitchRenderer = try settings.glitch.map { _ in try GlitchRenderer(context: context) }
+        let glitchRenderer = try replay == nil && settings.glitch != nil ? GlitchRenderer(context: context) : nil
         let digital = settings.howlaround == nil ? settings.digital : nil
         let digitalStage = digital.map { _ in DigitalStage() }
         // Small outputs would otherwise alias the shader's scanlines into
         // bands (see ScanlineGrid); nil when the size is already fine.
         let chainInput = ScanlineGrid.chainInputSize(width: source.width, height: source.height,
                                                     downscale: settings.downscale)
-        let howl = try settings.howlaround.map {
+        settings.loopCache?.prepare(expected: totalFrames, input: chainInput)
+        let howl = try (replay == nil ? settings.howlaround : nil).map {
             try HowlaroundLoop(context: context, render: $0, presetPath: settings.presetPath,
                                shaderEnabled: settings.shaderEnabled, paramValues: paramValues,
                                chainInputSize: chainInput)
@@ -510,7 +540,14 @@ public final class Mp4Exporter {
             : nil
 
         try await Task.detached { () throws -> Void in
-            let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor, progress: progress)
+            let movie = try MovieFrames(pipeline: self.pipeline, writer: writer, adaptor: adaptor,
+                                        recording: settings.loopCache, preview: settings.preview, progress: progress)
+            if let replay {
+                try movie.replay(replay, chain: chain, bypass: bypass, supersample: supersample,
+                                 cancel: settings.howlaround?.cancel)
+                videoInput.markAsFinished()
+                return
+            }
             var shader: [String: Float]?
             /// The keyframed values for one frame, applied to every copy of
             /// each stage; returns the frame's glitch settings.
@@ -543,7 +580,8 @@ public final class Mp4Exporter {
                 let seconds = Double(frameIndex) / Double(max(1, fps))
                 // With a howlaround the camera's picture replaces the still,
                 // and it's new every frame.
-                let scene = try howl?.cameraImage(scene: source, time: seconds) ?? source
+                let scene = try howl?.cameraImage(scene: source, time: seconds, ntsc: ntscStage,
+                                                  frameIndex: frameIndex + 1) ?? source
 
                 let digitalFrame = zip(digitalStage, digital).map { stage, d in
                     (stage, d.input(frame: frameIndex, width: scene.width, height: scene.height,
@@ -553,7 +591,7 @@ public final class Mp4Exporter {
                     GlitchFrame(renderer: $0.0, time: seconds, settings: $0.1)
                 }
                 let time = CMTime(value: CMTimeValue(frameIndex), timescale: CMTimeScale(fps))
-                try movie.render(scene: scene, frame: nil, ntsc: ntscStage, digital: digitalFrame,
+                try movie.render(scene: scene, frame: nil, ntsc: howl == nil ? ntscStage : nil, digital: digitalFrame,
                                  seed: frameIndex + 1, downscale: settings.downscale,
                                  chain: chain, shader: shader, bypass: bypass,
                                  supersample: supersample, glitch: glitchFrame, howl: howl,
@@ -561,6 +599,7 @@ public final class Mp4Exporter {
                                  fraction: Double(frameIndex + 1) / Double(totalFrames))
             }
             try movie.drain()
+            settings.loopCache?.finish(expected: totalFrames)
             videoInput.markAsFinished()
         }.value
 

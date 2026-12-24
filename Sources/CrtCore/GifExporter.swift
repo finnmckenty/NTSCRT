@@ -306,13 +306,14 @@ public final class GifExporter {
                          glitch: GlitchSettings?) throws -> CGImage {
             // With a howlaround the camera's picture replaces the source, and
             // it's new every frame.
-            let scene = try howl?.cameraImage(scene: source, time: time) ?? source
+            let scene = try howl?.cameraImage(scene: source, time: time, ntsc: ntscStage,
+                                              frameIndex: frameIndex) ?? source
             guard let cb = queue.makeCommandBuffer() else {
                 throw Error.encodeFailed("command buffer")
             }
             var input = scene
             var downscale = settings.downscale
-            if ntscStage != nil || digitalStage != nil {
+            if howl == nil && (ntscStage != nil || digitalStage != nil) {
                 let digital = zip(digitalStage, settings.digital).map { stage, d in
                     (stage, d.input(frame: digitalFrame, width: scene.width, height: scene.height,
                                     downscale: downscale, sourceFPS: digitalFPS,
@@ -321,7 +322,7 @@ public final class GifExporter {
                 input = try pipeline.prepareChainInput(source: scene, downscale: downscale,
                                                        ntsc: ntscStage, digital: digital,
                                                        frameCount: frameIndex,
-                                                       sourceVersion: howl == nil ? sourceVersion : nil)
+                                                       sourceVersion: sourceVersion)
                 downscale = nil
             }
             // Render big and integrate down, so the scanline pattern isn't

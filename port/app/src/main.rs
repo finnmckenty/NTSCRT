@@ -214,7 +214,7 @@ struct App {
     export_job: Option<(Arc<export::Progress>, Receiver<Result<String, String>>)>,
     export_status: String,
     /// The still as opened (exports render it on their own engine), or the clip's path.
-    still: Option<Image>,
+    still: Option<Arc<Image>>,
     source_path: Option<PathBuf>,
     /// Counts the sources opened, so the Digital stage can tell one clip's
     /// frames from the last one's.
@@ -552,7 +552,7 @@ impl App {
                 self.playing = None;
                 crash::note("picture", format!("a .{ext} still, {w} × {h}"));
                 let image = Image::new(w, h, rgba);
-                self.still = Some(image.clone());
+                self.still = Some(Arc::new(image.clone()));
                 let _ = self.requests.send(Request::Still(image));
                 self.remember_now();
             }
@@ -1535,6 +1535,7 @@ impl App {
             howl: None,
             frame_limit: None,
             sink: None,
+            replay: None,
         })
     }
 
@@ -1950,7 +1951,7 @@ impl eframe::App for App {
                     // which has no picture yet: send it, and ask again.
                     self.status = format!("The preview restarted after an error: {message}");
                     if let Some(img) = &self.still {
-                        let _ = self.requests.send(Request::Still(img.clone()));
+                        let _ = self.requests.send(Request::Still((**img).clone()));
                     } else if let (Some(_), Some(path)) = (&self.source, &self.source_path) {
                         // (Opened again, it would start at its first frame.)
                         self.resume_frame = self.video.is_some().then_some(self.video_frame);

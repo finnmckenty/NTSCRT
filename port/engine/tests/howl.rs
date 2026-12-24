@@ -87,3 +87,82 @@ fn the_same_settings_give_the_same_frames() {
     }
     assert_ne!(a[0].rgba, a[2].rgba, "a handheld camera moves");
 }
+
+/// The old camera -> CPU image -> ordinary export route is an independent
+/// reference for the fused camera path and the draft's saved signal.
+#[test]
+fn camera_and_replayed_signals_match_the_original_export() {
+    use ntscrt_engine::{glitch, NtscSettings};
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    for (ntsc, exposure, corrected) in [(false, 0.0, false), (false, 0.7, false), (true, 0.7, false), (false, 0.0, true)] {
+        let device = if corrected { Engine::new_with_srgb_readback_quirk() } else { Engine::new() };
+        let mut engine = match device {
+            Ok(e) => e,
+            Err(e) if !cfg!(windows) => {
+                eprintln!("no GPU: {e:#}");
+                return;
+            }
+            Err(e) => panic!("Windows GPU required: {e:#}"),
+        };
+        let mut camera = HowlSettings::default();
+        for (key, value) in [("zoom", 0.55), ("delay", 3.0), ("focus", 0.4), ("auto_exposure", exposure)] {
+            camera.values.insert(key.into(), value);
+        }
+        let render = HowlRender { settings: camera, length: 1.0 };
+        let source = scene(322, 182);
+        let spec = DownscaleSpec::for_width(162, (322, 182), DownscaleMethod::Area);
+        let mut look = settings();
+        look.downscale = Some(spec);
+        if ntsc {
+            let mut tape = glitch::GlitchSettings::default();
+            tape.values.insert(glitch::VCR_ID.into(), 1.0);
+            look.glitch = Some(glitch::GlitchFrame { settings: tape, time: 0.0, history: None });
+            look.ntsc = Some(NtscSettings::Default);
+        }
+        let start = |engine: &mut Engine| {
+            engine.howl_begin(render.clone(), None, (spec.width, spec.height)).unwrap();
+            engine.howl_run_up(&source, &look, 30.0, &|| false).unwrap();
+        };
+        // Include both tightly packed output rows and rows with GPU padding.
+        let sizes = [(320, 180), (326, 184), (320, 180), (326, 184)];
+        let mut expected = Vec::new();
+        start(&mut engine);
+        let mut frames = Vec::new();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let mut pic = source.clone();
+            if i >= 2 {
+                pic.rgba.rotate_left(i * 20);
+            }
+            let mut s = look.clone();
+            s.frame = i + 1;
+            let seconds = i as f64 / 30.0;
+            if let Some(g) = &mut s.glitch {
+                g.time = seconds;
+            }
+            let image = engine.howl_camera(&pic, seconds).unwrap();
+            engine.set_source(image);
+            expected.push(engine.render_export(&s, size, None).unwrap().rgba);
+            engine.howl_advance();
+            frames.push((pic, s, seconds));
+        }
+        engine.reset_howl();
+        engine.howl_preview(render.clone(), &scene(160, 90), &look, 30.0, (160, 90), &|| false).unwrap();
+        start(&mut engine);
+        let mut saved = Vec::new();
+        for (i, (pic, settings, time)) in frames.iter().enumerate() {
+            let (frame, signal) = engine.howl_frame(pic, *time, i >= 2, settings, sizes[i], true).unwrap();
+            assert!(frame.rgba == expected[i], "camera mismatch at {i}, NTSC {ntsc}, exposure {exposure}, correction {corrected}");
+            assert_eq!(signal.is_none(), corrected || engine.corrects_readback());
+            if let Some(signal) = signal {
+                saved.push(signal);
+            }
+        }
+        engine.reset_howl();
+        for (i, signal) in saved.iter().enumerate() {
+            engine.howl_replay(signal, &frames[i].1, sizes[i], |rgba| {
+                assert!(rgba == expected[i], "replay mismatch at {i}");
+                Ok(())
+            }).unwrap();
+        }
+    }
+}

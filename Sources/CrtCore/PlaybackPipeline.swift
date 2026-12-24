@@ -437,14 +437,14 @@ public final class PlaybackPipeline {
         let rowBytes: Int
         var bytes: UnsafeMutableRawPointer { buffer.contents() }
 
-        init?(device: MTLDevice, width: Int, height: Int) {
+        init?(device: MTLDevice, width: Int, height: Int, writable: Bool = false) {
             // Buffer-backed textures need 256-byte-aligned rows.
             let rowBytes = (width * 4 + 255) & ~255
             guard let buf = device.makeBuffer(length: rowBytes * height,
                                               options: .storageModeShared) else { return nil }
             let d = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-            d.usage = [.shaderRead]
+            d.usage = writable ? [.shaderRead, .shaderWrite] : [.shaderRead]
             d.storageMode = .shared
             guard let tex = buf.makeTexture(descriptor: d, offset: 0, bytesPerRow: rowBytes) else {
                 return nil
