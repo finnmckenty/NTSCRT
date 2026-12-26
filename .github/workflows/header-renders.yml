@@ -1,0 +1,39 @@
+name: Render landing page comparisons
+on:
+  push:
+    branches: [site/header-renders]
+    paths: ['docs/source.webp', '.github/workflows/header-renders.yml']
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Render using the released Windows CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest 'https://github.com/finnmckenty/NTSCRT/releases/download/v0.33.4/NTSCRT-0.33.4-windows-x64.zip' -OutFile build.zip
+          Expand-Archive build.zip -DestinationPath bin
+          $cli = (Get-ChildItem bin -Recurse -Filter ntscrt-cli.exe | Select-Object -First 1).FullName
+          New-Item -ItemType Directory frames
+          magick docs/source.webp source.png
+          if ($LASTEXITCODE) { throw 'Conversion failed' }
+          function Render-Comparison($name, $options) {
+            & $cli render source.png -o "$name.png" --long-edge 1200 @options
+            if ($LASTEXITCODE) { throw "Render failed for $name" }
+            magick "$name.png" -quality 94 "frames/$name.webp"
+            if ($LASTEXITCODE) { throw 'Encoding failed' }
+          }
+          Render-Comparison 'vhs' @('--look','90s VHS bootleg')
+          Render-Comparison 'crt' @('--ntsc','off','--vcr','off','--downscale','480','--crt','royale')
+          Render-Comparison 'tracking' @('--vcr','on','--vcr-set','tape_speed=EP,tracking_offset=0.4,tape_creases=0.6','--crt','off')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: header-frames
+          path: frames/*.webp
+          retention-days: 1
