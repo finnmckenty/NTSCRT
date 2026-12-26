@@ -709,3 +709,187 @@ fn codec_is_fast_enough_for_playback() {
         assert!(dv < 40.0);
     }
 }
+
+// MARK: - a toy camera
+
+/// A vertical edge from `left` to `right` in the middle of the picture.
+fn edge(left: u8, right: u8) -> Vec<u8> {
+    let (w, h) = (32, 16);
+    let mut px = vec![255u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            px[(y * w + x) * 4..(y * w + x) * 4 + 3].fill(if x < w / 2 { left } else { right });
+        }
+    }
+    px
+}
+
+/// The camera's picture as arrays, without the padding to whole blocks.
+fn samples(px: &[u8], w: usize, h: usize, values: &[(&str, f64)]) -> [Vec<f32>; 3] {
+    let p = camera(px, w, h, values);
+    [&p.y, &p.cb, &p.cr].map(|c| (0..h).flat_map(|y| c.data[y * c.width..y * c.width + w].to_vec()).collect())
+}
+
+/// The first pixel of a flat patch of one color.
+fn flat(c: (u8, u8, u8), values: &[(&str, f64)]) -> (f32, f32, f32) {
+    let [y, cb, cr] = samples(&patch(c, 32), 32, 32, values);
+    (y[0], cb[0], cr[0])
+}
+
+const TOY: [&str; 4] = ["dark_outlines", "black_crush", "blown_highlights", "violet_blues"];
+
+#[test]
+fn toy_camera_controls_are_off_by_default() {
+    let small = DigitalVideoRenderer::sense(&frame(0, None), SIZE.0, SIZE.1, SIZE.0 * 4, CAPTURE, &s(&[("aliasing", 0.0), ("fields", 0.0)]));
+    let base = [("sharpening", 0.7), ("sharpening_width", 2.5), ("ccd_response", 0.5), ("saturation", 1.2)];
+    let plain = samples(&small, CAPTURE.0, CAPTURE.1, &base);
+    for id in TOY {
+        assert_eq!(DigitalParam::by_id(id).unwrap().default_value, 0.0, "{id}");
+        assert_eq!(DigitalParam::starting_values().get(id).copied().unwrap_or(0.0), 0.0, "{id}");
+        for f in DigitalFormat::all() {
+            assert_eq!(f.values_map().get(id).copied().unwrap_or(0.0), 0.0, "{} {id}", f.id);
+        }
+        let with = |v: f64| samples(&small, CAPTURE.0, CAPTURE.1, &[&base[..], &[(id, v)]].concat());
+        assert!(with(0.0) == plain, "{id} at 0 leaves the picture alone");
+        assert!(with(0.5) != plain, "{id} does something once it's up");
+    }
+}
+
+#[test]
+fn dark_outlines_deepen_only_the_dark_side() {
+    let px = edge(110, 150);
+    let row = |v: &[(&str, f64)]| samples(&px, 32, 16, v)[0][8 * 32..9 * 32].to_vec();
+    let even = row(&[("sharpening", 0.6)]);
+    let inked = row(&[("sharpening", 0.6), ("dark_outlines", 0.5)]);
+    assert!(((110.0 - even[15]) - (even[16] - 150.0)).abs() <= 0.6, "level at 0");
+    assert!((inked[16] - even[16]).abs() <= 0.01, "the bright rim stays");
+    assert!(((110.0 - inked[15]) - 2.0 * (110.0 - even[15])).abs() <= 0.6, "twice as dark at 50%");
+    assert!((inked[2] - 110.0).abs() <= 0.6, "flat areas untouched");
+}
+
+#[test]
+fn sharpening_past_100() {
+    // A faint edge: a strong one is pure black and white by 260%.
+    let px = edge(120, 140);
+    for sensor in 0..3 {
+        let sensor = sensor as f64;
+        let (mut last, mut halo100) = (0f32, 0f32);
+        for i in 4..=24 {
+            let sharp = i as f64 * 0.125;
+            let v = [("sharpening", sharp), ("sensor", sensor), ("fields", 0.0)];
+            let shot = DigitalVideoRenderer::sense(&px, 32, 16, 32 * 4, (32, 16), &s(&v));
+            let y = &samples(&shot, 32, 16, &v)[0];
+            // Mean over the rows: a mosaic's differ from each other.
+            let mean: Vec<f32> = (0..32).map(|x| (4..12).map(|r| y[r * 32 + x]).sum::<f32>() / 8.0).collect();
+            let top = mean.iter().copied().fold(f32::MIN, f32::max);
+            let bottom = mean.iter().copied().fold(f32::MAX, f32::min);
+            let halo = (top - 140.0) + (120.0 - bottom);
+            assert!(halo > last, "sensor {sensor}, {sharp}: {halo} after {last}");
+            if sharp == 1.0 {
+                halo100 = halo;
+            }
+            last = halo;
+            assert!((mean[3] - 120.0).abs() <= 0.6, "flat areas untouched");
+        }
+        assert!(last > halo100 * 1.8, "sensor {sensor}: 300% is far past 100%");
+        let one = &samples(&px, 32, 16, &[("sensor", sensor), ("sharpening", 1.0)])[0];
+        let over = &samples(&px, 32, 16, &[("sensor", sensor), ("sharpening", 1.001)])[0];
+        assert!(one.iter().zip(over).all(|(a, b)| (a - b).abs() <= 0.5), "no jump at 100%");
+    }
+}
+
+#[test]
+fn black_crush() {
+    let v = |y: u8, a: f64| flat((y, y, y), &[("black_crush", a)]).0;
+    assert_eq!(v(14, 0.4), 0.0, "shadows to solid black");
+    assert_eq!(v(38, 1.0), 0.0);
+    assert!(v(38, 0.4) > 5.0, "but not what's above them");
+    assert!((v(240, 0.4) - 255.0).abs() <= 0.01);
+    // Never lifts a shadow, never folds one tone over another.
+    for a in 1..=10 {
+        let crush = BlackCrush::new(a as f32 / 10.0);
+        let mut last = -1f32;
+        for y in 0..=255 {
+            let out = crush.luma(y as f32);
+            assert!(out >= last, "{a} {y}");
+            assert!(y >= 100 || out <= y as f32 + 0.01, "{a} {y}");
+            last = out;
+        }
+    }
+    // Dark colors keep their color, and get richer for being darker...
+    for a in [0.4, 0.7, 1.0] {
+        let before = flat((110, 60, 50), &[]);
+        let after = flat((110, 60, 50), &[("black_crush", a)]);
+        assert!(after.0 < before.0, "{a}");
+        assert!((after.2 - 128.0) / after.0 > (before.2 - 128.0) / before.0, "{a}");
+    }
+    // ...but what falls to black is black, whatever color it was.
+    let dark = flat((40, 20, 20), &[("black_crush", 0.7)]);
+    assert_eq!(dark.0, 0.0);
+    assert!((dark.2 - 128.0).abs() <= 0.01);
+    // After the sharpening: a dark outline goes all the way down.
+    assert_eq!(samples(&edge(60, 150), 32, 16, &[("sharpening", 1.0), ("black_crush", 0.4)])[0][8 * 32 + 15], 0.0);
+}
+
+#[test]
+fn blown_highlights_leave_the_midtones() {
+    let v = |c: (u8, u8, u8), a: f64| flat(c, &[("blown_highlights", a)]);
+    let gray = |y: u8, a: f64| v((y, y, y), a).0;
+    for y in [0u8, 60, 127] {
+        assert!((gray(y, 1.0) - y as f32).abs() <= 0.01);
+    }
+    assert!(gray(150, 0.5) < 162.0, "mid-tones hardly move");
+    assert!((gray(190, 0.5) - 255.0).abs() <= 0.01, "bright parts burn out");
+    assert!(gray(170, 0.5) < 250.0, "but not all of them at 50%");
+    // A warm white goes white; skin keeps its hue on the way up.
+    let lamp = v((240, 215, 180), 1.0);
+    assert!((lamp.1 - 128.0).abs() <= 0.5 && (lamp.2 - 128.0).abs() <= 0.5);
+    let hue = |c: (f32, f32, f32)| (c.2 - 128.0) / (c.1 - 128.0);
+    assert!((hue(v((190, 135, 110), 0.5)) - hue(v((190, 135, 110), 0.0))).abs() <= 0.05);
+    let tones: Vec<f32> = (0..=255).map(|y| gray(y, 1.0)).collect();
+    assert!(tones.windows(2).all(|t| t[1] >= t[0]), "never folds one tone over another");
+}
+
+#[test]
+fn noise_reduction_past_100_wipes_grain_not_edges() {
+    // Grain of about ±12 on both sides of a hard edge.
+    let mut px = edge(90, 170);
+    let mut state = 7u32;
+    for p in px.chunks_exact_mut(4) {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let n = (state >> 16) as i32 % 25 - 12;
+        for c in &mut p[..3] {
+            *c = (*c as i32 + n).clamp(0, 255) as u8;
+        }
+    }
+    let grain = |nr: f64| -> (f32, f32) {
+        let y = &samples(&px, 32, 16, &[("noise_reduction", nr)])[0];
+        let ground: Vec<f32> = (3..13).flat_map(|r| y[r * 32 + 2..r * 32 + 13].to_vec()).collect();
+        let mean = ground.iter().sum::<f32>() / ground.len() as f32;
+        let spread = ground.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / ground.len() as f32;
+        (spread.sqrt(), (3..13).map(|r| y[r * 32 + 16] - y[r * 32 + 15]).sum::<f32>() / 10.0)
+    };
+    let (at100, at150, at200) = (grain(1.0), grain(1.5), grain(2.0));
+    assert!(at150.0 < at100.0 * 0.75 && at200.0 < at100.0 * 0.5, "{at100:?} {at150:?} {at200:?}");
+    assert!(at200.1 > 70.0, "the edge stays hard: {}", at200.1);
+    assert!((grain(1.001).0 - at100.0).abs() <= 0.05, "no jump at 100%");
+    // A lone speck goes too, or the sharpening would blow it up.
+    let mut dot = patch((100, 100, 100), 32);
+    dot[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 3].fill(200);
+    assert!((samples(&dot, 32, 32, &[("noise_reduction", 2.0)])[0][16 * 32 + 16] - 100.0).abs() <= 1.0);
+}
+
+#[test]
+fn violet_blues_leave_everything_else() {
+    let shift = |c: (u8, u8, u8)| {
+        let (a, b) = (flat(c, &[]), flat(c, &[("violet_blues", 1.0)]));
+        (b.0 - a.0, b.1 - a.1, b.2 - a.2)
+    };
+    let sky = shift((110, 160, 230));
+    assert!(sky.2 > 20.0, "a blue sky turns violet: {sky:?}");
+    assert_eq!((sky.0, sky.1), (0.0, 0.0));
+    for c in [(128, 128, 128), (250, 250, 250), (220, 170, 140), (80, 140, 60), (200, 40, 40)] {
+        assert!(shift(c).2.abs() <= 0.05, "{c:?}");
+    }
+    assert!(shift((200, 60, 200)).2 < 4.0, "a purple isn't pushed on into red");
+}

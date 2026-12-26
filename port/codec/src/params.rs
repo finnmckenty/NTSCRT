@@ -73,7 +73,7 @@ const fn pct(min: f64, max: f64) -> DigitalParamKind {
 /// The camera's picture controls (and its optics and sampling) default to
 /// leaving the picture alone, so a double-click returns them there; the rest
 /// default to the Webcam format's values.
-static ALL_PARAMS: [DigitalParam; 37] = [
+static ALL_PARAMS: [DigitalParam; 41] = [
     DigitalParam {
         id: "frame_rate", label: "Frame rate", group: DigitalGroup::Capture,
         kind: slider(1.0, 60.0, false, "fps"), default_value: 15.0,
@@ -118,8 +118,8 @@ static ALL_PARAMS: [DigitalParam; 37] = [
     },
     DigitalParam {
         id: "noise_reduction", label: "Noise reduction", group: DigitalGroup::Capture,
-        kind: pct(0.0, 1.0), default_value: 0.5,
-        help: "The camera smoothing its own grain away before compressing. It flattens fine detail into a smeary, plastic look.",
+        kind: pct(0.0, 2.0), default_value: 0.5,
+        help: "The camera smoothing its own grain away before compressing. It flattens fine detail into a smeary, plastic look. Above 100% it wipes everything but the edges flat, like a watercolor: toy cameras do that before they sharpen, so a strong halo draws around things without drawing on the grain in between.",
         step: None,
     },
     DigitalParam {
@@ -160,14 +160,38 @@ static ALL_PARAMS: [DigitalParam; 37] = [
     },
     DigitalParam {
         id: "sharpening", label: "Sharpening", group: DigitalGroup::Picture,
-        kind: pct(0.0, 1.0), default_value: 0.0,
-        help: "The camera's detail circuit: edges get bright and dark outlines (halos), the crisp, hard-edged video look.",
+        kind: pct(0.0, 3.0), default_value: 0.0,
+        help: "The camera's detail circuit: edges get bright and dark outlines (halos), the crisp, hard-edged video look. Up to 100% is a camcorder's. Above it is a toy camera's: sharpened far too hard, so everything looks drawn around with a pen. It sharpens grain just as hard; Noise reduction above 100% keeps it to the edges.",
         step: None,
     },
     DigitalParam {
         id: "sharpening_width", label: "Halo width", group: DigitalGroup::Picture,
         kind: slider(1.0, 4.0, false, "px"), default_value: 1.0,
         help: "How far the sharpening halos reach, in camera pixels. 1 px is a 3-CCD camera's tight, crunchy edge; wider is the soft white rim around everything that cheap consumer camcorders drew. Works on Sharpening, so it needs some.",
+        step: None,
+    },
+    DigitalParam {
+        id: "dark_outlines", label: "Dark outlines", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "How much stronger the dark side of the sharpening's halos is than the bright side. At 0% they match, as on a camcorder. Turned up, dark edges go black and thin lines ink over while the bright rims stay as they are: 50% is twice as strong, as toy cameras do it, and 100% three times. Works on Sharpening, so it needs some.",
+        step: None,
+    },
+    DigitalParam {
+        id: "black_crush", label: "Black crush", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "A cheap camera's digital contrast: the picture's levels stretched until shadows fall to solid black and what is left of them gets darker and richer, keeping its color. It comes after the sharpening, so dark outlines go fully black. The opposite of CCD response's milky blacks. Around 40% is a toy camera.",
+        step: None,
+    },
+    DigitalParam {
+        id: "blown_highlights", label: "Blown highlights", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "Bright parts burning out to flat white, as on a cheap sensor that can't hold them: lamps, skies, white shirts and shiny metal lose their detail, with a hard edge where they clip. Mid-tones and shadows stay as they are, so the picture doesn't just get brighter. Around 50% is a toy camera.",
+        step: None,
+    },
+    DigitalParam {
+        id: "violet_blues", label: "Violet blues", group: DigitalGroup::Picture,
+        kind: pct(0.0, 1.0), default_value: 0.0,
+        help: "Blue seen as violet, by a cheap sensor whose red filter lets some blue through: skies, denim and shade turn purple while grays, skin and greens stay as they are. (Tint and White balance shift everything, grays included.) Around 50% is a toy camera; more turns a blue sky purple.",
         step: None,
     },
     DigitalParam {

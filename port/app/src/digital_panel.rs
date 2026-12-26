@@ -122,6 +122,7 @@ fn idle_reason(id: &str, s: &DigitalSettings, clip: bool) -> Option<&'static str
         "datamosh" if s.get("keyframe_interval") <= 0.0 => Some("Set a keyframe interval above 0 first — datamoshing throws keyframes away."),
         "low_light_noise" if s.get("sensor_noise") <= 0.0 => Some("Turn up Sensor noise first — this sets how much it grows in the dark."),
         "sharpening_width" if s.get("sharpening") <= 0.0 => Some("Turn up Sharpening first — this sets how wide its halos reach."),
+        "dark_outlines" if s.get("sharpening") <= 0.0 => Some("Turn up Sharpening first — this sets how dark its outlines are."),
         "chroma_upsampling" if s.chroma() == ChromaSubsampling::Full => Some("Set Color below 4:4:4 first — at full resolution there is nothing to scale back up."),
         "loss_pattern" if s.get("data_loss") <= 0.0 => Some("Turn up Data loss first — this sets where it falls."),
         "concealment" if s.get("data_loss") <= 0.0 => Some("Turn up Data loss first — this sets what shows where data was lost."),
@@ -172,6 +173,13 @@ mod tests {
         assert_eq!(look.keys[0].digital["fixed_bitrate"], 0.0);
         assert_eq!(look.keys[0].digital["quality"], 0.5);
         assert!(!look.keys[1].digital.contains_key("fixed_bitrate"));
+    }
+
+    #[test]
+    fn dark_outlines_wait_for_sharpening() {
+        let with = |v: f64| DigitalSettings::new([("sharpening".to_string(), v)]);
+        assert!(idle_reason("dark_outlines", &with(0.0), false).is_some());
+        assert!(idle_reason("dark_outlines", &with(0.5), false).is_none());
     }
 
     #[test]

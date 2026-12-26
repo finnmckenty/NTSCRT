@@ -1120,8 +1120,9 @@ impl DigitalVideoRenderer {
     /// capture size). In light (linear): white balance as gains, then the CCD
     /// response's auto exposure and lens flare. Back in video levels: sensor
     /// noise, then each channel through the knee and clipped at white on its
-    /// own. Then, in Y′CbCr: noise reduction, the detail circuit's
-    /// sharpening, the setup lift and saturation, and finally the color
+    /// own. Then, in Y′CbCr: noise reduction, highlights blown out, the
+    /// detail circuit's sharpening, the setup lift and saturation, a toy
+    /// camera's violet blues and contrast stretch, and finally the color
     /// subsampled.
     pub fn capture(rgba: &[u8], g: &CodecGeometry, settings: &DigitalSettings, index: i64) -> CodecPicture {
         Self::capture_reacting(rgba, g, settings, index, &Reaction::default())
@@ -1133,7 +1134,9 @@ impl DigitalVideoRenderer {
         let h = g.height;
         let mut noise = settings.get("sensor_noise") as f32;
         let low_light = settings.get("low_light_noise") as f32;
-        let nr = settings.get("noise_reduction") as f32;
+        let nr = swift_min(1.0, settings.get("noise_reduction") as f32);
+        let wipe = swift_min(1.0, swift_max(0.0, settings.get("noise_reduction") as f32 - 1.0));
+        let blown = settings.get("blown_highlights") as f32;
         let warm = settings.get("white_balance") as f32;
         let magenta = settings.get("tint") as f32;
         let curve = CcdResponse::new(settings.get("ccd_response") as f32);
@@ -1241,9 +1244,26 @@ impl DigitalVideoRenderer {
                 }
             });
         if nr > 0.0 {
-            yf = Self::sigma_filter(&yf, w, h, 4.0 + 26.0 * nr, swift_min(1.0, nr * 1.2));
+            yf = Self::sigma_filter(&yf, w, h, 4.0 + 26.0 * nr, swift_min(1.0, nr * 1.2), 1);
             cbf = Self::box_blur(&cbf, w, h, 2, nr);
             crf = Self::box_blur(&crf, w, h, 2, nr);
+        }
+        if wipe > 0.0 {
+            // Past 100%: twice more over twice the reach, so that only edges
+            // of more than 24 levels are left standing. A toy camera does
+            // this first and sharpens after: the X2's flat walls and skies
+            // vary by one level while its edges are drawn in black and white.
+            for _ in 0..2 {
+                yf = Self::sigma_filter(&yf, w, h, 24.0, wipe, 2);
+            }
+            cbf = Self::sigma_filter(&cbf, w, h, 12.0, wipe, 2);
+            crf = Self::sigma_filter(&crf, w, h, 12.0, wipe, 2);
+        }
+        // After the smoothing (before it, the steeper curve doubled the grain
+        // it had to take out, and walls came out blotchy) and before the
+        // sharpening, which draws its outlines around the burnt-out parts.
+        if blown > 0.0 {
+            Self::burn_out(&mut yf, &mut cbf, &mut crf, blown);
         }
         let sharpening = settings.get("sharpening") as f32;
         if sharpening > 0.0 {
@@ -1251,6 +1271,21 @@ impl DigitalVideoRenderer {
             // overshoot both ways (halos), as wide as the blur. A fractional
             // width blends the two nearest whole radii.
             let width = swift_min(4.0, swift_max(1.0, settings.get("sharpening_width") as f32));
+            // Past 100% it is a toy camera's: the strength climbs faster, to
+            // 5.6 at 200% and 11.7 at 300%. One chip behind a mosaic is
+            // smoothed first, as such cameras do, or the zipper left from
+            // filling in its missing pixels would be drawn over in ink; that
+            // is also what makes its halo two or three pixels wide. Three
+            // chips have no zipper, and smoothing them would only take back
+            // the halo (100 to 175% then looked alike). The climb steepens
+            // toward the top so that the halo still grows all the way with
+            // the smoothing.
+            let past = swift_max(0.0, sharpening - 1.0);
+            if past > 0.0 && settings.sensor() == SensorKind::Mosaic {
+                yf = Self::soften(&yf, w, h, past);
+            }
+            let bright = 2.2 * swift_min(1.0, sharpening) + 2.04 * past + 1.36 * past * past;
+            let dark = bright * (1.0 + 2.0 * settings.get("dark_outlines") as f32);
             let r = width as usize;
             let f = width - r as f32;
             let mut soft = Self::box_blur(&yf, w, h, r, 1.0);
@@ -1261,7 +1296,8 @@ impl DigitalVideoRenderer {
                 }
             }
             for i in 0..yf.len() {
-                yf[i] = clampf(yf[i] + 2.2 * sharpening * (yf[i] - soft[i]), 0.0, 255.0);
+                let detail = yf[i] - soft[i];
+                yf[i] = clampf(yf[i] + (if detail < 0.0 { dark } else { bright }) * detail, 0.0, 255.0);
             }
         }
         let black = curve.black();
@@ -1274,7 +1310,88 @@ impl DigitalVideoRenderer {
                 crf[i] = 128.0 + (crf[i] - 128.0) * saturation;
             }
         }
+        let violet = settings.get("violet_blues") as f32;
+        if violet > 0.0 {
+            Self::violet_blues(&cbf, &mut crf, violet);
+        }
+        let crush = BlackCrush::new(settings.get("black_crush") as f32);
+        if crush.amount > 0.0 {
+            for i in 0..yf.len() {
+                yf[i] = crush.luma(yf[i]);
+                let kept = crush.color(yf[i], cbf[i] - 128.0, crf[i] - 128.0);
+                cbf[i] = 128.0 + (cbf[i] - 128.0) * kept;
+                crf[i] = 128.0 + (crf[i] - 128.0) * kept;
+            }
+        }
         Self::picture(&yf, &cbf, &crf, g)
+    }
+
+    /// Blown highlights: a factor on each pixel's red, green and blue, from
+    /// its brightness, each then clipped at white. Nothing up to half of
+    /// white, then climbing by the square of the distance, so the mid-tones
+    /// hardly move while the bright parts run into the clip: from about 72%
+    /// of white up at 50%, from 67% at 100%. One factor for all three keeps
+    /// skin its color on the way; bending each by itself turned it orange.
+    ///
+    /// Not an exposure control on purpose: more light also lifts the
+    /// mid-tones a halo is drawn on, and against a wall that is already
+    /// nearly white the bright rim has no room left to show.
+    pub fn burn_out(yf: &mut [f32], cb: &mut [f32], cr: &mut [f32], amount: f32) {
+        for i in 0..yf.len() {
+            let v = yf[i] / 255.0;
+            let over = v - 0.5;
+            if !(over > 0.0) {
+                continue;
+            }
+            let k = 1.0 + amount * 11.6 * over * over / v;
+            let y = yf[i] * k;
+            let u = (cb[i] - 128.0) * k;
+            let w = (cr[i] - 128.0) * k;
+            let r = clampf(y + 1.402 * w, 0.0, 255.0);
+            let g = clampf(y - 0.344136 * u - 0.714136 * w, 0.0, 255.0);
+            let b = clampf(y + 1.772 * u, 0.0, 255.0);
+            yf[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+            cb[i] = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+            cr[i] = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+        }
+    }
+
+    /// A small blur of 0.7 pixels (standard deviation) at `amount` 1, less
+    /// below: three taps across, then down.
+    pub fn soften(p: &[f32], w: usize, h: usize, amount: f32) -> Vec<f32> {
+        let side = 0.245 * swift_min(1.0, swift_max(0.0, amount));
+        let middle = 1.0 - 2.0 * side;
+        let mut across = p.to_vec();
+        across.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+            let s = &p[y * w..(y + 1) * w];
+            for x in 0..w {
+                o[x] = middle * s[x] + side * (s[x.saturating_sub(1)] + s[swift_min(w - 1, x + 1)]);
+            }
+        });
+        let mut out = across.clone();
+        out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+            let (up, down) = (y.saturating_sub(1) * w, swift_min(h - 1, y + 1) * w);
+            for x in 0..w {
+                o[x] = middle * across[y * w + x] + side * (across[up + x] + across[down + x]);
+            }
+        });
+        out
+    }
+
+    /// Violet blues: blue light read partly as red. Blueness (Cb above gray)
+    /// is added to red's share, 0.9 of it at full strength, less for colors
+    /// already on red's side, so purples and pinks aren't pushed on into red.
+    /// Grays have no blueness, and warm colors and greens have less than
+    /// none, so they stay as they are.
+    pub fn violet_blues(cb: &[f32], cr: &mut [f32], amount: f32) {
+        for i in 0..cr.len() {
+            let blue = cb[i] - 128.0;
+            if !(blue > 0.0) {
+                continue;
+            }
+            let red = swift_max(0.0, cr[i] - 128.0);
+            cr[i] += 0.9 * amount * blue * swift_max(0.0, 1.0 - red / blue);
+        }
     }
 
     /// Full-resolution Y′, Cb and Cr (`g.width` × `g.height`) as the picture
@@ -1424,24 +1541,35 @@ impl DigitalVideoRenderer {
     }
 
     /// Edge-preserving smoothing: each pixel moves toward the neighbors that
-    /// are within `threshold` of it (a camera's noise reduction).
-    pub fn sigma_filter(p: &[f32], w: usize, h: usize, threshold: f32, mix: f32) -> Vec<f32> {
+    /// are within `threshold` of it (a camera's noise reduction). Reaching
+    /// further than one pixel (`r`), it also takes out specks: a pixel with
+    /// next to nothing like it around becomes its neighbors' average, where
+    /// it would otherwise be left standing alone on a smooth ground for the
+    /// sharpening to blow up.
+    pub fn sigma_filter(p: &[f32], w: usize, h: usize, threshold: f32, mix: f32, r: isize) -> Vec<f32> {
+        let taps = ((2 * r + 1) * (2 * r + 1)) as f32;
         let mut out = p.to_vec();
         out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
             for x in 0..w {
                 let c = p[y * w + x];
                 let mut sum = 0f32;
                 let mut n = 0f32;
-                for dy in -1isize..=1 {
+                let mut all = 0f32;
+                for dy in -r..=r {
                     let yy = swift_min(h as isize - 1, swift_max(0, y as isize + dy)) as usize;
-                    for dx in -1isize..=1 {
+                    for dx in -r..=r {
                         let xx = swift_min(w as isize - 1, swift_max(0, x as isize + dx)) as usize;
                         let v = p[yy * w + xx];
+                        all += v;
                         if (v - c).abs() < threshold {
                             sum += v;
                             n += 1.0;
                         }
                     }
+                }
+                if r > 1 && n <= 3.0 {
+                    sum = all - sum;
+                    n = taps - n;
                 }
                 o[x] = c + (sum / n - c) * mix;
             }
@@ -1749,6 +1877,61 @@ impl CcdResponse {
     /// (Color's ±112 around 128 for 100%, so ±1.09 × 112 at the clip.)
     pub fn chroma_scale(&self) -> f32 {
         1.0 - self.levels * (1.0 - 1.09 * 224.0 / 255.0)
+    }
+}
+
+/// A toy camera's contrast (the Black crush control): the levels between a
+/// raised black and a lowered white stretched over the whole range and
+/// clipped, then the shadows pulled down further along an S-curve.
+///
+/// Measured on a Kids Camera X2 (2026-12-26), as far as pictures without a
+/// gray chart allow: its brightness histograms have a gap every 7 levels, the
+/// mark of a digital stretch by a ratio over 7 (7/6 fits a 16–235 picture
+/// stretched to full range) and 6–13% of daylight pictures sit at 0. The
+/// stretch follows that at 40%; the shadow curve's shape is set by eye.
+///
+/// Color stays as strong as it was, and only gives way where a dark pixel
+/// can't hold it. (The X2 has next to no color below about 50, and copying
+/// that was the first version: on a dark scene, where most of the picture is
+/// down there, it turned everything black and white.)
+#[derive(Clone, Copy, Debug)]
+pub struct BlackCrush {
+    pub amount: f32,
+    black: f32,
+    gain: f32,
+    curve: f32,
+    fade: f32,
+}
+
+impl BlackCrush {
+    pub fn new(amount: f32) -> Self {
+        let amount = swift_min(1.0, swift_max(0.0, amount));
+        BlackCrush {
+            amount,
+            black: 40.0 * amount,
+            gain: 255.0 / (255.0 - 91.0 * amount),
+            curve: 0.875 * amount,
+            fade: swift_min(1.0, amount / 0.2),
+        }
+    }
+
+    pub fn luma(&self, y: f32) -> f32 {
+        let t = swift_min(1.0, swift_max(0.0, (y - self.black) * self.gain / 255.0));
+        if !(t < 0.5) {
+            return 255.0 * t;
+        }
+        255.0 * (t + (t * t * (3.0 - 2.0 * t) - t) * self.curve)
+    }
+
+    /// The share of its color a pixel keeps: all of it, unless red, green or
+    /// blue would have to go below zero at its new brightness `y`. So black
+    /// is black, however colorful it was, and nothing glows in it.
+    pub fn color(&self, y: f32, cb: f32, cr: f32) -> f32 {
+        let below = swift_max(swift_max(-1.402 * cr, 0.344136 * cb + 0.714136 * cr), -1.772 * cb);
+        if !(below > y) {
+            return 1.0;
+        }
+        1.0 - self.fade * (1.0 - y / below)
     }
 }
 
