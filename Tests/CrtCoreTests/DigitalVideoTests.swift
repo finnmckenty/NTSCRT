@@ -503,6 +503,185 @@ final class DigitalVideoTests: XCTestCase {
         XCTAssertGreaterThan(between[13], wide[13], "fractional widths fall between")
     }
 
+    // MARK: a toy camera
+
+    /// A vertical edge from `left` to `right` in the middle of the picture.
+    func edge(_ left: UInt8, _ right: UInt8, _ w: Int = 32, _ h: Int = 16) -> [UInt8] {
+        var px = [UInt8](repeating: 255, count: w * h * 4)
+        for y in 0..<h { for x in 0..<w { for c in 0..<3 { px[(y * w + x) * 4 + c] = x < w / 2 ? left : right } } }
+        return px
+    }
+
+    func row(_ p: CodecPicture, _ y: Int = 8, _ w: Int = 32) -> [Float] {
+        (0..<w).map { p.y.data[y * p.y.width + $0] }
+    }
+
+    /// The camera's picture as arrays: a plane's memory goes with its
+    /// picture, so it can't be read from one that was never kept.
+    func samples(_ px: [UInt8], _ w: Int, _ h: Int, _ values: [String: Double]) -> (y: [Float], cb: [Float], cr: [Float]) {
+        let p = camera(px, w, h, values)
+        return withExtendedLifetime(p) {
+            let copy = { (c: CodecPlane) in (0..<h).flatMap { y in (0..<w).map { c.data[y * c.width + $0] } } }
+            return (copy(p.y), copy(p.cb), copy(p.cr))
+        }
+    }
+
+    func testToyCameraControlsAreOffByDefault() {
+        // Looks saved before them carry no value for them, and must keep
+        // their picture; no format or starting value turns one on.
+        for id in ["dark_outlines", "black_crush", "blown_highlights", "violet_blues"] {
+            XCTAssertEqual(DigitalParam.byID[id]?.defaultValue, 0, id)
+            XCTAssertEqual(DigitalParam.startingValues[id] ?? 0, 0, id)
+            for f in DigitalFormat.all { XCTAssertEqual(f.values[id] ?? 0, 0, "\(f.id) \(id)") }
+            // Not a name an old look used for something else.
+            XCTAssertEqual(DigitalSettings.migrated([id: 0.5], lookVersion: 1)[id], 0.5, id)
+        }
+        let px = frame(0), w = capture.width, h = capture.height
+        let small = scaled(px, ["aliasing": 0, "fields": 0])
+        let base: [String: Double] = ["sharpening": 0.7, "sharpening_width": 2.5, "ccd_response": 0.5, "saturation": 1.2]
+        let a = samples(small, w, h, base)
+        let b = samples(small, w, h, base.merging(["dark_outlines": 0, "black_crush": 0, "blown_highlights": 0, "violet_blues": 0]) { _, n in n })
+        XCTAssertTrue(a == b)
+        // And each does something once it's up.
+        for id in ["dark_outlines", "black_crush", "blown_highlights", "violet_blues"] {
+            XCTAssertFalse(a == samples(small, w, h, base.merging([id: 0.5]) { _, n in n }), id)
+        }
+    }
+
+    func testDarkOutlinesDeepenOnlyTheDarkSide() {
+        let px = edge(110, 150)
+        let even = row(camera(px, 32, 16, ["sharpening": 0.6]))
+        let inked = row(camera(px, 32, 16, ["sharpening": 0.6, "dark_outlines": 0.5]))
+        XCTAssertEqual(110 - even[15], even[16] - 150, accuracy: 0.6, "level at 0")
+        XCTAssertEqual(inked[16], even[16], accuracy: 0.01, "the bright rim stays")
+        XCTAssertEqual(110 - inked[15], 2 * (110 - even[15]), accuracy: 0.6, "twice as dark at 50%")
+        XCTAssertEqual(inked[2], 110, accuracy: 0.6, "flat areas untouched")
+    }
+
+    func testSharpeningPast100() {
+        // A faint edge: a strong one is pure black and white by 260%.
+        let px = edge(120, 140)
+        // Each sensor's own picture of a hard edge, then sharpened.
+        for sensor in 0..<3 {
+            var last: Float = 0, halo100: Float = 0
+            for s in stride(from: 0.5, through: 3, by: 0.125) {
+                let v: [String: Double] = ["sharpening": s, "sensor": Double(sensor), "fields": 0]
+                let shot = scaled(px, v, from: (32, 16), to: (32, 16))
+                let y = samples(shot, 32, 16, v).y
+                // Mean over the rows: a mosaic's differ from each other.
+                var mean = [Float](repeating: 0, count: 32)
+                for r in 4..<12 { for x in 0..<32 { mean[x] += y[r * 32 + x] / 8 } }
+                let top: Float = mean.max()!, bottom: Float = mean.min()!
+                let halo: Float = (top - 140) + (120 - bottom)
+                XCTAssertGreaterThan(halo, last, "sensor \(sensor), \(s)")
+                if s == 1 { halo100 = halo }
+                last = halo
+                XCTAssertEqual(mean[3], 120, accuracy: 0.6, "flat areas untouched")
+            }
+            XCTAssertGreaterThan(last, halo100 * 1.8, "sensor \(sensor): 300% is far past 100%")
+            let v: [String: Double] = ["sensor": Double(sensor)]
+            let one = samples(px, 32, 16, v.merging(["sharpening": 1]) { _, n in n }).y
+            let over = samples(px, 32, 16, v.merging(["sharpening": 1.001]) { _, n in n }).y
+            for i in one.indices { XCTAssertEqual(over[i], one[i], accuracy: 0.5, "no jump at 100%") }
+        }
+    }
+
+    func testBlackCrush() {
+        let v = { (y: UInt8, a: Double) in self.samples(self.patch((y, y, y)), 32, 32, ["black_crush": a]).y[0] }
+        XCTAssertEqual(v(14, 0.4), 0, "shadows to solid black")
+        XCTAssertEqual(v(38, 1), 0)
+        XCTAssertGreaterThan(v(38, 0.4), 5, "but not what's above them")
+        XCTAssertEqual(v(240, 0.4), 255, accuracy: 0.01)
+        XCTAssertEqual(v(0, 0.1), 0)
+        // Never lifts a shadow, never folds one tone over another.
+        for a in stride(from: Float(0.1), through: 1, by: 0.1) {
+            let crush = BlackCrush(amount: a)
+            var last: Float = -1
+            for y in 0...255 {
+                let out = crush.luma(Float(y))
+                XCTAssertGreaterThanOrEqual(out, last, "\(a) \(y)")
+                if y < 100 { XCTAssertLessThanOrEqual(out, Float(y) + 0.01, "\(a) \(y)") }
+                last = out
+            }
+        }
+        // Dark colors keep their color, and get richer for being darker
+        // (a crushed scene must not turn black and white)...
+        for a in [0.4, 0.7, 1.0] {
+            let before = samples(patch((110, 60, 50)), 32, 32, [:])
+            let after = samples(patch((110, 60, 50)), 32, 32, ["black_crush": a])
+            XCTAssertLessThan(after.y[0], before.y[0], "\(a)")
+            XCTAssertGreaterThan((after.cr[0] - 128) / after.y[0], (before.cr[0] - 128) / before.y[0], "\(a)")
+        }
+        // ...but what falls to black is black, whatever color it was.
+        let dark = samples(patch((40, 20, 20)), 32, 32, ["black_crush": 0.7])
+        XCTAssertEqual(dark.y[0], 0)
+        XCTAssertEqual(dark.cr[0], 128, accuracy: 0.01)
+        let lit = samples(patch((200, 90, 90)), 32, 32, ["black_crush": 0.5])
+        XCTAssertEqual(lit.cr[0], samples(patch((200, 90, 90)), 32, 32, [:]).cr[0], accuracy: 0.01)
+        // After the sharpening: a dark outline goes all the way down.
+        let outlined = row(camera(edge(60, 150), 32, 16, ["sharpening": 1, "black_crush": 0.4]))
+        XCTAssertEqual(outlined[15], 0)
+    }
+
+    func testBlownHighlightsLeaveTheMidtones() {
+        let v = { (c: (UInt8, UInt8, UInt8), a: Double) in self.samples(self.patch(c), 32, 32, ["blown_highlights": a]) }
+        for y in [0, 60, 127] as [UInt8] { XCTAssertEqual(v((y, y, y), 1).y[0], Float(y), accuracy: 0.01) }
+        XCTAssertLessThan(v((150, 150, 150), 0.5).y[0], 162, "mid-tones hardly move")
+        XCTAssertEqual(v((190, 190, 190), 0.5).y[0], 255, accuracy: 0.01, "bright parts burn out")
+        XCTAssertLessThan(v((170, 170, 170), 0.5).y[0], 250, "but not all of them at 50%")
+        XCTAssertEqual(v((175, 175, 175), 1).y[0], 255, accuracy: 0.01)
+        // A warm white goes white; skin keeps its hue on the way up.
+        let lamp = v((240, 215, 180), 1)
+        XCTAssertEqual(lamp.cb[0], 128, accuracy: 0.5); XCTAssertEqual(lamp.cr[0], 128, accuracy: 0.5)
+        let skin = v((190, 135, 110), 0), lit = v((190, 135, 110), 0.5)
+        XCTAssertEqual((lit.cr[0] - 128) / (lit.cb[0] - 128), (skin.cr[0] - 128) / (skin.cb[0] - 128), accuracy: 0.05)
+        // Never folds one tone over another.
+        var last: Float = -1
+        for y in 0...255 { let out = v((UInt8(y), UInt8(y), UInt8(y)), 1).y[0]; XCTAssertGreaterThanOrEqual(out, last); last = out }
+    }
+
+    func testNoiseReductionPast100WipesGrainNotEdges() {
+        // Grain of about ±8 on both sides of a hard edge.
+        var px = edge(90, 170)
+        var rng = SplitMix(seed: 7)
+        for i in 0..<(32 * 16) {
+            let n = Int(rng.unit() * 24) - 12
+            for c in 0..<3 { px[i * 4 + c] = UInt8(min(255, max(0, Int(px[i * 4 + c]) + n))) }
+        }
+        func grain(_ nr: Double) -> (Float, Float) {
+            let y = samples(px, 32, 16, ["noise_reduction": nr]).y
+            var flat: [Float] = []
+            for r in 3..<13 { flat += y[(r * 32 + 2)..<(r * 32 + 13)] }
+            let mean = flat.reduce(0, +) / Float(flat.count)
+            var spread: Float = 0, step: Float = 0
+            for v in flat { spread += (v - mean) * (v - mean) }
+            for r in 3..<13 { step += (y[r * 32 + 16] - y[r * 32 + 15]) / 10 }
+            return ((spread / Float(flat.count)).squareRoot(), step)
+        }
+        let at100 = grain(1), at150 = grain(1.5), at200 = grain(2)
+        XCTAssertLessThan(at150.0, at100.0 * 0.75); XCTAssertLessThan(at200.0, at100.0 * 0.5)
+        XCTAssertGreaterThan(at200.1, 70, "the edge stays hard: \(at200.1)")
+        XCTAssertEqual(grain(1.001).0, at100.0, accuracy: 0.05, "no jump at 100%")
+        // A lone speck goes too, or the sharpening would blow it up.
+        var dot = patch((100, 100, 100)); for c in 0..<3 { dot[(16 * 32 + 16) * 4 + c] = 200 }
+        XCTAssertEqual(samples(dot, 32, 32, ["noise_reduction": 2]).y[16 * 32 + 16], 100, accuracy: 1)
+    }
+
+    func testVioletBluesLeaveEverythingElse() {
+        func shift(_ c: (UInt8, UInt8, UInt8)) -> (Float, Float, Float) {
+            let a = samples(patch(c), 32, 32, [:]), b = samples(patch(c), 32, 32, ["violet_blues": 1])
+            return (b.y[0] - a.y[0], b.cb[0] - a.cb[0], b.cr[0] - a.cr[0])
+        }
+        let sky = shift((110, 160, 230))
+        XCTAssertGreaterThan(sky.2, 20, "a blue sky turns violet: \(sky)")
+        XCTAssertEqual(sky.0, 0); XCTAssertEqual(sky.1, 0)
+        for (name, c) in [("gray", (128, 128, 128)), ("white", (250, 250, 250)), ("skin", (220, 170, 140)),
+                          ("grass", (80, 140, 60)), ("red", (200, 40, 40))] as [(String, (UInt8, UInt8, UInt8))] {
+            XCTAssertEqual(shift(c).2, 0, accuracy: 0.05, name)
+        }
+        XCTAssertLessThan(shift((200, 60, 200)).2, 4, "a purple isn't pushed on into red")
+    }
+
     func testLowLightNoiseGrowsInTheDark() {
         let w = 64, h = 32
         func flat(_ v: UInt8) -> [UInt8] {

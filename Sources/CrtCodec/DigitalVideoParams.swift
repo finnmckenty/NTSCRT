@@ -70,8 +70,8 @@ public struct DigitalParam: Identifiable, Sendable {
             help: "How much the grain grows in dark scenes. As the light drops, the camera turns up its gain, and the sensor noise with it: up to eight times as strong at night, while daylight stays as set. Works on Sensor noise, so it needs some."),
         DigitalParam(
             id: "noise_reduction", label: "Noise reduction", group: .capture,
-            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0.5,
-            help: "The camera smoothing its own grain away before compressing. It flattens fine detail into a smeary, plastic look."),
+            kind: .slider(min: 0, max: 2, percent: true, unit: ""), defaultValue: 0.5,
+            help: "The camera smoothing its own grain away before compressing. It flattens fine detail into a smeary, plastic look. Above 100% it wipes everything but the edges flat, like a watercolor: toy cameras do that before they sharpen, so a strong halo draws around things without drawing on the grain in between."),
         DigitalParam(
             id: "ccd_response", label: "CCD response", group: .picture,
             kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
@@ -98,12 +98,28 @@ public struct DigitalParam: Identifiable, Sendable {
             help: "Color strength. Consumer camcorders pushed it, reds and oranges most visibly."),
         DigitalParam(
             id: "sharpening", label: "Sharpening", group: .picture,
-            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
-            help: "The camera's detail circuit: edges get bright and dark outlines (halos), the crisp, hard-edged video look."),
+            kind: .slider(min: 0, max: 3, percent: true, unit: ""), defaultValue: 0,
+            help: "The camera's detail circuit: edges get bright and dark outlines (halos), the crisp, hard-edged video look. Up to 100% is a camcorder's. Above it is a toy camera's: sharpened far too hard, so everything looks drawn around with a pen. It sharpens grain just as hard; Noise reduction above 100% keeps it to the edges."),
         DigitalParam(
             id: "sharpening_width", label: "Halo width", group: .picture,
             kind: .slider(min: 1, max: 4, percent: false, unit: "px"), defaultValue: 1,
             help: "How far the sharpening halos reach, in camera pixels. 1 px is a 3-CCD camera's tight, crunchy edge; wider is the soft white rim around everything that cheap consumer camcorders drew. Works on Sharpening, so it needs some."),
+        DigitalParam(
+            id: "dark_outlines", label: "Dark outlines", group: .picture,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
+            help: "How much stronger the dark side of the sharpening's halos is than the bright side. At 0% they match, as on a camcorder. Turned up, dark edges go black and thin lines ink over while the bright rims stay as they are: 50% is twice as strong, as toy cameras do it, and 100% three times. Works on Sharpening, so it needs some."),
+        DigitalParam(
+            id: "black_crush", label: "Black crush", group: .picture,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
+            help: "A cheap camera's digital contrast: the picture's levels stretched until shadows fall to solid black and what is left of them gets darker and richer, keeping its color. It comes after the sharpening, so dark outlines go fully black. The opposite of CCD response's milky blacks. Around 40% is a toy camera."),
+        DigitalParam(
+            id: "blown_highlights", label: "Blown highlights", group: .picture,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
+            help: "Bright parts burning out to flat white, as on a cheap sensor that can't hold them: lamps, skies, white shirts and shiny metal lose their detail, with a hard edge where they clip. Mid-tones and shadows stay as they are, so the picture doesn't just get brighter. Around 50% is a toy camera."),
+        DigitalParam(
+            id: "violet_blues", label: "Violet blues", group: .picture,
+            kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
+            help: "Blue seen as violet, by a cheap sensor whose red filter lets some blue through: skies, denim and shade turn purple while grays, skin and greens stay as they are. (Tint and White balance shift everything, grays included.) Around 50% is a toy camera; more turns a blue sky purple."),
         DigitalParam(
             id: "codec", label: "Codec", group: .compression,
             kind: .choice(["DCT (MPEG, DV)", "Block colors (Video 1)"]), defaultValue: 0,

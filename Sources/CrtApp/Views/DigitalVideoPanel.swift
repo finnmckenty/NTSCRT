@@ -175,6 +175,8 @@ private struct DigitalControl: View {
             return "Turn up Sensor noise first — this sets how much it grows in the dark."
         case "sharpening_width" where s["sharpening"] <= 0:
             return "Turn up Sharpening first — this sets how wide its halos reach."
+        case "dark_outlines" where s["sharpening"] <= 0:
+            return "Turn up Sharpening first — this sets how dark its outlines are."
         case "chroma_upsampling" where s.chroma == .full:
             return "Set Color below 4:4:4 first — at full resolution there is nothing to scale back up."
         case "loss_pattern" where s["data_loss"] <= 0:

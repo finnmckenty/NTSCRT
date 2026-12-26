@@ -125,10 +125,25 @@
    1.0,
    1.0
   ],
+  "digital.black_crush": [
+   0.26,
+   0.53,
+   0.78
+  ],
+  "digital.blown_highlights": [
+   0.58,
+   0.8,
+   0.91
+  ],
   "digital.ccd_response": [
    0.29,
    0.51,
    0.73
+  ],
+  "digital.dark_outlines": [
+   0.49,
+   0.75,
+   0.86
   ],
   "digital.data_loss": [
    0.08,
@@ -156,9 +171,9 @@
    1.0
   ],
   "digital.sharpening": [
-   0.4,
-   0.54,
-   0.74
+   0.32,
+   0.58,
+   0.8
   ],
   "digital.sharpening_width": [
    0.43,
@@ -169,6 +184,11 @@
    0.41,
    0.65,
    0.84
+  ],
+  "digital.violet_blues": [
+   0.23,
+   0.46,
+   0.72
   ],
   "glitch.brightness": [
    0.33,
@@ -280,12 +300,15 @@
   "digital.aliasing": 2.14,
   "digital.bit_errors": 20.17,
   "digital.bitrate_limit": 4.86,
+  "digital.black_crush": 22.42,
   "digital.block_size": 2.44,
+  "digital.blown_highlights": 9.4,
   "digital.ccd_response": 16.49,
   "digital.chroma": 1.62,
   "digital.chroma_upsampling": 0.6,
   "digital.codec": 2.0,
   "digital.concealment": 30.42,
+  "digital.dark_outlines": 4.91,
   "digital.data_loss": 0.52,
   "digital.datamosh": 1.54,
   "digital.deblocking": 0.3,
@@ -298,7 +321,7 @@
   "digital.low_light_noise": 0.0,
   "digital.mosh_motion": 83.46,
   "digital.mosh_speed": 170.41,
-  "digital.noise_reduction": 2.15,
+  "digital.noise_reduction": 2.62,
   "digital.pattern": 0.62,
   "digital.quality": 13.51,
   "digital.rate_buffer": 3.41,
@@ -307,10 +330,11 @@
   "digital.saturation": 30.33,
   "digital.sensor": 7.55,
   "digital.sensor_noise": 1.78,
-  "digital.sharpening": 2.88,
+  "digital.sharpening": 7.87,
   "digital.sharpening_width": 2.38,
   "digital.smear": 64.22,
   "digital.tint": 5.42,
+  "digital.violet_blues": 8.95,
   "digital.white_balance": 8.32,
   "digital.white_balance_lag": 0.0,
   "glitch.afc_speed": 15.82,
@@ -350,7 +374,7 @@
   "ntsc.luma_noise": 0.48,
   "ntsc.luma_noise_detail": 1.79,
   "ntsc.luma_noise_frequency": 0.69,
-  "ntsc.luma_noise_intensity": 7.56,
+  "ntsc.luma_noise_intensity": 7.55,
   "ntsc.luma_smear": 2.97,
   "ntsc.random_seed": 2.32,
   "ntsc.ringing": 0.45,
@@ -421,7 +445,7 @@
   "ntsc.chroma_noise_intensity": 6.19,
   "ntsc.chroma_phase_error": 47.46,
   "ntsc.chroma_phase_noise_intensity": 27.76,
-  "ntsc.composite_noise": 0.57,
+  "ntsc.composite_noise": 0.56,
   "ntsc.composite_noise_detail": 1.29,
   "ntsc.composite_noise_frequency": 0.82,
   "ntsc.composite_noise_intensity": 4.84,
@@ -444,7 +468,7 @@
   "ntsc.snow_intensity": 67.6,
   "ntsc.use_field": 2.46,
   "ntsc.vertical_scale": 4.32,
-  "ntsc.vhs_chroma_vert_blend": 1.18,
+  "ntsc.vhs_chroma_vert_blend": 1.17,
   "ntsc.video_scanline_phase_shift": 1.06,
   "ntsc.video_scanline_phase_shift_offset": 0.75
  },

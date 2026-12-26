@@ -101,6 +101,7 @@ REQUIRES = {
     'ntsc.snow_anisotropy': {'ntsc': {'settings': {'snow_intensity': 0.5}}},
     'ntsc.tracking_noise_snow_anisotropy': {'ntsc': {'settings': {'tracking_noise_snow_intensity': 0.5}}},
     'digital.low_light_noise': {'digital': {'values': {'sensor_noise': 0.5}}},
+    'digital.dark_outlines': {'digital': {'values': {'sharpening': 1}}},
     'digital.datamosh': {'digital': {'values': {'keyframe_interval': 2}}},
     'digital.loss_pattern': {'digital': {'values': {'data_loss': 1}}},
     'digital.concealment': {'digital': {'values': {'data_loss': 1}}},

@@ -822,15 +822,18 @@ public final class DigitalVideoRenderer {
     /// capture size). In light (linear): white balance as gains, then the
     /// CCD response's auto exposure and lens flare. Back in video levels:
     /// sensor noise, then each channel through the knee and clipped at
-    /// white on its own. Then, in Y′CbCr: noise reduction, the detail
-    /// circuit's sharpening, the setup lift and saturation, and finally the
-    /// color subsampled.
+    /// white on its own. Then, in Y′CbCr: noise reduction, highlights
+    /// blown out, the detail circuit's sharpening, the setup lift and
+    /// saturation, a toy camera's violet blues and contrast stretch, and
+    /// finally the color subsampled.
     static func capture(_ bgra: [UInt8], geometry g: CodecGeometry, settings: DigitalSettings,
                         index: Int, reaction: Reaction = Reaction()) -> CodecPicture {
         let w = g.width, h = g.height
         var noise = Float(settings["sensor_noise"])
         let lowLight = Float(settings["low_light_noise"])
-        let nr = Float(settings["noise_reduction"])
+        let nr = min(1, Float(settings["noise_reduction"]))
+        let wipe = min(1, max(0, Float(settings["noise_reduction"]) - 1))
+        let blown = Float(settings["blown_highlights"])
         let warm = Float(settings["white_balance"]), magenta = Float(settings["tint"])
         let curve = CCDResponse(strength: Float(settings["ccd_response"]))
         var gainR = 1 + 0.25 * warm, gainB = 1 - 0.25 * warm
@@ -929,19 +932,47 @@ public final class DigitalVideoRenderer {
             cbf = boxBlur(cbf, width: w, height: h, radius: 2, mix: nr)
             crf = boxBlur(crf, width: w, height: h, radius: 2, mix: nr)
         }
+        if wipe > 0 {
+            // Past 100%: twice more over twice the reach, so that only edges
+            // of more than 24 levels are left standing. A toy camera does
+            // this first and sharpens after: the X2's flat walls and skies
+            // vary by one level while its edges are drawn in black and white.
+            for _ in 0..<2 { yf = sigmaFilter(yf, width: w, height: h, threshold: 24, mix: wipe, radius: 2) }
+            cbf = sigmaFilter(cbf, width: w, height: h, threshold: 12, mix: wipe, radius: 2)
+            crf = sigmaFilter(crf, width: w, height: h, threshold: 12, mix: wipe, radius: 2)
+        }
+        // After the smoothing (before it, the steeper curve doubled the grain
+        // it had to take out, and walls came out blotchy) and before the
+        // sharpening, which draws its outlines around the burnt-out parts.
+        if blown > 0 { burnOut(y: &yf, cb: &cbf, cr: &crf, amount: blown) }
         let sharpening = Float(settings["sharpening"])
         if sharpening > 0 {
             // Detail: add back the difference from a local blur, so edges
             // overshoot both ways (halos), as wide as the blur. A fractional
             // width blends the two nearest whole radii.
             let width = min(4, max(1, Float(settings["sharpening_width"])))
+            // Past 100% it is a toy camera's: the strength climbs faster,
+            // to 5.6 at 200% and 11.7 at 300%. One chip behind a mosaic is
+            // smoothed first, as such cameras do, or the zipper left from
+            // filling in its missing pixels would be drawn over in ink; that
+            // is also what makes its halo two or three pixels wide. Three chips have no
+            // zipper, and smoothing them would only take back the halo
+            // (100 to 175% then looked alike). The climb steepens toward the
+            // top so that the halo still grows all the way with the smoothing.
+            let past = max(0, sharpening - 1)
+            if past > 0, settings.sensor == .mosaic { yf = soften(yf, width: w, height: h, amount: past) }
+            let bright = 2.2 * min(1, sharpening) + 2.04 * past + 1.36 * past * past
+            let dark = bright * (1 + 2 * Float(settings["dark_outlines"]))
             let r = Int(width), f = width - Float(r)
             var soft = boxBlur(yf, width: w, height: h, radius: r, mix: 1)
             if f > 0 {
                 let wider = boxBlur(yf, width: w, height: h, radius: r + 1, mix: 1)
                 for i in 0..<soft.count { soft[i] += (wider[i] - soft[i]) * f }
             }
-            for i in 0..<yf.count { yf[i] = (yf[i] + 2.2 * sharpening * (yf[i] - soft[i])).clamped(0, 255) }
+            for i in 0..<yf.count {
+                let detail = yf[i] - soft[i]
+                yf[i] = (yf[i] + (detail < 0 ? dark : bright) * detail).clamped(0, 255)
+            }
         }
         let black = curve.black, lumaScale = curve.lumaScale
         let saturation = Float(settings["saturation"]) * curve.chromaScale
@@ -952,7 +983,73 @@ public final class DigitalVideoRenderer {
                 crf[i] = 128 + (crf[i] - 128) * saturation
             }
         }
+        let violet = Float(settings["violet_blues"])
+        if violet > 0 { violetBlues(cb: cbf, cr: &crf, amount: violet) }
+        let crush = BlackCrush(amount: Float(settings["black_crush"]))
+        if crush.amount > 0 {
+            for i in 0..<yf.count {
+                yf[i] = crush.luma(yf[i])
+                let kept = crush.color(yf[i], cb: cbf[i] - 128, cr: crf[i] - 128)
+                cbf[i] = 128 + (cbf[i] - 128) * kept
+                crf[i] = 128 + (crf[i] - 128) * kept
+            }
+        }
         return picture(y: yf, cb: cbf, cr: crf, geometry: g)
+    }
+
+    /// Blown highlights: a factor on each pixel's red, green and blue, from
+    /// its brightness, each then clipped at white. Nothing up to half of
+    /// white, then climbing by the square of the distance, so the mid-tones
+    /// hardly move while the bright parts run into the clip: from about 72%
+    /// of white up at 50%, from 67% at 100%. One factor for all three keeps
+    /// skin its color on the way; bending each by itself turned it orange.
+    ///
+    /// Not an exposure control on purpose: more light also lifts the
+    /// mid-tones a halo is drawn on, and against a wall that is already
+    /// nearly white the bright rim has no room left to show.
+    static func burnOut(y yf: inout [Float], cb: inout [Float], cr: inout [Float], amount: Float) {
+        for i in 0..<yf.count {
+            let v = yf[i] / 255, over = v - 0.5
+            guard over > 0 else { continue }
+            let k = 1 + amount * 11.6 * over * over / v
+            let y = yf[i] * k, u = (cb[i] - 128) * k, w = (cr[i] - 128) * k
+            let r = (y + 1.402 * w).clamped(0, 255)
+            let g = (y - 0.344136 * u - 0.714136 * w).clamped(0, 255)
+            let b = (y + 1.772 * u).clamped(0, 255)
+            yf[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            cb[i] = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b
+            cr[i] = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b
+        }
+    }
+
+    /// A small blur of 0.7 pixels (standard deviation) at `amount` 1, less
+    /// below: three taps across, then down.
+    static func soften(_ p: [Float], width w: Int, height h: Int, amount: Float) -> [Float] {
+        let side = 0.245 * min(1, max(0, amount)), middle = 1 - 2 * side
+        let across = rows(of: p, width: w, height: h) { s, o, y in
+            for x in 0..<w {
+                o[x] = middle * s[y * w + x] + side * (s[y * w + max(0, x - 1)] + s[y * w + min(w - 1, x + 1)])
+            }
+        }
+        return rows(of: across, width: w, height: h) { s, o, y in
+            for x in 0..<w {
+                o[x] = middle * s[y * w + x] + side * (s[max(0, y - 1) * w + x] + s[min(h - 1, y + 1) * w + x])
+            }
+        }
+    }
+
+    /// Violet blues: blue light read partly as red. Blueness (Cb above
+    /// gray) is added to red's share, 0.9 of it at full strength, less for
+    /// colors already on red's side, so purples and pinks aren't pushed on
+    /// into red. Grays have no blueness, and warm colors and greens have
+    /// less than none, so they stay as they are.
+    static func violetBlues(cb: [Float], cr: inout [Float], amount: Float) {
+        for i in 0..<cr.count {
+            let blue = cb[i] - 128
+            guard blue > 0 else { continue }
+            let red = max(0, cr[i] - 128)
+            cr[i] += 0.9 * amount * blue * max(0, 1 - red / blue)
+        }
     }
 
     /// Full-resolution Y′, Cb and Cr (`g.width` × `g.height`) as the picture
@@ -1094,7 +1191,13 @@ public final class DigitalVideoRenderer {
 
     /// Edge-preserving smoothing: each pixel moves toward the neighbors
     /// that are within `threshold` of it (a camera's noise reduction).
-    static func sigmaFilter(_ p: [Float], width w: Int, height h: Int, threshold: Float, mix: Float) -> [Float] {
+    /// Reaching further than one pixel, it also takes out specks: a pixel
+    /// with next to nothing like it around becomes its neighbors' average,
+    /// where it would otherwise be left standing alone on a smooth ground
+    /// for the sharpening to blow up.
+    static func sigmaFilter(_ p: [Float], width w: Int, height h: Int, threshold: Float, mix: Float,
+                            radius r: Int = 1) -> [Float] {
+        let taps = Float((2 * r + 1) * (2 * r + 1))
         var out = p
         out.withUnsafeMutableBufferPointer { op in
             let o = op.baseAddress!
@@ -1103,14 +1206,16 @@ public final class DigitalVideoRenderer {
                 DispatchQueue.concurrentPerform(iterations: h) { y in
                     for x in 0..<w {
                         let c = s[y * w + x]
-                        var sum: Float = 0, n: Float = 0
-                        for dy in -1...1 {
+                        var sum: Float = 0, n: Float = 0, all: Float = 0
+                        for dy in -r...r {
                             let yy = min(h - 1, max(0, y + dy))
-                            for dx in -1...1 {
+                            for dx in -r...r {
                                 let v = s[yy * w + min(w - 1, max(0, x + dx))]
+                                all += v
                                 if abs(v - c) < threshold { sum += v; n += 1 }
                             }
                         }
+                        if r > 1, n <= 3 { sum = all - sum; n = taps - n }
                         o[y * w + x] = c + (sum / n - c) * mix
                     }
                 }
@@ -1119,24 +1224,40 @@ public final class DigitalVideoRenderer {
         return out
     }
 
-    static func boxBlur(_ p: [Float], width w: Int, height h: Int, radius r: Int, mix: Float) -> [Float] {
-        var tmp = p, out = p
-        let n = Float(2 * r + 1)
-        for y in 0..<h {
-            for x in 0..<w {
-                var s: Float = 0
-                for d in -r...r { s += p[y * w + min(w - 1, max(0, x + d))] }
-                tmp[y * w + x] = s / n
-            }
-        }
-        for y in 0..<h {
-            for x in 0..<w {
-                var s: Float = 0
-                for d in -r...r { s += tmp[min(h - 1, max(0, y + d)) * w + x] }
-                out[y * w + x] = p[y * w + x] + (s / n - p[y * w + x]) * mix
+    /// Rows of `out` made side by side on all cores, each from `p` alone.
+    private static func rows(of p: [Float], width w: Int, height h: Int,
+                             _ row: (UnsafePointer<Float>, UnsafeMutablePointer<Float>, Int) -> Void) -> [Float] {
+        var out = p
+        out.withUnsafeMutableBufferPointer { op in
+            let o = op.baseAddress!
+            p.withUnsafeBufferPointer { ip in
+                let s = ip.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: h) { y in row(s, o + y * w, y) }
             }
         }
         return out
+    }
+
+    static func boxBlur(_ p: [Float], width w: Int, height h: Int, radius r: Int, mix: Float) -> [Float] {
+        let n = Float(2 * r + 1)
+        let across = rows(of: p, width: w, height: h) { s, o, y in
+            for x in 0..<w {
+                var sum: Float = 0
+                for d in -r...r { sum += s[y * w + min(w - 1, max(0, x + d))] }
+                o[x] = sum / n
+            }
+        }
+        return p.withUnsafeBufferPointer { ip in
+            let from = ip.baseAddress!
+            return rows(of: across, width: w, height: h) { s, o, y in
+                for x in 0..<w {
+                    var sum: Float = 0
+                    for d in -r...r { sum += s[min(h - 1, max(0, y + d)) * w + x] }
+                    let was = from[y * w + x]
+                    o[x] = was + (sum / n - was) * mix
+                }
+            }
+        }
     }
 
     // MARK: - pixels out
@@ -1379,6 +1500,48 @@ struct CCDResponse {
     var lumaScale: Float { 1 - levels * 16 / 255 }
     /// (Color's ±112 around 128 for 100%, so ±1.09 × 112 at the clip.)
     var chromaScale: Float { 1 - levels * (1 - 1.09 * 224 / 255) }
+}
+
+/// A toy camera's contrast (the Black crush control): the levels between a
+/// raised black and a lowered white stretched over the whole range and
+/// clipped, then the shadows pulled down further along an S-curve.
+///
+/// Measured on a Kids Camera X2 (2026-12-26), as far as pictures without a
+/// gray chart allow: its brightness histograms have a gap every 7 levels,
+/// the mark of a digital stretch by a ratio over 7 (7/6 fits a 16–235
+/// picture stretched to full range) and 6–13% of daylight pictures sit at 0.
+/// The stretch follows that at 40%; the shadow curve's shape is set by eye.
+///
+/// Color stays as strong as it was, and only gives way where a dark pixel
+/// can't hold it. (The X2 has next to no color below about 50, and copying
+/// that was the first version: on a dark scene, where most of the picture
+/// is down there, it turned everything black and white.)
+struct BlackCrush {
+    let amount: Float
+    private let black: Float, gain: Float, curve: Float, fade: Float
+
+    init(amount: Float) {
+        self.amount = min(1, max(0, amount))
+        black = 40 * self.amount
+        gain = 255 / (255 - 91 * self.amount)
+        curve = 0.875 * self.amount
+        fade = min(1, self.amount / 0.2)
+    }
+
+    func luma(_ y: Float) -> Float {
+        let t = min(1, max(0, (y - black) * gain / 255))
+        guard t < 0.5 else { return 255 * t }
+        return 255 * (t + (t * t * (3 - 2 * t) - t) * curve)
+    }
+
+    /// The share of its color a pixel keeps: all of it, unless red, green
+    /// or blue would have to go below zero at its new brightness `y`. So
+    /// black is black, however colorful it was, and nothing glows in it.
+    func color(_ y: Float, cb: Float, cr: Float) -> Float {
+        let below = max(-1.402 * cr, 0.344136 * cb + 0.714136 * cr, -1.772 * cb)
+        guard below > y else { return 1 }
+        return 1 - fade * (1 - y / below)
+    }
 }
 
 // MARK: - a camera that reacts late (Exposure lag, White balance lag)
