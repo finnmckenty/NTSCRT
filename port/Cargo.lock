@@ -2793,6 +2793,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntscrt-ofx-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bindgen",
+ "ntscrt-engine",
+]
+
+[[package]]
 name = "ntscrt-spike"
 version = "0.1.0"
 dependencies = [

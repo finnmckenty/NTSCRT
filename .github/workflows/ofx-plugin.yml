@@ -1,0 +1,43 @@
+# The OpenFX plugin only, separate from the app's build and release pipeline.
+# The artifact is the installable bundle: download it from the run page, copy
+# NTSCRT.ofx.bundle into C:\Program Files\Common Files\OFX\Plugins\, restart Resolve.
+name: OFX plugin (Windows)
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/ofx-plugin.yml"]
+  pull_request:
+    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/ofx-plugin.yml"]
+  workflow_dispatch:
+
+jobs:
+  plugin:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: librashader (pinned and patched)
+        shell: bash
+        run: port/fetch-librashader.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            port/target
+          key: ofx-plugin-${{ hashFiles('port/Cargo.lock', 'port/librashader-wgpu-push-constants.patch') }}
+      - name: Build and package (package.ps1 builds with -p and assembles the bundle)
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File port\ofx-plugin\package.ps1
+      - name: Plugin tests
+        working-directory: port
+        run: cargo test --release -p ntscrt-ofx-plugin -- --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NTSCRT-OFX-win64
+          path: port/target/NTSCRT.ofx.bundle/
