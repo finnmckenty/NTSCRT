@@ -1,0 +1,43 @@
+# Linux check of the ffmpeg media backend. Windows exercises Media Foundation
+# in windows-port.yml; this job compiles the non-Windows cfg branches.
+name: Linux media
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["port/**", ".github/workflows/linux-media.yml"]
+  pull_request:
+    paths: ["port/**", ".github/workflows/linux-media.yml"]
+  workflow_dispatch:
+
+jobs:
+  media:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: librashader (pinned and patched)
+        run: port/fetch-librashader.sh
+      - name: ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            port/target
+          key: linux-media-${{ hashFiles('port/Cargo.lock', 'port/librashader-wgpu-push-constants.patch') }}
+      - name: Tests (ffmpeg decode and MP4 export)
+        working-directory: port
+        run: cargo test -p ntscrt-media
+      - name: Check the app and command line compile
+        working-directory: port
+        run: cargo check -p ntscrt

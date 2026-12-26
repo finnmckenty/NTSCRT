@@ -1,5 +1,5 @@
-//! Video in for NTSCRT on Windows: Media Foundation's source reader, frames
-//! as RGBA8. Frames are numbered the Mac's way (`VideoSource.swift`): the
+//! Video in for NTSCRT: Media Foundation's source reader on Windows, ffmpeg
+//! elsewhere, frames as RGBA8. Frames are numbered the Mac's way (`VideoSource.swift`): the
 //! clip has round(duration × fps) frames, and frame n is the one showing at
 //! n × the frame length (1001/30000 s at 29.97 fps) — one index, one time,
 //! whether the frame is played to, scrubbed to or exported. (Through 0.28.1
@@ -91,6 +91,8 @@ pub fn rotate(w: u32, h: u32, rgba: &[u8], degrees: u32) -> (u32, u32, Vec<u8>) 
 }
 
 pub mod audio;
+#[cfg(not(windows))]
+mod ffmpeg;
 #[cfg(windows)]
 mod audio_win;
 #[cfg(windows)]
@@ -166,6 +168,8 @@ pub fn hardware_encoders(codec: Codec) -> Option<Vec<String>> {
 pub struct VideoWriter {
     #[cfg(windows)]
     inner: mf_writer::Writer,
+    #[cfg(not(windows))]
+    inner: ffmpeg::Writer,
 }
 
 impl VideoWriter {
@@ -188,8 +192,8 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            let _ = (path, size, fps, codec, encoder, bitrate, audio_from, loops);
-            anyhow::bail!("MP4 export needs the Windows build (Media Foundation)")
+            let inner = ffmpeg::Writer::create(path, size, fps, codec, encoder, bitrate, audio_from, loops)?;
+            Ok(Self { inner })
         }
     }
 
@@ -201,8 +205,7 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            let _ = rgba;
-            anyhow::bail!("MP4 export needs the Windows build")
+            self.inner.write(rgba)
         }
     }
 
@@ -213,7 +216,7 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            anyhow::bail!("MP4 export needs the Windows build")
+            self.inner.finish()
         }
     }
 }
@@ -272,6 +275,8 @@ mod wic {
 pub struct VideoReader {
     #[cfg(windows)]
     inner: mf::Reader,
+    #[cfg(not(windows))]
+    inner: ffmpeg::Reader,
     info: VideoInfo,
 }
 
@@ -285,8 +290,9 @@ impl VideoReader {
         }
         #[cfg(not(windows))]
         {
-            let _ = path;
-            anyhow::bail!("video needs the Windows build (Media Foundation)")
+            let inner = ffmpeg::Reader::open(path)?;
+            let info = inner.info();
+            Ok(Self { inner, info })
         }
     }
 
@@ -304,8 +310,7 @@ impl VideoReader {
         }
         #[cfg(not(windows))]
         {
-            let _ = index;
-            anyhow::bail!("video needs the Windows build")
+            self.inner.frame(index)
         }
     }
 }
