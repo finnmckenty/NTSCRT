@@ -1,0 +1,24 @@
+[package]
+name = "ntscrt-ofx-plugin"
+version = "0.1.0"
+edition = "2021"
+description = "NTSCRT as an OpenFX effect: DaVinci Resolve (and any OFX host), from the Windows engine"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ntscrt-engine = { path = "../engine" }
+anyhow.workspace = true
+
+[build-dependencies]
+bindgen = { version = "0.72", optional = true }
+
+[features]
+default = []
+# `cargo build --features regen` with NTSCRT_OFX_REGEN=1 regenerates the OpenFX
+# bindings from vendor/openfx's headers (needs LLVM/libclang). Builds without
+# it use the checked-in src/pregenerated.rs, so a normal build needs no LLVM.
+regen = ["dep:bindgen"]
