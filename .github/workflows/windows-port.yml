@@ -44,9 +44,15 @@ jobs:
       - name: Build (engine, spike, app)
         working-directory: port
         run: cargo build --release
+      - name: Verify optimized NTSC against the pinned reference
+        working-directory: port
+        run: cargo test --manifest-path ../Vendor/ntscrs-optimized/Cargo.toml --target-dir target --locked --release --test parity
       - name: Tests (Mac parity of defaults, panel rules)
         working-directory: port
         run: cargo test --release
+      - name: Compare cached and fresh pixels on Windows
+        working-directory: port
+        run: cargo test --release -p ntscrt --bin ntscrt cache_benchmark -- --ignored --nocapture --test-threads=1
       - name: Update check against GitHub (Windows TLS)
         shell: bash
         # GitHub's unauthenticated API allows 60 requests an hour per address,

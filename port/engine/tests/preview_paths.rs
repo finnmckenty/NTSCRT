@@ -79,7 +79,7 @@ fn a_frame_prepared_on_another_thread_renders_the_same() {
         let mut processed = clean.clone();
         let mut digital = ntscrt_engine::codec::DigitalVideoRenderer::new();
         cpu_stages(&mut digital, &s, &mut processed, None).expect("stages");
-        engine.set_prepared(clean, &processed, &s);
+        engine.set_prepared(clean, processed, &s);
         let (baked, got) = engine.bake_and_preview(&s, plan, false, None).expect("prepared");
         assert_eq!(want_baked.rgba, baked.rgba, "{name}: baked");
         assert_eq!(want.rgba, got.rgba, "{name}: preview");

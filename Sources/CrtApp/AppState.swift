@@ -153,9 +153,21 @@ final class AppState {
 
     /// Called by the preview once it has copied a playback frame's chain
     /// input into a texture of its own.
-    func cacheChainInput(_ texture: MTLTexture, forFrame frame: Int) {
-        guard !Self.frameCacheOff, videoSource != nil else { return }
-        chainInputCache.insert(frame: frame, texture: texture, stamp: currentCacheStamp)
+    func cacheChainInput(_ texture: MTLTexture, forFrame frame: Int, commandBuffer: MTLCommandBuffer) {
+        guard !Self.frameCacheOff, let source = videoSource, let out = pipelineOutput,
+              out.frameIndex == frame, out.processed === processedSourceTexture,
+              chainInputCache.insert(output: out, texture: texture, stamp: currentCacheStamp,
+                                     commandBuffer: commandBuffer) else { return }
+        if digitalEnabled, chainInputCache.count == source.totalFrames, let pipe = playbackPipeline {
+            // Don't bypass Digital until even the last GPU copy succeeded.
+            commandBuffer.addCompletedHandler { [weak self, weak pipe] _ in
+                Task { @MainActor in
+                    guard let self, let pipe, self.playbackPipeline === pipe else { return }
+                    pipe.config.setCompleteCache(self.chainInputCache, stamp: self.currentCacheStamp,
+                                                 frames: source.totalFrames)
+                }
+            }
+        }
         updateCachedRanges()
     }
 
@@ -251,6 +263,9 @@ final class AppState {
                                     startFrame: frame, config: cfg, crop: activeCrop)
         playbackPipeline = pipe
         pushPipelineConfig()   // fills in the keyframe evaluator if any
+        if digitalEnabled && !Self.frameCacheOff {
+            cfg.setCompleteCache(chainInputCache, stamp: currentCacheStamp, frames: source.totalFrames)
+        }
         pipe.start()
         pipelineScheduleBase = frame
         playbackClockStart = nil    // re-prime on the next display tick
@@ -494,9 +509,9 @@ final class AppState {
                     try? await Task.sleep(for: .milliseconds(10))
                     continue
                 }
-                if let tex = out.processed,
+                if out.processed != nil,
                    !self.chainInputCache.isCached(frame: out.frameIndex, generation: self.ntscGeneration) {
-                    guard self.ingestPrerendered(tex, frame: out.frameIndex) else {
+                    guard self.ingestPrerendered(out) else {
                         self.finishPrerender("cache full", produced: produced, since: started)
                         return
                     }
@@ -512,15 +527,17 @@ final class AppState {
     }
 
     /// Copy a producer frame's chain input out of pool memory into the cache.
-    private func ingestPrerendered(_ processed: MTLTexture, frame: Int) -> Bool {
+    private func ingestPrerendered(_ out: PlaybackPipeline.Output) -> Bool {
         let spec = downscaleSpec
-        guard frameCacheHasRoom(forChainInputOf: processed, downscale: spec),
+        guard let processed = out.processed,
+              frameCacheHasRoom(forChainInputOf: processed, downscale: spec),
               let cb = context.queue.makeCommandBuffer(),
               let copy = pipeline.makeChainInputCopy(source: processed, downscale: spec,
                                                      commandBuffer: cb) else { return false }
         cb.commit()
         cb.waitUntilCompleted()     // the source slot is about to be recycled
-        chainInputCache.insert(frame: frame, texture: copy, stamp: currentCacheStamp)
+        guard cb.status == .completed,
+              chainInputCache.insert(output: out, texture: copy, stamp: currentCacheStamp) else { return false }
         updateCachedRanges()
         return true
     }
@@ -938,17 +955,17 @@ final class AppState {
 
     func setDigitalValue(_ id: String, _ value: Double) {
         digitalValues[id] = value
-        autoKeyIfParked()
-        markChainDirty()
-        noteChainInputEdited()
+        chainInputValueEdited()
     }
 
     /// Fixed bitrate has no slider any more (Bitrate limit does its job):
     /// off, at every keyframe too.
     func clearFixedBitrate() {
-        for i in timelineKeys.indices where timelineKeys[i].digitalValues["fixed_bitrate"] != nil {
-            timelineKeys[i].digitalValues["fixed_bitrate"] = 0
+        var keys = timelineKeys
+        for i in keys.indices where keys[i].digitalValues["fixed_bitrate"] != nil {
+            keys[i].digitalValues["fixed_bitrate"] = 0
         }
+        timelineKeys = keys
         setDigitalValue("fixed_bitrate", 0)
     }
 
@@ -1119,10 +1136,11 @@ final class AppState {
         let total = timelineTotalFrames
         let base = glitchValues
         let receptionOn = glitchEnabled
-        // ntscGeneration moves with every timeline edit; the base values
-        // matter for keyframes saved without glitch values.
+        // Receiver-only key edits keep the Digital/NTSC input cache, but
+        // must still invalidate this receiver's simulation checkpoints.
         var hasher = Hasher()
         hasher.combine(ntscGeneration)
+        hasher.combine(glitchTimelineGeneration)
         hasher.combine(total)
         // As digitalHistory: the base only matters for keyframes saved
         // without glitch values. Hashing it otherwise gave every playhead
@@ -1190,15 +1208,32 @@ final class AppState {
     /// video. On a still the length is ours to choose; on a video the clip
     /// supplies it, and the playhead IS the video position — one time axis,
     /// not two disagreeing scrubbers.
-    // Any timeline change can alter the NTSC settings a given frame gets,
-    // so each one invalidates baked frames like a settings edit does.
     var timelineEnabled: Bool = false {
         didSet {
             if !timelineEnabled { stopTimelinePreview() }
             noteChainInputEdited()
         }
     }
-    var timelineKeys: [Keyframe] = [] { didSet { noteChainInputEdited() } }
+    @ObservationIgnored private var glitchTimelineGeneration = 0
+    var timelineKeys: [Keyframe] = [] {
+        didSet {
+            if !timelineKeys.elementsEqual(oldValue, by: { $0.hasSameChainInput(as: $1) }) {
+                noteChainInputEdited()
+            } else {
+                if !timelineKeys.elementsEqual(oldValue, by: { $0.glitchValues == $1.glitchValues }) {
+                    glitchTimelineGeneration &+= 1
+                }
+                // Editing a key redraws the current video picture from its
+                // clean source with frameCounter. Playback uses frameIndex + 1,
+                // which can differ after a seek, drop or wrap. Keep the RAM
+                // cache for subsequent frames, but preserve that edit redraw.
+                if videoSource != nil {
+                    processedSourceTexture = nil
+                    cachedChainInput = nil
+                }
+            }
+        }
+    }
     /// Output length in seconds. Keyframe times are normalized (0…1), so
     /// changing the duration stretches the whole animation proportionally.
     var timelineDuration: Double = 5.0 { didSet { noteChainInputEdited() } }
@@ -1375,8 +1410,7 @@ final class AppState {
             k.digitalValues = snapshot.digitalValues
             timelineKeys[i] = k
         } else {
-            timelineKeys.append(snapshot)
-            timelineKeys.sort { $0.t < $1.t }
+            timelineKeys = (timelineKeys + [snapshot]).sorted { $0.t < $1.t }
         }
     }
 
@@ -1391,8 +1425,9 @@ final class AppState {
 
     func moveKeyframe(id: UUID, to t: Double) {
         guard let i = timelineKeys.firstIndex(where: { $0.id == id }) else { return }
-        timelineKeys[i].t = min(1, max(0, t))
-        timelineKeys.sort { $0.t < $1.t }
+        var keys = timelineKeys
+        keys[i].t = min(1, max(0, t))
+        timelineKeys = keys.sorted { $0.t < $1.t }
     }
 
     /// Move the playhead and apply the interpolated state to the live
@@ -1442,10 +1477,21 @@ final class AppState {
         guard timelineEnabled, !suppressAutoKey, !timelinePlaying, !exportInProgress else { return }
         guard let i = timelineKeys.firstIndex(where: { abs($0.t - playheadT) < parkedTolerance })
         else { return }
-        timelineKeys[i].shaderParams = paramValues
-        timelineKeys[i].ntscValues = ntscValues
-        timelineKeys[i].glitchValues = glitchValues
-        timelineKeys[i].digitalValues = digitalValues
+        var key = timelineKeys[i]
+        key.shaderParams = paramValues
+        key.ntscValues = ntscValues
+        key.glitchValues = glitchValues
+        key.digitalValues = digitalValues
+        timelineKeys[i] = key
+    }
+
+    /// An auto-key write can already have discarded the previous inputs.
+    /// Only schedule the pre-render once per change, including off-key edits.
+    private func chainInputValueEdited() {
+        let generation = ntscGeneration
+        autoKeyIfParked()
+        if generation == ntscGeneration { noteChainInputEdited() }
+        markChainDirty()
     }
 
     // MARK: - Space: play/pause on the timeline
@@ -1549,9 +1595,7 @@ final class AppState {
     func setNtscValue(_ name: String, _ value: Any) {
         ntscValues[name] = value
         pushNtscSettings()
-        autoKeyIfParked()
-        noteChainInputEdited()
-        markChainDirty()
+        chainInputValueEdited()
     }
 
     func ntscBool(_ name: String) -> Bool {
@@ -1565,9 +1609,7 @@ final class AppState {
     func resetNtsc() {
         ntscValues = ntscDefaults
         pushNtscSettings()
-        autoKeyIfParked()
-        noteChainInputEdited()
-        markChainDirty()
+        chainInputValueEdited()
     }
 
     /// Replace the whole VHS settings dict at once (timeline scrub/load).

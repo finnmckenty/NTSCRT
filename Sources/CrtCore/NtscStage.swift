@@ -51,6 +51,9 @@ public final class NtscStage {
     /// id for those contents. See `process(input:frameIndex:inputVersion:…)`.
     private var cleanBytes: [UInt8] = []
     private var cleanVersion: Int?
+    /// A settings write (including timeline scrubbing) or another render
+    /// invalidates the paused preview's use of this stage's last output.
+    private(set) var outputRevision = 0
 
     /// nil if the ntscrs-capi dylib hasn't been loaded (NTSCFilter.loadLibrary).
     public init?() {
@@ -64,6 +67,7 @@ public final class NtscStage {
     /// Replace settings from preset JSON (ntsc-rs GUI-compatible).
     public func setSettingsJSON(_ json: String) throws {
         try filter.setSettingsJSON(json)
+        outputRevision &+= 1
     }
 
     /// Schema for building a settings UI (see ntscrs-capi descriptors).
@@ -91,6 +95,7 @@ public final class NtscStage {
                         prefilter: Prefilter? = nil,
                         device: MTLDevice,
                         queue: MTLCommandQueue) throws -> MTLTexture {
+        outputRevision &+= 1
         let w = input.width, h = input.height
         let storage = Self.cpuStorageMode(for: device)
 

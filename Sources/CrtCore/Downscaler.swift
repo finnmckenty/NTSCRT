@@ -54,33 +54,36 @@ public final class Downscaler {
         }
     }
 
+    /// False if any pass couldn't be encoded. Even an empty command buffer
+    /// can complete successfully, so its status alone can't validate a copy.
+    @discardableResult
     public func encode(into commandBuffer: MTLCommandBuffer,
                        source: MTLTexture,
                        destination: MTLTexture,
-                       method: DownscaleMethod) {
+                       method: DownscaleMethod) -> Bool {
         switch method {
         case .nearest, .area:
-            dispatch(name: "downscale_\(method.rawValue)",
-                     into: commandBuffer, src: source, dst: destination,
-                     dims: (source.width, source.height, destination.width, destination.height),
-                     gridW: destination.width, gridH: destination.height)
+            return dispatch(name: "downscale_\(method.rawValue)",
+                            into: commandBuffer, src: source, dst: destination,
+                            dims: (source.width, source.height, destination.width, destination.height),
+                            gridW: destination.width, gridH: destination.height)
 
         case .nearestAA, .bilinear, .bicubic, .lanczos:
             let base = method == .nearestAA ? "downscale_nearestaa"
                                             : "downscale_\(method.rawValue)"
             guard let mid = scratchTexture(width: destination.width,
                                            height: source.height,
-                                           format: destination.pixelFormat) else { return }
+                                           format: destination.pixelFormat) else { return false }
             // Horizontal: (srcW × srcH) → (dstW × srcH)
-            dispatch(name: "\(base)_h",
-                     into: commandBuffer, src: source, dst: mid,
-                     dims: (source.width, source.height, destination.width, destination.height),
-                     gridW: destination.width, gridH: source.height)
+            guard dispatch(name: "\(base)_h",
+                           into: commandBuffer, src: source, dst: mid,
+                           dims: (source.width, source.height, destination.width, destination.height),
+                           gridW: destination.width, gridH: source.height) else { return false }
             // Vertical: (dstW × srcH) → (dstW × dstH)
-            dispatch(name: "\(base)_v",
-                     into: commandBuffer, src: mid, dst: destination,
-                     dims: (source.width, source.height, destination.width, destination.height),
-                     gridW: destination.width, gridH: destination.height)
+            return dispatch(name: "\(base)_v",
+                            into: commandBuffer, src: mid, dst: destination,
+                            dims: (source.width, source.height, destination.width, destination.height),
+                            gridW: destination.width, gridH: destination.height)
         }
     }
 
@@ -88,9 +91,9 @@ public final class Downscaler {
                           into commandBuffer: MTLCommandBuffer,
                           src: MTLTexture, dst: MTLTexture,
                           dims: (Int, Int, Int, Int),
-                          gridW: Int, gridH: Int) {
+                          gridW: Int, gridH: Int) -> Bool {
         guard let pipe = pipelines[name],
-              let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+              let enc = commandBuffer.makeComputeCommandEncoder() else { return false }
         enc.setComputePipelineState(pipe)
         enc.setTexture(src, index: 0)
         enc.setTexture(dst, index: 1)
@@ -100,6 +103,7 @@ public final class Downscaler {
         let groups = MTLSize(width: (gridW + 7) / 8, height: (gridH + 7) / 8, depth: 1)
         enc.dispatchThreadgroups(groups, threadsPerThreadgroup: tg)
         enc.endEncoding()
+        return true
     }
 
     private func scratchTexture(width: Int, height: Int, format: MTLPixelFormat) -> MTLTexture? {

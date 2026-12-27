@@ -516,10 +516,7 @@ impl App {
                 if self.screen_loop.shown_frame != Some(i) || self.screen_loop.texture.is_none() {
                     let f = &d.frames[i];
                     let image = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
-                    match &mut self.screen_loop.texture {
-                        Some(t) => t.set(image, egui::TextureOptions::LINEAR),
-                        None => self.screen_loop.texture = Some(ui.ctx().load_texture("screen-loop-draft", image, egui::TextureOptions::LINEAR)),
-                    }
+                    crate::update_picture(ui.ctx(), &mut self.screen_loop.texture, "screen-loop-draft", image, egui::TextureOptions::LINEAR);
                     self.screen_loop.shown_frame = Some(i);
                 }
                 if let Some(t) = &self.screen_loop.texture {

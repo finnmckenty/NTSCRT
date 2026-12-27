@@ -130,6 +130,15 @@ public final class DigitalStage {
     }
     private var rerun: Rerun?
     private var latest: Request?
+    private var outputRevision = 0
+
+    /// A long re-run initially shows a single-frame approximation. It must
+    /// never become the cached input after the exact codec state arrives.
+    func settledRevision(for input: DigitalFrameInput) -> Int? {
+        guard rerun == nil, let latest, latest.frame == input.frameIndex,
+              latest.continues(Request(input)) else { return nil }
+        return outputRevision
+    }
 
     /// The codec as an NtscStage prefilter.
     public func prefilter(_ input: DigitalFrameInput) -> NtscStage.Prefilter {
@@ -140,6 +149,7 @@ public final class DigitalStage {
     /// background thread when that's on and possible.
     private func run(_ input: DigitalFrameInput, pixels: UnsafeMutableRawPointer,
                      width w: Int, height h: Int, rowBytes rb: Int) {
+        outputRevision &+= 1
         let request = Request(input)
         latest = request
         // Off the main thread needs a reader of its own for a clip.

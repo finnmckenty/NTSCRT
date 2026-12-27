@@ -178,8 +178,18 @@ impl Engine {
     }
 
     fn start_howl(&mut self, render: HowlRender, shader: Option<&ShaderSpec>, chain_input: (u32, u32), feedback_size: (u32, u32)) -> Result<()> {
+        self.prepare_device()?;
         if feedback_size.0.max(feedback_size.1) > self.max_side {
             anyhow::bail!("Screen Loop feedback exceeds the graphics device's texture limit");
+        }
+        let history_bytes = 4 * u64::from(feedback_size.0) * u64::from(feedback_size.1) * (render.settings.delay() as u64 + 1);
+        if history_bytes > 1 << 30 {
+            anyhow::bail!("Screen Loop needs {} MB of graphics memory for its history alone. Reduce the delay or Downscale width.", history_bytes >> 20);
+        }
+        self.pending_frame = true;
+        let mut chain = None;
+        if let Some(s) = shader {
+            crate::load_chain_into(&mut chain, &self.device, &self.queue, s, &self.info)?;
         }
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::STORAGE_BINDING
@@ -189,18 +199,17 @@ impl Engine {
         let ring: Vec<wgpu::Texture> = (0..=render.settings.delay()).map(|_| texture(&self.device, feedback_size, usage, "screen loop")).collect();
         // The TV starts dark: nothing has gone round the loop yet.
         let black: Vec<u8> = [0u8, 0, 0, 255].repeat((feedback_size.0 * feedback_size.1) as usize);
-        for t in &ring {
-            self.queue.write_texture(
-                t.as_image_copy(),
-                &black,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(feedback_size.0 * 4), rows_per_image: Some(feedback_size.1) },
-                t.size(),
-            );
+        // Stage one picture, not up to 21 copies of it.
+        self.queue.write_texture(
+            ring[0].as_image_copy(), &black,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(feedback_size.0 * 4), rows_per_image: Some(feedback_size.1) },
+            ring[0].size(),
+        );
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for slot in &ring[1..] {
+            enc.copy_texture_to_texture(ring[0].as_image_copy(), slot.as_image_copy(), slot.size());
         }
-        let mut chain = None;
-        if let Some(s) = shader {
-            crate::load_chain_into(&mut chain, &self.device, &self.queue, s, &self.info)?;
-        }
+        self.submit_and_wait(enc, &[], || ())?;
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("screen loop"),
             source: wgpu::ShaderSource::Wgsl(include_str!("howl.wgsl").into()),
@@ -453,6 +462,7 @@ impl Engine {
     pub fn howl_frame(&mut self, scene: &Image, seconds: f64, refresh_scene: bool, settings: &Settings,
                       out: (u32, u32), record: bool) -> Result<(Image, Option<Image>)> {
         self.begin_with_size(settings, None, Some((scene.width, scene.height)))?;
+        self.prepare_shader(settings)?;
         let (mut enc, shot) = self.shot(scene, seconds, refresh_scene, settings)?;
         let signal = self.signal(&mut enc, shot, settings)?;
         let (mut enc, tex) = self.encode_output(enc, settings, out, &signal)?;
@@ -487,6 +497,7 @@ impl Engine {
     pub fn howl_replay(&mut self, signal: &Image, s: &Settings, out: (u32, u32),
                        write: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
         self.begin_with_size(s, Some((signal.width, signal.height)), None)?;
+        self.prepare_shader(s)?;
         let input = self.upload(signal);
         let enc = self.device.create_command_encoder(&Default::default());
         let (enc, tex) = self.encode_output(enc, s, out, &input)?;
@@ -602,7 +613,13 @@ impl Engine {
                 let time = (k as f64 - frames as f64) / fps.max(1.0);
                 let (mut enc, shot) = self.shot(scene, time, k == 0, &s)?;
                 self.signal(&mut enc, shot, &s)?;
-                self.queue.submit([enc.finish()]);
+                // With no CPU readback, warm-up could enqueue hundreds of
+                // frames ahead of a slow driver and never check for loss.
+                if (k + 1) % 3 == 0 || k + 1 == frames {
+                    self.submit_and_wait(enc, &[], || ())?;
+                } else {
+                    self.queue.submit([enc.finish()]);
+                }
                 self.howl_advance();
             }
             Ok(())

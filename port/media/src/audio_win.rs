@@ -17,7 +17,7 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 use crate::audio::{downmix, Line, Pcm, Shared, Step, LONGEST};
 
@@ -47,7 +47,7 @@ pub(crate) fn start(path: PathBuf, shared: Arc<Shared>) {
 /// once its format is known.
 fn decode(path: &std::path::Path, shared: &Arc<Shared>) -> anyhow::Result<()> {
     use anyhow::Context;
-    crate::mf::startup()?;
+    let _apartment = crate::mf::startup()?;
     unsafe {
         let (reader, pcm_type, duration) = crate::mf_writer::pcm_reader(path)?.context("no sound track")?;
         let rate = pcm_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
@@ -193,9 +193,7 @@ unsafe fn turn(dev: &Device, line: &mut Line, pcm: &Pcm, shared: &Shared) -> win
 /// AUDCLNT_E_DEVICE_INVALIDATED and the like) the clip plays silent, and
 /// the default device is tried again every second.
 fn output(pcm: &Pcm, shared: &Shared) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let Ok(_apartment) = crate::mf::Apartment::enter() else { return };
     let mut line = Line::new(pcm.rate);
     let mut device: Option<Device> = None;
     let mut retry_at = 0.0;

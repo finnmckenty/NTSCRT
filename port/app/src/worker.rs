@@ -56,7 +56,7 @@ pub enum Event {
     /// wants the picture and the last request sent again. `fatal`: it has
     /// stopped for good.
     Failed { message: String, fatal: bool },
-    Opened(Result<VideoInfo, String>),
+    Opened(Result<(VideoInfo, Option<Arc<crate::frame_cache::ExportFrames>>), String>),
     /// `frame`: while a clip plays, the clip frame this picture is.
     Rendered { seq: u64, result: Result<Image, String>, millis: u128, source: Option<Image>, frame: Option<usize> },
     /// Frames of the clip baked under the current settings.
@@ -136,6 +136,7 @@ pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Contex
             *a = None;
         }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&requests, &send, &adapter)));
+        let lost = matches!(outcome, Ok(Outcome::Restart(_)));
         let message = match outcome {
             Ok(Outcome::Done) => return,
             Ok(Outcome::Restart(why)) => {
@@ -151,8 +152,10 @@ pub fn run(requests: Receiver<Request>, events: Sender<Event>, ctx: egui::Contex
         let already_avoided = key.is_some() && failures.iter().filter(|(_, k)| *k == key).count() >= ADAPTER_FAILURES;
         failures.push((now, key.clone()));
         if let Some(a) = &on {
-            if failures.iter().filter(|(_, k)| *k == key).count() >= ADAPTER_FAILURES {
-                crate::crash::log(&format!("{} ({:?}) keeps failing: another graphics adapter is used from here on, if one works", a.name, a.backend));
+            // A confirmed loss (including a hang) is sufficient evidence.
+            // Keep the two-strike policy for an unrelated thread panic.
+            if lost || failures.iter().filter(|(_, k)| *k == key).count() >= ADAPTER_FAILURES {
+                crate::crash::log(&format!("{} ({:?}) failed: another graphics adapter is used from here on, if one works", a.name, a.backend));
                 ntscrt_engine::avoid_adapter(a);
             }
         }
@@ -206,7 +209,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
     } else {
         adapter
     };
-    crate::crash::note("gpu", format!("{} ({:?}, {:?}, driver {} {})", a.name, a.backend, a.device_type, a.driver, a.driver_info));
+    crate::crash::note("gpu", format!("{} ({:?}, {:?}, {:04x}:{:04x}, driver {} {})", a.name, a.backend, a.device_type, a.vendor, a.device, a.driver, a.driver_info));
     send(Event::Adapter(adapter));
     // NTSCRT_TEST_PANIC=worker: fail on the first render, as a graphics
     // driver might (for checking that the window says so and carries on).
@@ -248,6 +251,9 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
     let mut pending_first: Option<Request> = None;
     // While a clip plays: its frames' CPU stages, made ahead on a thread.
     let mut producer: Option<Producer> = None;
+    // Complete Digital clip playing wholly from bakes. The codec cannot
+    // continue from a point before that interval on the next miss.
+    let mut cached_digital: Option<u64> = None;
     let mut last_request = Instant::now();
     // The last render asked for, to render again when a background re-run
     // lands: (seq, settings, plan, full, frame, crop, want_source, playing).
@@ -276,7 +282,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         }
         // Baking ahead waits until the requests settle: a frame of it holds
         // up the next request, so mid-drag it would halve the preview's rate.
-        let settle = FILL_AFTER.saturating_sub(last_request.elapsed());
+        let settle = if crate::export::active() { FILL_AFTER } else { FILL_AFTER.saturating_sub(last_request.elapsed()) };
         let first = if let Some(r) = pending_first.take() {
             r
         } else if fill.is_some() && !settle.is_zero() {
@@ -307,6 +313,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                         continue;
                     }
                     let n = f.next % total;
+                    crate::crash::note("preview work", format!("baking frame {n}"));
                     let mut s = f.settings.clone();
                     s.frame = n + 1;
                     if let Some(d) = s.digital.as_mut() {
@@ -333,7 +340,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     f.looked += 1;
                     // Out of room, or the clip won't decode there: stop.
                     let stored = match baked {
-                        Ok(img) => cache.insert(n, stamp, img),
+                        Ok(img) => cache.insert_bake(n, stamp, img, crop, &s, &engine),
                         Err(e) => {
                             let e = format!("{e:#}");
                             if logged_error.as_ref() != Some(&e) {
@@ -375,6 +382,10 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
             match r {
                 Request::Still(img) => {
                     producer = None;
+                    engine.forget_source();
+                    picture = None;
+                    last_render = None;
+                    render = None;
                     media = Some(Media::Still(img));
                     (clip_path, clip, clip_crop) = (None, None, None);
                     (picture_key, sent_key) = (None, None);
@@ -397,12 +408,16 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 }
                 Request::Video(path) => match Prefetch::open(&path) {
                     Ok(reader) => {
-                        send(Event::Opened(Ok(reader.info())));
+                        send(Event::Opened(Ok((reader.info(), cache.open(path.clone(), &engine)))));
                         producer = None;
+                        engine.forget_source();
+                        picture = None;
+                        last_render = None;
+                        render = None;
+                        fill = None;
                         media = Some(Media::Video(Arc::new(reader)));
                         (clip_path, clip, clip_crop) = (Some(path.clone()), None, None);
                         clip_id += 1;
-                        cache.clear();
                         (picture_key, sent_key) = (None, None);
                     }
                     Err(e) => send(Event::Opened(Err(format!("{e:#}")))),
@@ -426,6 +441,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         }
         last_request = Instant::now();
         let t = Instant::now();
+        crate::crash::note("preview work", format!("frame {frame}, render {} × {}, display {} × {}, playing {playing}", plan.render_width, plan.render_height, plan.display_width, plan.display_height));
         let mut shown_frame = frame;
         let result = (|| -> anyhow::Result<Image> {
             let decode_start = Instant::now();
@@ -434,9 +450,30 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
             let is_video = matches!(media, Some(Media::Video(_)));
             let frame = if is_video { frame } else { 0 };
             let stamp = crate::frame_cache::stamp(clip_id, crop, &settings);
+            let complete = match &media {
+                Some(Media::Video(reader)) if playing && settings.digital.is_some() => {
+                    let total = reader.info().total_frames;
+                    frame < total && cache.complete(stamp, total)
+                }
+                _ => false,
+            };
+            if cached_digital != complete.then_some(stamp) {
+                // Discard any queued frames and the old codec. A future
+                // miss starts fresh and replays the original clip history.
+                producer = None;
+                engine.take_digital();
+                cached_digital = complete.then_some(stamp);
+                if profile {
+                    eprintln!("profile producer: complete Digital cache {complete}");
+                }
+            }
             // Baked already: no decoding, no CPU stages. (Compare needs the
             // picture itself, so it decodes.)
             if let (true, false, Some(baked)) = (is_video, want_source, cache.get(frame, stamp)) {
+                if complete {
+                    // Compare may just have turned off.
+                    producer = None;
+                }
                 let out = engine.render_preview_baked(&settings, plan, full, &baked);
                 if profile {
                     eprintln!("profile frame {frame}: cached, total {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
@@ -452,7 +489,8 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                         engine.put_digital(p.finish());
                     }
                     let digital = engine.take_digital();
-                    producer = Some(Producer::start(reader.clone(), clip_path.clone(), settings.clone(), crop, stamp, frame, cache.frames(stamp), want_source, digital));
+                    let template = crate::producer::playback_settings(&settings, complete);
+                    producer = Some(Producer::start(reader.clone(), clip_path.clone(), template, crop, stamp, frame, cache.frames(stamp), want_source, digital));
                 }
                 let made = producer.as_ref().expect("started").take(frame)?;
                 let got = made.frame;
@@ -468,15 +506,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 picture_fit = fit_source;
                 let out = match (made.processed, cache.get(got, stamp)) {
                     (Some(processed), _) => {
-                        let up = Instant::now();
-                        engine.set_prepared(made.clean, &processed, &settings);
-                        let up = up.elapsed().as_secs_f64() * 1000.0;
+                        engine.set_prepared(made.clean, processed, &settings);
                         let gpu = Instant::now();
                         let (baked, out) = engine.bake_and_preview(&settings, plan, full, None)?;
                         if profile {
-                            eprintln!("profile frame {got}: upload {up:.1} ms, GPU + read back {:.1} ms", gpu.elapsed().as_secs_f64() * 1000.0);
+                            let up = engine.last_prepare_ms;
+                            eprintln!("profile frame {got}: upload {up:.1} ms, GPU + read back {:.1} ms", gpu.elapsed().as_secs_f64() * 1000.0 - up);
                         }
-                        cache.insert(got, stamp, baked);
+                        cache.insert_bake(got, stamp, baked, crop, &settings, &engine);
                         out
                     }
                     (None, Some(baked)) => {
@@ -489,7 +526,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                         let mut none = None;
                         let visitor = if settings.digital.is_some() { &mut clip } else { &mut none };
                         let (baked, out) = crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, full, v))?;
-                        cache.insert(got, stamp, baked);
+                        cache.insert_bake(got, stamp, baked, crop, &settings, &engine);
                         out
                     }
                 };
@@ -503,7 +540,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 return Ok(out);
             }
             // A fitted original won't do once paused (it may be zoomed into).
-            if picture_key != Some((frame, crop)) || want_source && (picture_fit || picture.is_none()) {
+            if picture_key != Some((frame, crop)) {
                 let pic = match media.as_mut() {
                     Some(Media::Still(img)) => img.clone(),
                     Some(Media::Video(reader)) => reader.frame(frame)?.as_ref().clone(),
@@ -518,6 +555,10 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 picture = want_source.then(|| pic.clone());
                 engine.set_source(pic);
                 picture_key = Some((frame, crop));
+                picture_fit = false;
+            } else if want_source && (picture_fit || picture.is_none()) {
+                // Turning Compare on doesn't change the image or its bake.
+                picture = engine.source_image().cloned();
                 picture_fit = false;
             }
             if settings.digital.is_some() && clip_path.is_some() && clip_crop != Some(crop) {
@@ -543,7 +584,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 // Bake it for next time (not a stand-in for it).
                 crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, full, v)).map(|(baked, out)| {
                     if !engine.last_interim() {
-                        cache.insert(frame, stamp, baked);
+                        cache.insert_bake(frame, stamp, baked, crop, &settings, &engine);
                     }
                     out
                 })
@@ -565,7 +606,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         fill = match (&media, playing) {
             // Baking ahead carries the stream on from the frame shown, which
             // must be the exact one first.
-            (Some(Media::Video(_)), false) if engine.last_interim() => None,
+            (Some(Media::Video(_)), false) if result.is_err() || engine.last_interim() => None,
             (Some(Media::Video(_)), false) => Some(Fill { settings: settings.clone(), crop, next: shown_frame + 1, looked: 0 }),
             _ => None,
         };

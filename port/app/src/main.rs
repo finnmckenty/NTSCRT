@@ -233,6 +233,7 @@ struct App {
     screen_loop: screen_loop::ScreenLoop,
     /// Frames of the clip baked under the current settings (the frame cache).
     cached_frames: usize,
+    preview_frames: Option<Arc<frame_cache::ExportFrames>>,
     autoplay_at: Option<Instant>,
     /// NTSCRT_SCREEN_LOOP=1 (or a render hook): open it once a picture is up.
     auto_screen_loop: bool,
@@ -415,6 +416,7 @@ impl App {
             auto_export: std::env::var_os("NTSCRT_EXPORT").map(PathBuf::from),
             screen_loop: screen_loop::ScreenLoop::new(std::env::var_os("NTSCRT_SCREEN_LOOP_RENDER").map(PathBuf::from)),
             cached_frames: 0,
+            preview_frames: None,
             autoplay_at: None,
             auto_screen_loop: std::env::var("NTSCRT_SCREEN_LOOP").as_deref() == Ok("1") || std::env::var_os("NTSCRT_SCREEN_LOOP_RENDER").is_some(),
             updates: update::Updates::new(ctx, scripted),
@@ -517,6 +519,7 @@ impl App {
         self.source_pixels = None;
         self.source_path = Some(path.to_path_buf());
         self.opened += 1;
+        self.preview_frames = None;
         self.still = None;
         self.audio = None;
         self.resume_frame = None;
@@ -575,6 +578,7 @@ impl App {
         self.sent = None;
         self.error = None;
         self.cached_frames = 0;
+        self.preview_frames = None;
         self.close_screen_loop();
         // The render thread lets go of it too (the clip, its decoded
         // frames, its cache).
@@ -788,7 +792,9 @@ impl App {
             if self.glitch_values.vcr() { on.push("vcr".into()) }
             if self.glitch_enabled { on.push("glitch".into()) }
             if self.crt { on.push(format!("crt {}", CRT_SHADERS[self.shader].0)) }
-            crash::note("stages", on.join(", "));
+            if crash::note_changed("stages", &on.join(", ")) && self.adapter != "starting…" {
+                crash::graphics_checkpoint("stages changed");
+            }
         }
     }
 
@@ -1133,10 +1139,15 @@ impl App {
             });
         });
         // Turning the stage on (here, from a preset or a look) opens it.
-        if self.digital_enabled && !self.digital_was_enabled {
-            self.open.digital = true;
+        if self.digital_enabled != self.digital_was_enabled {
+            self.digital_was_enabled = self.digital_enabled;
+            if self.digital_enabled {
+                self.open.digital = true;
+            }
+            // Record the toggle before the first preview, even if the
+            // device fails before the next two-second snapshot (#41).
+            self.remember_now();
         }
-        self.digital_was_enabled = self.digital_enabled;
         if self.open.digital {
             // The Bitrate limit in real terms, for the picture on screen.
             let bitrate = self.picture_size().and_then(|p| self.digital_frame(p)).and_then(|d| d.settings.bitrate_label(d.capture.0, d.capture.1, d.source_fps));
@@ -1536,6 +1547,7 @@ impl App {
             frame_limit: None,
             sink: None,
             replay: None,
+            preview: self.preview_frames.clone(),
         })
     }
 
@@ -1721,8 +1733,9 @@ impl App {
             ctx.request_repaint_after(interval);
         }
 
-        // Playback: the frame the clock says, dropping what rendering can't keep up with.
-        if let (Some((since, from)), Some(v)) = (self.playing, self.video) {
+        // Hold the test snapshot's frame once due. On a slow GPU, asking
+        // for another on every reply can keep two requests outstanding forever.
+        if let (Some((since, from)), Some(v), false) = (self.playing, self.video, self.snapshot_due()) {
             let f = from + (since.elapsed().as_secs_f64() * v.fps) as usize;
             self.video_frame = f % v.total_frames.max(1);
             self.sync_playhead_to_frame();
@@ -1876,6 +1889,29 @@ impl App {
     }
 }
 
+/// egui-wgpu replaces the GPU texture on every full set(), even when the
+/// dimensions didn't change. An update at the origin reuses that allocation.
+fn update_picture(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, image: egui::ColorImage, options: egui::TextureOptions) {
+    match slot {
+        Some(t) if t.size() == image.size => t.set_partial([0, 0], image, options),
+        Some(t) => t.set(image, options),
+        None => *slot = Some(ctx.load_texture(name, image, options)),
+    }
+}
+
+#[test]
+fn playback_updates_in_place_and_resizes_only_when_needed() {
+    let ctx = egui::Context::default();
+    let mut slot = None;
+    for (width, pos) in [(40, None), (40, Some([0, 0])), (64, None), (64, Some([0, 0]))] {
+        let image = egui::ColorImage::filled([width, 32], egui::Color32::BLACK);
+        update_picture(&ctx, &mut slot, "preview", image, egui::TextureOptions::NEAREST);
+        let id = slot.as_ref().unwrap().id();
+        let delta = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta.set[&id][0].pos, pos);
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1885,7 +1921,7 @@ impl eframe::App for App {
         // adapter it is on): this start has worked. A watched one says so,
         // and a start that had to fall back says what it fell back to.
         if startup::starting() && self.adapter != "starting…" {
-            if let Some(notice) = startup::up() {
+            if let Some(notice) = startup::up(self.no_device.is_none()) {
                 self.notice = Some(notice);
             }
         }
@@ -1903,7 +1939,10 @@ impl eframe::App for App {
         // "window-lost-once": not in a run that is itself a restart.
         if self.shown_seq != 0 && !self.test_lost {
             let hook = std::env::var("NTSCRT_TEST_PANIC").unwrap_or_default();
-            if hook == "window-lost" || hook == "window-lost-once" && std::env::var_os("NTSCRT_RECOVERY").is_none() {
+            if hook == "window-lost"
+                || hook == "window-lost-once" && std::env::var_os("NTSCRT_RECOVERY").is_none()
+                || hook == "window-lost-until-switch" && recover::failed_backends().is_empty()
+            {
                 self.test_lost = true;
                 // (Nothing is done for the snapshot here: what a restart
                 // opens must be what the app itself kept. This hook used to
@@ -1913,6 +1952,18 @@ impl eframe::App for App {
                     state.device.destroy();
                 }
             }
+        }
+        // Deliver a loss before egui starts allocating staging buffers.
+        if let Some(state) = _frame.wgpu_render_state() {
+            let _ = state.device.poll(eframe::wgpu::PollType::Poll);
+        }
+        // Some drivers stop presenting after the device-lost callback
+        // without ever triggering egui's staging-buffer panic.
+        if recover::window_lost().is_some() {
+            if !startup::starting() && !recover::relaunch() {
+                crash::alert(&format!("The window's graphics device was lost. Try another setting in Help > Graphics…\n\nDetails in {}", crash::log_path().display()));
+            }
+            std::process::exit(1);
         }
         self.remember();
         if let Some(p) = &mut self.profile {
@@ -1933,6 +1984,7 @@ impl eframe::App for App {
             let (seq, result, millis) = match e {
                 Event::Adapter(a) => {
                     self.adapter = a;
+                    crash::graphics_checkpoint("preview device ready");
                     continue;
                 }
                 Event::NoDevice(found) => {
@@ -1967,8 +2019,10 @@ impl eframe::App for App {
                     self.cached_frames = n;
                     continue;
                 }
-                Event::Opened(Ok(info)) => {
+                Event::Opened(Ok((info, frames))) => {
+                    self.preview_frames = frames;
                     crash::note("picture", format!("a video, {} × {}, {} frames at {:.2} fps", info.width, info.height, info.total_frames, info.fps));
+                    crash::graphics_checkpoint("video opened");
                     self.video = Some(info);
                     self.original_size = Some((info.width, info.height));
                     if let Some(src) = &mut self.source {
@@ -2033,10 +2087,7 @@ impl eframe::App for App {
                         } else {
                             egui::ColorImage::from_rgba_unmultiplied(size, &src.rgba)
                         };
-                        match &mut self.source_texture {
-                            Some(t) => t.set(color, egui::TextureOptions::LINEAR),
-                            None => self.source_texture = Some(ctx.load_texture("original", color, egui::TextureOptions::LINEAR)),
-                        }
+                        update_picture(&ctx, &mut self.source_texture, "original", color, egui::TextureOptions::LINEAR);
                         self.source_pixels = Some(src);
                     }
                     (seq, result, millis)
@@ -2047,13 +2098,11 @@ impl eframe::App for App {
                 Ok(img) => {
                     let upload = Instant::now();
                     let color = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
-                    match &mut self.texture {
-                        Some(t) => t.set(color, egui::TextureOptions::NEAREST),
-                        None => self.texture = Some(ctx.load_texture("preview", color, egui::TextureOptions::NEAREST)),
-                    }
+                    update_picture(&ctx, &mut self.texture, "preview", color, egui::TextureOptions::NEAREST);
                     if let Some(p) = &mut self.profile {
                         p.shown(r.millis as f64, upload.elapsed().as_secs_f64() * 1000.0, self.sent_at.elapsed().as_secs_f64() * 1000.0);
                     }
+                    self.graphics.preview_worked();
                     self.shown_seq = r.seq;
                     self.status = format!("{} × {}, rendered in {} ms", img.width, img.height, r.millis);
                     self.error = None;
@@ -2282,7 +2331,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // The one graphics system this run is held to, if it is: graphics.txt
     // beside the crash log (Help > Graphics…; or written by the app after a
-    // start that failed or a device lost twice running), or the word of the
+    // start that failed or a device loss), or the word of the
     // watcher that started this process (startup.rs).
     let mode = startup::mode();
     ntscrt_engine::only_backend(mode.and_then(ntscrt_engine::backend_named));
@@ -2334,19 +2383,21 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    // Automatic: the window's adapter is egui's own choice among all of
-    // Windows' graphics systems, as it always was. Held to one (Help >
-    // Graphics…, or a start that failed: startup.rs): only that one is
-    // loaded. (WGPU_BACKEND, egui's own variable, still has the last word.)
-    if let (Some(mode), None) = (mode, std::env::var_os("WGPU_BACKEND")) {
-        use eframe::egui_wgpu::{WgpuSetup, WgpuSetupCreateNew};
-        let mut setup = WgpuSetupCreateNew::without_display_handle();
-        setup.instance_descriptor.backends = match mode {
-            "dx12" => eframe::wgpu::Backends::DX12,
-            "vulkan" => eframe::wgpu::Backends::VULKAN,
-            _ => eframe::wgpu::Backends::GL,
-        };
-        options.wgpu_options.wgpu_setup = WgpuSetup::CreateNew(setup);
+    // Explicit choices load only that backend. In Automatic the window
+    // and engine both prefer DirectX 12 on Intel UHD (issue #41).
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            if let Some(mode) = mode {
+                setup.instance_descriptor.backends = match mode {
+                    "dx12" => eframe::wgpu::Backends::DX12,
+                    "vulkan" => eframe::wgpu::Backends::VULKAN,
+                    _ => eframe::wgpu::Backends::GL,
+                };
+            } else if cfg!(windows) {
+                let power = setup.power_preference;
+                setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| recover::window_adapter(adapters, surface, power)));
+            }
+        }
     }
     startup::test_abort("window");
     let result = eframe::run_native("NTSCRT", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));

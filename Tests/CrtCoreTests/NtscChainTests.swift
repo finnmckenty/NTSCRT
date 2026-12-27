@@ -47,6 +47,92 @@ final class NtscChainTests: XCTestCase {
         return px
     }
 
+    private func still() throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 128, height: 96,
+                                                         mipmapped: false)
+        d.storageMode = context.device.hasUnifiedMemory ? .shared : .managed
+        d.usage = .shaderRead
+        let image = try XCTUnwrap(context.device.makeTexture(descriptor: d))
+        let bytes = (0..<(128 * 96 * 4)).map { UInt8(truncatingIfNeeded: $0 * 17) }
+        image.replace(region: MTLRegionMake2D(0, 0, 128, 96), mipmapLevel: 0,
+                      withBytes: bytes, bytesPerRow: 128 * 4)
+        return image
+    }
+
+    func testPausedStillMatchesFreshRenderAndInvalidates() throws {
+        let cache = PausedStillInput(), image = try still()
+        var spec: DownscaleSpec? = .init(width: 64, height: 48, method: .area)
+        var seed = 1, version = 0, generation = 0
+        func render() throws -> MTLTexture {
+            try cache.prepare(pipeline: pipeline, source: image, downscale: spec, ntsc: stage,
+                              frameCount: seed, sourceVersion: version, generation: generation)
+        }
+        let reference = try pipeline.prepareChainInput(source: image, downscale: spec, ntsc: stage, frameCount: seed)
+        let expected = pixels(reference)
+        var result = try render()
+        XCTAssertEqual(pixels(result), expected)
+        // A separate render can overwrite the pipeline scratch.
+        _ = try pipeline.prepareChainInput(source: image, downscale: spec, ntsc: nil, frameCount: seed)
+        XCTAssertTrue(try render() === result)
+        XCTAssertEqual(pixels(result), expected)
+        func expectMiss() throws {
+            let next = try render()
+            XCTAssertFalse(next === result)
+            result = next
+            XCTAssertTrue(try render() === result)
+        }
+        seed += 1
+        try expectMiss()
+        XCTAssertFalse(pixels(result) == expected)
+        generation += 1
+        try expectMiss()
+        version += 1
+        try expectMiss()
+        spec?.method = .nearest
+        try expectMiss()
+        try stage.setSettingsJSON(XCTUnwrap(stage.settingsJSON()))
+        try expectMiss()
+        cache.clear()
+        try expectMiss()
+        spec = nil
+        let full = try render()
+        let fullBytes = pixels(full)
+        _ = try pipeline.prepareChainInput(source: image, downscale: nil, ntsc: stage, frameCount: seed + 1)
+        XCTAssertEqual(pixels(try render()), fullBytes)
+    }
+
+    func testPausedStillWaitsForDigitalAndTracksEffectiveSettings() throws {
+        let cache = PausedStillInput(), image = try still()
+        let digital = DigitalStage()
+        digital.rerunsInBackground = true
+        var input = DigitalFrameInput(frameIndex: 50, captureSize: (64, 48), sourceFPS: 30,
+                                      settings: DigitalSettings(values: ["frame_rate": 30, "keyframe_interval": 2,
+                                                                        "quality": 0.4, "sensor_noise": 0.2]))
+        let spec = DownscaleSpec(width: 64, height: 48, method: .area)
+        func render() throws -> MTLTexture {
+            try cache.prepare(pipeline: pipeline, source: image, downscale: spec, ntsc: stage,
+                              digital: (digital, input), frameCount: 1, sourceVersion: 0, generation: 0)
+        }
+        let ready = expectation(description: "exact codec state")
+        digital.onSettled = { ready.fulfill() }
+        let provisional = try render()
+        XCTAssertNil(digital.settledRevision(for: input))
+        wait(for: [ready], timeout: 30)
+        let exact = try render()
+        XCTAssertFalse(exact === provisional)
+        XCTAssertTrue(try render() === exact)
+        let reference = try pipeline.prepareChainInput(source: image, downscale: spec,
+                                                       ntsc: stage, digital: (DigitalStage(), input), frameCount: 1)
+        XCTAssertEqual(pixels(exact), pixels(reference))
+        digital.rerunsInBackground = false
+        let prior = try render()
+        input.frameIndex += 1
+        let next = try render()
+        XCTAssertFalse(next === prior)
+        input.settings.values["quality"] = 0.5
+        XCTAssertFalse(try render() === next)
+    }
+
     private func makeRamp(at url: URL) async throws {
         let picture: MTLTexture = {
             let w = 640, h = 360

@@ -60,6 +60,50 @@ final class ChainInputCacheTests: XCTestCase {
         XCTAssertEqual(cache.bytes, 256)
     }
 
+    func testPlaybackCopyIsInvisibleUntilSuccessAndFailureReleasesBudget() throws {
+        let cache = ChainInputCache(capacity: 128)
+        let stamp = ChainInputCache.Stamp(generation: 3, downscale: spec)
+        let target = texture(8, 4)
+        let failed = try XCTUnwrap(cache.reserveCopy(frame: 0, texture: target, stamp: stamp, movie: nil))
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertFalse(cache.hasRoom(for: 128))
+        XCTAssertEqual(cache.count(matching: stamp), 0)
+        XCTAssertNil(cache.lookup(frame: 0, stamp: stamp))
+        XCTAssertFalse(cache.isCached(frame: 0, generation: 3))
+        XCTAssertFalse(cache.isComplete(stamp: stamp, frames: 1))
+        XCTAssertTrue(cache.cachedRanges(stamp: stamp).isEmpty)
+
+        cache.discardFailedCopy(frame: 0, ready: failed)
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertEqual(cache.bytes, 0)
+        XCTAssertTrue(cache.hasRoom(for: 128))
+        let retry = try XCTUnwrap(cache.reserveCopy(frame: 0, texture: target, stamp: stamp, movie: nil))
+        retry.store(true)
+        XCTAssertTrue(cache.lookup(frame: 0, stamp: stamp) === target)
+        XCTAssertTrue(cache.isCached(frame: 0, generation: 3))
+        XCTAssertTrue(cache.isComplete(stamp: stamp, frames: 1))
+        XCTAssertEqual(cache.cachedRanges(stamp: stamp), [0..<1])
+    }
+
+    func testLateCompletionsCannotPublishOrDiscardReplacementFrames() throws {
+        let cache = ChainInputCache(capacity: 128)
+        let stamp = ChainInputCache.Stamp(generation: 0, downscale: spec)
+        let old = try XCTUnwrap(cache.reserveCopy(frame: 0, texture: texture(8, 4), stamp: stamp, movie: nil))
+        cache.invalidateAll()
+        // The next clip can have the same generation and frame index.
+        let current = try XCTUnwrap(cache.reserveCopy(frame: 0, texture: texture(8, 4), stamp: stamp, movie: nil))
+        old.store(true)
+        XCTAssertFalse(cache.isCached(frame: 0, generation: 0))
+        XCTAssertNil(cache.lookup(frame: 0, stamp: stamp))
+
+        let replacement = texture(8, 4)
+        XCTAssertTrue(cache.insert(frame: 0, texture: replacement, stamp: stamp))
+        cache.discardFailedCopy(frame: 0, ready: current)
+        XCTAssertEqual(cache.bytes, 128)
+        XCTAssertTrue(cache.isCached(frame: 0, generation: 0))
+        XCTAssertTrue(cache.lookup(frame: 0, stamp: stamp) === replacement)
+    }
+
     func testCachedRangesMergeRunsAndFilterByStamp() {
         let cache = ChainInputCache(capacity: 1 << 20)
         let a = ChainInputCache.Stamp(generation: 0, downscale: spec)

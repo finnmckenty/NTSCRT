@@ -13,6 +13,33 @@ import CoreVideo
 public final class VideoSource {
 
     public let url: URL
+    /// The same URL can be overwritten or replaced while the clip is open.
+    /// A missing or changed identity rules out exporting from a preview.
+    struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changed: Int
+        let changedNS: Int
+        let modified: Int
+        let modifiedNS: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard url.isFileURL, url.withUnsafeFileSystemRepresentation({ path in
+                guard let path else { return false }
+                return fstatat(AT_FDCWD, path, &info, 0) == 0
+            }) else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            changed = info.st_ctimespec.tv_sec
+            changedNS = info.st_ctimespec.tv_nsec
+            modified = info.st_mtimespec.tv_sec
+            modifiedNS = info.st_mtimespec.tv_nsec
+        }
+    }
+    let originalFile: FileIdentity?
     public let asset: AVAsset
     public let videoTrack: AVAssetTrack
     public let durationSeconds: Double
@@ -47,6 +74,7 @@ public final class VideoSource {
 
     public init(url: URL, device: MTLDevice) async throws {
         self.url = url
+        self.originalFile = FileIdentity(url)
         self.device = device
         let asset = AVURLAsset(url: url)
         self.asset = asset

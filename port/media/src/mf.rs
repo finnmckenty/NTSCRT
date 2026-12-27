@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VT_I8;
 
 use crate::{rotate, Frame, VideoInfo};
@@ -28,21 +28,65 @@ pub struct Reader {
     /// start a frame or two in (an edit list Media Foundation doesn't apply
     /// and AVFoundation does), so timestamps count from here.
     start: i64,
+    // Fields drop in declaration order. Release all interfaces first.
+    _apartment: Apartment,
 }
 
-pub(crate) fn startup() -> Result<()> {
-    // COM, once for each thread that opens a clip (it is counted, and a
-    // second call is harmless). Media Foundation, once for the process:
-    // nothing here shuts it down, so a start for every clip opened only
-    // ran its count up.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+/// COM is counted per thread. Even S_FALSE owns one initialization.
+pub(crate) struct Apartment {
+    owned: bool,
+    // A successful call must be balanced on the calling thread.
+    _thread: std::marker::PhantomData<*mut ()>,
+}
+
+impl Apartment {
+    pub(crate) fn enter() -> Result<Self> {
+        let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        // The window may already be STA. Use its apartment without taking
+        // ownership of the host's initialization.
+        let owned = status != windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        if owned {
+            status.ok()?;
+        }
+        Ok(Self { owned, _thread: std::marker::PhantomData })
     }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { CoUninitialize() }
+        }
+    }
+}
+
+pub(crate) fn startup() -> Result<Apartment> {
+    let apartment = Apartment::enter()?;
+    // Media Foundation itself is started once per process.
     static STARTED: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
     match STARTED.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| e.to_string())) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(apartment),
         Err(e) => bail!("Media Foundation didn't start: {e}"),
     }
+}
+
+#[test]
+fn media_balances_nested_com_calls_and_preserves_a_host_apartment() {
+    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    std::thread::spawn(|| {
+        for _ in 0..4 {
+            let _first = Apartment::enter().unwrap();
+            let _nested = Apartment::enter().unwrap();
+        }
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            drop(Apartment::enter().unwrap());
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+        }
+    }).join().unwrap();
 }
 
 fn split(v: u64) -> (u32, u32) {
@@ -51,7 +95,7 @@ fn split(v: u64) -> (u32, u32) {
 
 impl Reader {
     pub fn open(path: &Path) -> Result<Self> {
-        startup()?;
+        let apartment = startup()?;
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 2)?;
@@ -87,7 +131,11 @@ impl Reader {
             let (uw, uh) = if rotation % 180 == 90 { (h, w) } else { (w, h) };
             let fps_rational = if num > 0 && den > 0 { (num, den) } else { (30, 1) };
             let info = VideoInfo { width: uw, height: uh, fps, fps_rational, total_frames: VideoInfo::frames_for(duration, fps), duration, rotation };
-            let mut r = Self { reader, info, stored: (w, h, stride), next: Some(0), last: None, start: 0 };
+            // A failed first read drops r (and its COM guard) before
+            // earlier locals. Release the setup interfaces while the
+            // apartment still belongs to this scope.
+            drop((current, rgb, native, attrs));
+            let mut r = Self { reader, info, stored: (w, h, stride), next: Some(0), last: None, start: 0, _apartment: apartment };
             // Time zero is the first frame's timestamp; keep that frame as 0.
             let (stamp, sample) = r.read()?.context("the clip has no frames")?;
             r.start = stamp;

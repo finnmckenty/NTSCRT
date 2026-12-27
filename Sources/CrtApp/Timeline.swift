@@ -39,6 +39,21 @@ struct Keyframe: Identifiable {
     /// Digital video knobs (DigitalParam ids); empty in keyframes saved
     /// before the stage existed.
     var digitalValues: [String: Double] = [:]
+
+    /// Only these parts of a key can change the raster before the receiver.
+    /// Timing affects both interpolation and the Digital codec's history.
+    func hasSameChainInput(as other: Keyframe) -> Bool {
+        guard t == other.t, easing == other.easing, digitalValues == other.digitalValues,
+              ntscValues.count == other.ntscValues.count else { return false }
+        // NTSC values are JSON scalars. NSDictionary equality alone treats
+        // true and 1 as equal, although only the number can interpolate.
+        return ntscValues.allSatisfy { name, value in
+            guard let a = value as? NSNumber, let b = other.ntscValues[name] as? NSNumber else {
+                return false
+            }
+            return CFGetTypeID(a) == CFGetTypeID(b) && a == b && a.doubleValue.bitPattern == b.doubleValue.bitPattern
+        }
+    }
 }
 
 /// Value-captured interpolation engine, safe to hand to the exporter's

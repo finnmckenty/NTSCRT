@@ -91,6 +91,7 @@ struct PreviewView: NSViewRepresentable {
         //   secondary = the OTHER state (only populated when compare is on)
         private var primaryTarget: MTLTexture?
         private var secondaryTarget: MTLTexture?
+        private let pausedInput = PausedStillInput()
         private var lastTargetWidth: Int = 0
         private var lastTargetHeight: Int = 0
 
@@ -199,7 +200,11 @@ struct PreviewView: NSViewRepresentable {
             state.advanceAnimateClock(running: animating && state.glitchStageActive
                                       && state.videoSource == nil && !state.timelineEnabled)
 
+            let retainStill = state.isImageSource && !animating && !state.timelinePlaying
+                && !state.exportInProgress && state.bakesChainInput && !AppState.frameCacheOff
+            if !retainStill { pausedInput.clear() }
             guard let source = state.sourceTexture else {
+                pausedInput.clear()
                 lastRenderedChainTick = nil
                 clearAndPresent(drawable: drawable, cb: cb); return
             }
@@ -252,7 +257,7 @@ struct PreviewView: NSViewRepresentable {
                     if state.frameCacheHasRoom(forChainInputOf: baked, downscale: spec),
                        let copy = state.pipeline.makeChainInputCopy(
                             source: baked, downscale: spec, commandBuffer: cb) {
-                        state.cacheChainInput(copy, forFrame: state.currentFrameIndex)
+                        state.cacheChainInput(copy, forFrame: state.currentFrameIndex, commandBuffer: cb)
                         chainSource = copy
                         spec = nil
                     } else {
@@ -260,12 +265,18 @@ struct PreviewView: NSViewRepresentable {
                     }
                 } else if state.bakesChainInput {
                     do {
-                        chainSource = try state.pipeline.prepareChainInput(
-                            source: source, downscale: spec,
-                            ntsc: state.ntscEnabled ? state.ntscStage : nil,
-                            digital: state.previewDigitalFrame(width: source.width, height: source.height),
-                            frameCount: state.frameCounter,
-                            sourceVersion: state.sourceVersion)
+                        let ntsc = state.ntscEnabled ? state.ntscStage : nil
+                        let digital = state.previewDigitalFrame(width: source.width, height: source.height)
+                        if retainStill {
+                            chainSource = try pausedInput.prepare(
+                                pipeline: state.pipeline, source: source, downscale: spec,
+                                ntsc: ntsc, digital: digital, frameCount: state.frameCounter,
+                                sourceVersion: state.sourceVersion, generation: state.ntscGeneration)
+                        } else {
+                            chainSource = try state.pipeline.prepareChainInput(
+                                source: source, downscale: spec, ntsc: ntsc, digital: digital,
+                                frameCount: state.frameCounter, sourceVersion: state.sourceVersion)
+                        }
                         spec = nil
                     } catch {
                         // Fall back to the clean path this frame.

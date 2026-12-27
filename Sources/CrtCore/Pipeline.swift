@@ -146,6 +146,7 @@ public final class Pipeline {
         let scratch = try downscaled(processed, spec: spec, into: cb)
         cb.commit()
         cb.waitUntilCompleted()
+        guard cb.status == .completed else { throw NtscStage.Error.commandBuffer }
         return scratch
     }
 
@@ -166,8 +167,8 @@ public final class Pipeline {
         d.storageMode = .private
         guard let tex = context.device.makeTexture(descriptor: d) else { return nil }
         if let spec {
-            context.downscaler.encode(into: cb, source: source,
-                                      destination: tex, method: spec.method)
+            guard context.downscaler.encode(into: cb, source: source,
+                                            destination: tex, method: spec.method) else { return nil }
         } else {
             guard let blit = cb.makeBlitCommandEncoder() else { return nil }
             blit.copy(from: source, to: tex)
@@ -179,7 +180,8 @@ public final class Pipeline {
     /// Valid until the next downscale on this pipeline.
     func downscaled(_ source: MTLTexture, spec: DownscaleSpec, into cb: MTLCommandBuffer) throws -> MTLTexture {
         let scratch = try obtainDownscaleTexture(for: spec, sourceFormat: source.pixelFormat)
-        context.downscaler.encode(into: cb, source: source, destination: scratch, method: spec.method)
+        guard context.downscaler.encode(into: cb, source: source, destination: scratch, method: spec.method)
+        else { throw Error.downscaleTexture(width: spec.width, height: spec.height) }
         return scratch
     }
 

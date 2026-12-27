@@ -41,6 +41,9 @@ public final class Mp4Exporter {
         /// An empty cache records a draft. Pass a completed cache only
         /// after verifying the source, look, timing and camera still match.
         public var loopCache: HowlaroundMovieCache?
+        /// Already rendered NTSC inputs, before the receiver or CRT. Only
+        /// ordinary, unkeyed clips can use these, and only on exact hits.
+        public var playbackCache: ChainInputCache.Snapshot?
 
         fileprivate func replay(for frames: Int) -> HowlaroundMovieCache? {
             guard let howlaround, howlaround.frameLimit == nil, loopCount == 1,
@@ -188,6 +191,9 @@ public final class Mp4Exporter {
         let digital = settings.howlaround == nil ? settings.digital : nil
         let digitalStage = digital.map { _ in DigitalStage() }
         let clipFrames = digital.map { _ in DigitalClipFrames(source: source, crop: settings.crop) }
+        let cachedInputs = settings.howlaround == nil && settings.digital == nil &&
+            frameParams == nil && ntscStage != nil && !source.needsPreferredTransform &&
+            NtscStage.cpuStorageMode(for: context.device) == .shared ? settings.playbackCache : nil
 
         // Remove any existing file at the output path.
         try? FileManager.default.removeItem(at: settings.outputURL)
@@ -322,6 +328,7 @@ public final class Mp4Exporter {
                         return
                     }
                     var frameIndex = 0
+                    var reused = 0
                     var pass = 0
                     var reader = try source.makeSequentialReader(crop: settings.crop)
                     var passFrame = 0
@@ -380,8 +387,17 @@ public final class Mp4Exporter {
                         }
                         let pts = pass == 0 ? frame.presentationTime : CMTimeAdd(
                             frame.presentationTime, CMTimeMultiply(clipDuration, multiplier: Int32(pass)))
-                        try movie.render(scene: scene, frame: frame, ntsc: howl == nil ? ntscStage : nil, digital: digitalFrame,
-                                         seed: passFrame + 1, downscale: settings.downscale,
+                        // The reader still determines timing and end of pass.
+                        // The cache replaces only NTSC + downscale, so looped
+                        // frames still advance the receiver and CRT as usual.
+                        let cached = ntscSettingsJSON.flatMap { json in
+                            cachedInputs?.lookup(source: source, crop: settings.crop, downscale: settings.downscale,
+                                                 json: json, frame: frame, index: passFrame)
+                        }
+                        if cached != nil { reused += 1 }
+                        try movie.render(scene: cached ?? scene, frame: frame,
+                                         ntsc: howl == nil && cached == nil ? ntscStage : nil, digital: digitalFrame,
+                                         seed: passFrame + 1, downscale: cached == nil ? settings.downscale : nil,
                                          chain: chain, shader: perFrame?.shader, bypass: bypass,
                                          supersample: supersample, glitch: glitchFrame, howl: howl,
                                          frameCount: frameIndex + 1, time: pts,
@@ -390,6 +406,9 @@ public final class Mp4Exporter {
                         passFrame += 1
                     }
                     try movie.drain()
+                    if PlaybackPipeline.perfLog, cachedInputs != nil {
+                        fputs("[export] reused \(reused)/\(frameIndex) playback inputs\n", stderr)
+                    }
                     if let cache = settings.loopCache, cache.recording, frameIndex == totalFrames,
                        reader.reader.status == .completed || (reader.nextFrame() == nil && reader.reader.status == .completed) {
                         // A nominal frame count alone cannot prove we saw EOF.

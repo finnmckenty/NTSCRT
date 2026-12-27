@@ -290,7 +290,17 @@ type PreparedKey = (u64, Option<NtscSettings>, usize, Option<DigitalFrame>);
 
 struct Prepared {
     key: PreparedKey,
-    texture: wgpu::Texture,
+    frame: PreparedFrame,
+    // One exact still preview, before Glitch. The source, Digital and
+    // NTSC inputs share the lifetime of this entry (including the seed).
+    downscaled: Option<(DownscaleSpec, wgpu::Texture)>,
+}
+
+enum PreparedFrame {
+    // A producer can get ahead of validation. Keep its pixels on the CPU
+    // until the render actually needs them (see prepare).
+    Pixels(Image),
+    Uploaded(wgpu::Texture),
 }
 
 /// What a source's CPU stages depend on. Without NTSC the frame doesn't
@@ -422,13 +432,13 @@ fn brief_error(message: &str) -> String {
 }
 
 /// Adapters not to use while another will do: ones whose device has been
-/// lost more than once in this run (see `avoid_adapter`).
+/// lost in this run (see `avoid_adapter`).
 static AVOIDED: std::sync::Mutex<Vec<(String, wgpu::Backend)>> = std::sync::Mutex::new(Vec::new());
 /// The one graphics system to use (see `only_backend`).
 static ONLY: std::sync::Mutex<Option<wgpu::Backend>> = std::sync::Mutex::new(None);
 
 /// From now on, engines are made on another adapter where there is one that
-/// works: this one keeps losing its device. (The same graphics card through
+/// works: this one lost its device. (The same graphics card through
 /// another of Windows' graphics interfaces counts as another.)
 pub fn avoid_adapter(info: &wgpu::AdapterInfo) {
     if let Ok(mut avoided) = AVOIDED.lock() {
@@ -511,6 +521,12 @@ pub struct Engine {
     source: Option<(u64, Image)>,
     next_source: u64,
     prepared: Option<Prepared>,
+    // One frame in flight. Refill the source and readbacks after the last
+    // submission has completed, including while baking a paused clip.
+    upload_texture: Option<wgpu::Texture>,
+    readbacks: Vec<wgpu::Buffer>,
+    /// Encoding started but may have returned an error before submission.
+    pending_frame: bool,
     movie_buffer: Option<wgpu::Buffer>,
     /// Milliseconds the last render spent ahead of the GPU (Digital video,
     /// NTSC, upload), for profiling.
@@ -561,6 +577,32 @@ fn texture(device: &wgpu::Device, (w, h): (u32, u32), usage: wgpu::TextureUsages
         usage,
         view_formats: &[],
     })
+}
+
+/// Only compare two paths to the same integrated GPU. The window and the
+/// effects use different versions of wgpu, so share just these fields.
+pub struct IntegratedGpuInfo<'a> {
+    pub name: &'a str,
+    pub vendor: u32,
+    pub device: u32,
+    pub backend: Backend,
+}
+
+/// Issue #41: Intel UHD lost both Vulkan devices repeatedly during preview.
+/// Try hardware DirectX 12 first on that chip. Keep the normal fallback
+/// order, including Vulkan if DirectX fails the engine's self-test. Callers
+/// exclude unsuitable adapters and ones already set aside after a failure.
+pub fn prefer_uhd_dx12<'a>(order: &mut [usize], gpu: impl Fn(usize) -> Option<IntegratedGpuInfo<'a>>) {
+    for pos in 0..order.len() {
+        let Some(vk) = gpu(order[pos]) else { continue };
+        if vk.backend != Backend::Vulkan || vk.vendor != 0x8086 || !vk.name.to_ascii_uppercase().contains("UHD") {
+            continue;
+        }
+        let same_chip = |&i: &usize| gpu(i).is_some_and(|dx| dx.backend == Backend::Dx12 && dx.vendor == vk.vendor && dx.device == vk.device);
+        if let Some(offset) = order[pos + 1..].iter().position(same_chip) {
+            order.swap(pos, pos + 1 + offset);
+        }
+    }
 }
 
 /// What the engine needs to know of a graphics adapter to choose one.
@@ -674,7 +716,15 @@ impl Engine {
             .filter_map(|(info, t)| t.unusable().map(|why| format!("{} ({:?}): {why}", info.name, info.backend)))
             .collect();
         let mut adapters: Vec<Option<wgpu::Adapter>> = adapters.into_iter().map(Some).collect();
-        for i in adapter_order(&traits, &kinds, only, &avoided) {
+        let mut order = adapter_order(&traits, &kinds, only, &avoided);
+        if only.is_none() {
+            prefer_uhd_dx12(&mut order, |i| {
+                let a = &infos[i];
+                (a.device_type == wgpu::DeviceType::IntegratedGpu && !avoided.contains(&i))
+                    .then_some(IntegratedGpuInfo { name: &a.name, vendor: a.vendor, device: a.device, backend: a.backend })
+            });
+        }
+        for i in order {
             // Held to one graphics system: its adapters, and the CPU's.
             if only.is_some_and(|b| kinds[i] != b && traits[i].device_type != wgpu::DeviceType::Cpu) {
                 continue;
@@ -754,6 +804,9 @@ impl Engine {
             source: None,
             next_source: 1,
             prepared: None,
+            upload_texture: None,
+            readbacks: Vec::new(),
+            pending_frame: false,
             movie_buffer: None,
             last_prepare_ms: 0.0,
             chain: None,
@@ -785,6 +838,10 @@ impl Engine {
         let digital = self.digital_rerun.as_ref().is_some_and(|r| r.landed());
         if digital {
             let r = self.digital_rerun.take().expect("checked");
+            // The foreground codec holds only a provisional picture. If
+            // the new request cannot continue from the exact re-run it
+            // must start fresh, never from that provisional history.
+            self.digital = Default::default();
             if let Some(done) = r.result.lock().ok().and_then(|mut g| g.take()) {
                 self.digital_ready = Some((r.frame, done));
             }
@@ -809,6 +866,9 @@ impl Engine {
         self.digital_ready = None;
         if let Some(r) = self.digital_rerun.take() {
             r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Playback can take the codec while a paused seek is still
+            // resolving. Let it replay the history, not inherit a stand-in.
+            self.digital = Default::default();
         }
     }
 
@@ -828,12 +888,21 @@ impl Engine {
         // Off this thread needs a reader of its own for a clip.
         let opener = if earlier.is_some() { self.clip_opener.clone() } else { None };
         let can_defer = self.digital_in_background && (earlier.is_none() || opener.is_some());
+        if self.digital_rerun.as_ref().is_some_and(|r| !can_defer || !continues(&d, &r.frame)) {
+            self.cancel_digital_rerun();
+        }
+        // On a second request for the same frame (e.g. a CRT edit) the
+        // codec returns its existing picture without deferring again.
+        // Neither that picture nor frames advanced from it are cacheable.
+        self.last_interim = self.digital_rerun.is_some();
         self.digital.defer_rerun_above = if can_defer { Some(Self::DIGITAL_BACKGROUND_ABOVE) } else { None };
         let ran = cpu_stages(&mut self.digital, settings, pixels, earlier);
         self.digital.defer_rerun_above = None;
         let Some(source) = self.digital.take_deferred_pixels() else { return ran };
         self.last_interim = true;
-        self.cancel_digital_rerun();
+        if let Some(old) = self.digital_rerun.take() {
+            old.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = Arc::new(std::sync::Mutex::new(None));
         let (stop, out, frame) = (cancel.clone(), result.clone(), d.clone());
@@ -883,6 +952,11 @@ impl Engine {
         self.readback_is_srgb
     }
 
+    /// Only a raw readback can replace a texture without a color round trip.
+    pub fn raw_readback(&self) -> bool {
+        !self.stage_srgb_readback && !self.readback_is_srgb
+    }
+
     /// The graphics device is gone (the driver crashed or was updated, the
     /// GPU stopped answering, Windows took it away) — and why, as far as
     /// anyone said. Nothing more will render on this engine: make another.
@@ -911,15 +985,7 @@ impl Engine {
                 Ok(()) => return None,
                 Err(e) => e.code().0 as u32,
             };
-            let name = match code {
-                0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
-                0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (it stopped answering and Windows reset it)",
-                0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
-                0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
-                0x8007_000E => "E_OUTOFMEMORY",
-                _ => "an error",
-            };
-            return Some(format!("{name} ({code:#010X})"));
+            return Some(dx12_reason(code));
         }
         None
     }
@@ -936,13 +1002,42 @@ impl Engine {
     /// `chain_input`: the size of the picture the stages get, when it isn't
     /// the Downscale's or the source's (a baked frame).
     fn begin(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>) -> Result<()> {
-        self.begin_with_size(settings, chain_input, self.source_size())
+        self.begin_with_size(settings, chain_input, self.source_size())?;
+        self.prepare_shader(settings)
     }
 
-    fn begin_with_size(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>, source: Option<(u32, u32)>) -> Result<()> {
+    // Screen Loop creates its feedback chain before its first frame.
+    // It needs the same device check as an ordinary render.
+    fn prepare_device(&mut self) -> Result<()> {
         self.watch.clear();
         if let Some(why) = self.lost() {
             return Err(anyhow!("the graphics device was lost ({why})"));
+        }
+        // wgpu delivers an asynchronous device loss when it maintains the
+        // queue. Check before creating resources, especially a new CRT's
+        // mapped vertex buffer, which would otherwise panic first.
+        self.poll_device(wgpu::PollType::Poll)?;
+        if self.pending_frame {
+            // A late error (e.g. in a shader pass or export sizing) can
+            // abandon an encoder after writes. Drain the queue before
+            // accepting more, even if every subsequent frame fails too.
+            self.submit_and_wait(self.device.create_command_encoder(&Default::default()), &[], || ())?;
+        }
+        Ok(())
+    }
+
+    fn begin_with_size(&mut self, settings: &Settings, chain_input: Option<(u32, u32)>, source: Option<(u32, u32)>) -> Result<()> {
+        self.prepare_device()?;
+        // Bypassing the entire stage skips Gpu::encode, including its
+        // normal VCR-off cleanup. Release before allocating the next frame.
+        if settings.glitch.is_none() {
+            self.glitch_gpu.release();
+        }
+        if settings.shader.is_none() {
+            self.chain = None;
+        }
+        if settings.digital.is_none() && (self.digital_rerun.is_some() || self.digital_ready.is_some()) {
+            self.cancel_digital_rerun();
         }
         let max = self.max_side;
         if let Some((width, height)) = source {
@@ -981,6 +1076,7 @@ impl Engine {
                 ));
             }
         }
+        self.pending_frame = true;
         Ok(())
     }
 
@@ -1050,9 +1146,7 @@ impl Engine {
             }
             Ok(())
         })();
-        self.source = None;
-        self.prepared = None;
-        self.glitch = glitch::stage::Renderer::default();
+        self.forget_source();
         self.watch.clear();
         checked
     }
@@ -1074,6 +1168,15 @@ impl Engine {
     pub fn forget_source(&mut self) {
         self.source = None;
         self.prepared = None;
+        self.cancel_digital_rerun();
+        self.clip_opener = None;
+        self.last_interim = false;
+        self.digital = Default::default();
+        self.reset_howl();
+        self.upload_texture = None;
+        self.readbacks.clear();
+        self.movie_buffer = None;
+        self.glitch_gpu.release();
     }
 
     /// The Digital video stage's codec state, for playback's producer to
@@ -1094,6 +1197,12 @@ impl Engine {
         self.source.as_ref().map(|(_, i)| (i.width, i.height))
     }
 
+    /// Cropped, before any effects. Compare and export verification need
+    /// the very same pixels the engine processed.
+    pub fn source_image(&self) -> Option<&Image> {
+        self.source.as_ref().map(|(_, i)| i)
+    }
+
     /// Render the source. With a shader, `output` is the picture's size on
     /// screen (the viewport the chain draws into); without one, the result
     /// is the shader's input (the downscaled picture) at its own size.
@@ -1106,10 +1215,9 @@ impl Engine {
             None => input,
         };
         let chain_input = self.apply_glitch(&mut enc, chain_input, settings);
-        let Some(shader) = &settings.shader else {
+        if settings.shader.is_none() {
             return self.read_back(enc, &chain_input);
-        };
-        self.load_chain(shader)?;
+        }
         let chain = &mut self.chain.as_mut().expect("loaded").chain;
         let out = texture(
             &self.device,
@@ -1142,18 +1250,29 @@ impl Engine {
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        let chain_input = match settings.downscale {
-            Some(spec) => self.downscale(&mut enc, &input, spec),
-            None => input,
+        let cached = self.prepared.as_mut().and_then(|p| p.downscaled.take());
+        let Some(spec) = settings.downscale else {
+            return self.preview_from(enc, input, settings, plan, full_render);
         };
-        self.preview_from(enc, chain_input, settings, plan, full_render)
+        let chain_input = match cached {
+            Some((old, tex)) if old == spec => tex,
+            _ => self.downscale(&mut enc, &input, spec),
+        };
+        let out = self.preview_from(enc, chain_input.clone(), settings, plan, full_render)?;
+        // Only after successful submission. An interim Digital picture
+        // has no prepared entry and must never stand in for the final one.
+        if let Some(p) = self.prepared.as_mut() {
+            p.downscaled = Some((spec, chain_input));
+        }
+        Ok(out)
     }
 
     /// The picture as the chain receives it before the Glitch stage (Digital
     /// video and NTSC baked in, downscaled): what a clip's frame cache keeps
     /// (the Mac's ChainInputCache).
     pub fn bake(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
-        self.begin(settings, None)?;
+        // Baking ends before the CRT. It doesn't need the shader.
+        self.begin_with_size(settings, None, self.source_size())?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1206,18 +1325,8 @@ impl Engine {
     /// The preview from a baked chain input (see `bake`).
     pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, baked: &Image) -> Result<Image> {
         self.begin(settings, Some((baked.width, baked.height)))?;
-        let tex = texture(
-            &self.device,
-            (baked.width, baked.height),
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            "baked",
-        );
-        self.queue.write_texture(
-            tex.as_image_copy(),
-            &baked.rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(baked.width * 4), rows_per_image: Some(baked.height) },
-            tex.size(),
-        );
+        self.last_interim = false;
+        let tex = self.upload(baked);
         let enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         self.preview_from(enc, tex, settings, plan, full_render)
     }
@@ -1237,9 +1346,8 @@ impl Engine {
             | wgpu::TextureUsages::TEXTURE_BINDING;
         let rendered = texture(&self.device, size, usage, "preview render");
         match &settings.shader {
-            Some(shader) => {
+            Some(_) => {
                 let chain_input = self.shader_input(enc, &chain_input);
-                self.load_chain(shader)?;
                 let chain = &mut self.chain.as_mut().expect("loaded").chain;
                 let view = rendered.create_view(&Default::default());
                 let sz = Size::new(size.0, size.1);
@@ -1289,10 +1397,12 @@ impl Engine {
     /// Movie frames arrive with Digital and NTSC already applied, in order.
     /// While the GPU works, prepare the next frame on this same thread. No
     /// second engine, concurrent shader mutation or extra frame queue.
-    pub fn movie_frame<T>(&mut self, pixels: Image, settings: &Settings, out: (u32, u32),
+    pub fn movie_frame<T>(&mut self, pixels: impl std::borrow::Borrow<Image>, settings: &Settings, out: (u32, u32),
                           prepare_next: impl FnOnce() -> T, write: impl FnOnce(&[u8]) -> Result<()>) -> Result<T> {
-        self.begin_with_size(settings, None, Some((pixels.width, pixels.height)))?;
-        let input = self.upload(&pixels);
+        let image = pixels.borrow();
+        self.begin_with_size(settings, None, Some((image.width, image.height)))?;
+        self.prepare_shader(settings)?;
+        let input = self.upload(image);
         drop(pixels);
         let (enc, tex) = self.encode_export(settings, out, input)?;
         self.write_movie(enc, &tex, prepare_next, write)
@@ -1305,7 +1415,7 @@ impl Engine {
         let next = self.submit_and_wait(enc, std::slice::from_ref(&read), prepare_next)?;
         // A tight, ordinary readback can go straight into Media Foundation.
         // Padded rows and old drivers use exactly the preview's conversion.
-        let result = if read.stride == tex.width() * 4 && !self.stage_srgb_readback && !self.readback_is_srgb {
+        let result = if read.stride == tex.width() * 4 && self.raw_readback() {
             let data = read.buffer.slice(..).get_mapped_range();
             write(&data)
         } else {
@@ -1362,9 +1472,8 @@ impl Engine {
             | wgpu::TextureUsages::TEXTURE_BINDING;
         let rendered = texture(&self.device, render_size, usage, "export render");
         match &settings.shader {
-            Some(shader) => {
+            Some(_) => {
                 let chain_input = self.shader_input(&mut enc, chain_input);
-                self.load_chain(shader)?;
                 let chain = &mut self.chain.as_mut().expect("loaded").chain;
                 let view = rendered.create_view(&Default::default());
                 let sz = Size::new(render_size.0, render_size.1);
@@ -1393,10 +1502,15 @@ impl Engine {
     fn prepare(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<wgpu::Texture> {
         let (id, source) = self.source.as_ref().context("no picture loaded")?;
         let key = prepared_key(*id, settings);
-        if let Some(p) = &self.prepared {
-            if p.key == key {
-                return Ok(p.texture.clone());
-            }
+        if let Some(p) = self.prepared.take().filter(|p| p.key == key) {
+            self.last_interim = false;
+            return match p.frame {
+                PreparedFrame::Pixels(pixels) => Ok(self.upload_prepared(key, &pixels)),
+                PreparedFrame::Uploaded(texture) => {
+                    self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(texture.clone()), downscaled: p.downscaled });
+                    Ok(texture)
+                }
+            };
         }
         let mut pixels = source.clone();
         self.preview_cpu_stages(settings, &mut pixels, earlier)?;
@@ -1411,26 +1525,26 @@ impl Engine {
     /// A frame whose CPU stages (`cpu_stages` with these settings) already
     /// ran elsewhere — playback's producer thread: `clean` becomes the
     /// source, `processed` what the GPU stages start from.
-    pub fn set_prepared(&mut self, clean: Image, processed: &Image, settings: &Settings) {
+    pub fn set_prepared(&mut self, clean: Image, processed: Image, settings: &Settings) {
         self.set_source(clean);
         let key = prepared_key(self.source.as_ref().expect("set").0, settings);
-        self.upload_prepared(key, processed);
-        self.last_prepare_ms = 0.0;
+        self.prepared = Some(Prepared { key, frame: PreparedFrame::Pixels(processed), downscaled: None });
     }
 
     fn upload_prepared(&mut self, key: PreparedKey, pixels: &Image) -> wgpu::Texture {
         let tex = self.upload(pixels);
-        self.prepared = Some(Prepared { key, texture: tex.clone() });
+        self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(tex.clone()), downscaled: None });
         tex
     }
 
-    fn upload(&self, pixels: &Image) -> wgpu::Texture {
-        let tex = texture(
-            &self.device,
-            (pixels.width, pixels.height),
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-            "source",
-        );
+    fn upload(&mut self, pixels: &Image) -> wgpu::Texture {
+        // A baked frame or a movie can overwrite the previous source too.
+        self.prepared = None;
+        let size = (pixels.width, pixels.height);
+        let tex = self.upload_texture.take().filter(|t| (t.width(), t.height()) == size).unwrap_or_else(|| {
+            texture(&self.device, size, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, "source")
+        });
+        self.upload_texture = Some(tex.clone());
         self.queue.write_texture(
             tex.as_image_copy(),
             &pixels.rgba,
@@ -1527,8 +1641,14 @@ impl Engine {
         out
     }
 
-    fn load_chain(&mut self, shader: &ShaderSpec) -> Result<()> {
-        load_chain_into(&mut self.chain, &self.device, &self.queue, shader, &self.info)
+    // Queue writes keep their staging buffers AND destinations until the
+    // next submit. A missing preset used to queue a source texture and VCR
+    // writes on every playback tick without ever reaching submit.
+    fn prepare_shader(&mut self, settings: &Settings) -> Result<()> {
+        if let Some(shader) = &settings.shader {
+            load_chain_into(&mut self.chain, &self.device, &self.queue, shader, &self.info)?;
+        }
+        Ok(())
     }
 
     fn read_back(&mut self, mut enc: wgpu::CommandEncoder, tex: &wgpu::Texture) -> Result<Image> {
@@ -1537,8 +1657,9 @@ impl Engine {
     }
 
     /// Copy a texture into a buffer the CPU can read, once submitted.
-    fn encode_read(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> PendingRead {
-        self.encode_read_into(enc, tex, None)
+    fn encode_read(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> PendingRead {
+        let reuse = self.readbacks.pop();
+        self.encode_read_into(enc, tex, reuse)
     }
 
     fn encode_read_into(&self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, reuse: Option<wgpu::Buffer>) -> PendingRead {
@@ -1566,11 +1687,19 @@ impl Engine {
     /// device made of it: an error it reported, or that it is gone.
     fn finish_reads(&mut self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
         self.submit_and_wait(enc, &reads, || ())?;
-        Ok(reads.iter().map(|r| self.read_image(r)).collect())
+        let images = reads.iter().map(|r| self.read_image(r)).collect();
+        // Next time the baked frame is requested first, then the display.
+        self.readbacks.clear();
+        for r in reads.into_iter().rev() {
+            r.buffer.unmap();
+            self.readbacks.push(r.buffer);
+        }
+        Ok(images)
     }
 
     fn submit_and_wait<T>(&mut self, enc: wgpu::CommandEncoder, reads: &[PendingRead], overlap: impl FnOnce() -> T) -> Result<T> {
         self.queue.submit([enc.finish()]);
+        self.pending_frame = false;
         let mapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for r in reads {
             let mapped = mapped.clone();
@@ -1582,12 +1711,20 @@ impl Engine {
         }
         let next = overlap();
         let within = if self.software() { SOFTWARE_ANSWERS_WITHIN } else { DEVICE_ANSWERS_WITHIN };
+        self.poll_device(wgpu::PollType::Wait { submission_index: None, timeout: Some(within) })?;
+        if mapped.load(std::sync::atomic::Ordering::SeqCst) != reads.len() {
+            return Err(anyhow!("the picture couldn't be read back from the graphics device"));
+        }
+        Ok(next)
+    }
+
+    fn poll_device(&mut self, mode: wgpu::PollType) -> Result<()> {
         // (wgpu panics in `poll` when the device is lost under it — "Error
         // in Device::poll: Validation Error … Parent device is lost", the
         // render thread's entry in the RTX 2050 log of 2026-11-30. That is a
         // lost device, to be said as one.)
         let device = self.device.clone();
-        let polled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(within) }))) {
+        let polled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || device.poll(mode))) {
             Ok(polled) => polled,
             Err(_) => {
                 if let Ok(mut lost) = self.watch.lost.lock() {
@@ -1599,18 +1736,16 @@ impl Engine {
         if let Some(why) = self.lost() {
             return Err(anyhow!("the graphics device was lost ({why})"));
         }
-        if let Some(e) = self.watch.take_error() {
-            return Err(anyhow!("the graphics device reported an error: {e}"));
-        }
         if let Err(e) = polled {
             // Not to be waited on again (dropping a device waits for it).
             self.hung = true;
+            let within = if self.software() { SOFTWARE_ANSWERS_WITHIN } else { DEVICE_ANSWERS_WITHIN };
             return Err(anyhow!("the graphics device didn't finish the frame in {} s ({e})", within.as_secs()));
         }
-        if mapped.load(std::sync::atomic::Ordering::SeqCst) != reads.len() {
-            return Err(anyhow!("the picture couldn't be read back from the graphics device"));
+        if let Some(e) = self.watch.take_error() {
+            return Err(anyhow!("the graphics device reported an error: {e}"));
         }
-        Ok(next)
+        Ok(())
     }
 
     fn read_image(&self, r: &PendingRead) -> Image {
@@ -1654,6 +1789,20 @@ impl Drop for Engine {
             std::mem::forget(self.queue.clone());
         }
     }
+}
+
+/// The same removal codes apply to the window's and the effects' devices.
+#[cfg(windows)]
+pub fn dx12_reason(code: u32) -> String {
+    let name = match code {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG (it stopped answering and Windows reset it)",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x8007_000E => "E_OUTOFMEMORY",
+        _ => "an error",
+    };
+    format!("{name} ({code:#010X})")
 }
 
 /// sRGB's two curves over a byte: linear to sRGB, and back.
@@ -1780,6 +1929,136 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
 }
 
 #[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn still_preview_reuses_only_the_exact_upstream_picture() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut engine) = Engine::new() else { eprintln!("no GPU: skipped"); return };
+        let mut s = Settings {
+            ntsc: None, downscale: Some(DownscaleSpec::for_width(80, (160, 120), DownscaleMethod::Area)),
+            shader: None, frame: 1, digital: None, glitch: None,
+        };
+        let texture = |e: &Engine| e.prepared.as_ref().unwrap().downscaled.as_ref().unwrap().1.clone();
+        let plan = preview::plan((80, 60), (240, 180), false);
+        let pic = |r| Image::new(160, 120, [r, 128, 160, 255].repeat(160 * 120));
+        engine.set_source(pic(12));
+        let first = engine.render_preview(&s, plan, false, None).unwrap();
+        let original = texture(&engine);
+        let mut settings = glitch::GlitchSettings::default();
+        settings.values.insert("brightness".into(), 0.2);
+        s.glitch = Some(glitch::GlitchFrame { settings, time: 0.0, history: None });
+        s.frame += 1; // no NTSC noise to reseed
+        let changed = engine.render_preview(&s, plan, false, None).unwrap();
+        assert!(first != changed);
+        assert_eq!(texture(&engine), original);
+        s.glitch = None;
+        assert!(engine.render_preview(&s, plan, false, None).unwrap() == first);
+        s.downscale.as_mut().unwrap().method = DownscaleMethod::Lanczos;
+        engine.render_preview(&s, plan, true, None).unwrap();
+        assert_ne!(texture(&engine), original);
+        let other = texture(&engine);
+        engine.set_source(pic(235));
+        assert!(engine.render_preview(&s, plan, false, None).unwrap() != first);
+        assert_ne!(texture(&engine), other);
+        s.ntsc = Some(NtscSettings::Default);
+        engine.render_preview(&s, plan, false, None).unwrap();
+        let seeded = texture(&engine);
+        s.frame += 1;
+        let refreshed = engine.render_preview(&s, plan, false, None).unwrap();
+        assert_ne!(texture(&engine), seeded);
+        engine.set_source(pic(235));
+        assert!(engine.render_preview(&s, plan, false, None).unwrap() == refreshed);
+        engine.forget_source();
+        assert!(engine.prepared.is_none());
+    }
+
+    // Count live objects, not process memory. An allocator may keep free pages.
+    fn resources(engine: &Engine) -> (isize, isize) {
+        let c = engine.device.get_internal_counters().hal;
+        (c.buffers.read(), c.textures.read())
+    }
+
+    #[test]
+    fn refused_playback_frames_and_disabled_stages_do_not_accumulate_gpu_resources() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut engine) = Engine::new() else { eprintln!("no GPU: skipped"); return };
+        let picture = || Image::new(160, 120, [90, 160, 220, 255].repeat(160 * 120));
+        let mut tape = glitch::GlitchSettings::default();
+        tape.values.insert(glitch::VCR_ID.to_string(), 1.0);
+        tape.values.insert("tape_generation".into(), 3.0);
+        let mut s = Settings {
+            ntsc: None, downscale: None, shader: None, frame: 0, digital: None,
+            glitch: Some(glitch::GlitchFrame { settings: tape, time: 0.0, history: None }),
+        };
+        let plan = preview::plan((160, 120), (320, 240), false);
+        engine.set_source(picture());
+        engine.render(&s, (160, 120)).unwrap();
+        let tape = resources(&engine);
+        let mut plain = s.clone();
+        plain.glitch = None;
+        engine.render(&plain, (160, 120)).unwrap();
+        let bypass = resources(&engine);
+        engine.forget_source();
+        let cleared = resources(&engine);
+        // The producer gives the engine a new frame on each playback tick,
+        // even when the settings will make the GPU refuse every one.
+        s.downscale = Some(DownscaleSpec { width: 640, height: 12800, method: DownscaleMethod::Area, line_height: 1 });
+        for _ in 0..12 {
+            engine.set_prepared(picture(), picture(), &s);
+            assert!(engine.bake_and_preview(&s, plan, false, None).is_err());
+        }
+        let refused = resources(&engine);
+        s.downscale = None;
+        s.shader = Some(ShaderSpec { preset: "missing-for-test.slangp".into(), params: vec![] });
+        for _ in 0..12 {
+            engine.set_source(picture());
+            assert!(engine.bake_and_preview(&s, plan, false, None).is_err());
+        }
+        let missing = resources(&engine);
+        eprintln!("live (buffers, textures) on {:?}: tape {tape:?}, bypass {bypass:?}, clear {cleared:?}, rejected playback {refused:?}, missing shader {missing:?}", engine.info.backend);
+        assert!(bypass.0 + 11 <= tape.0 && bypass.1 + 3 <= tape.1, "tape work and three half-float pictures should have been freed");
+        assert!(cleared.1 < bypass.1, "the source upload should have been freed");
+        assert_eq!(refused, cleared, "invalid playback frames queued uploads");
+        assert_eq!(missing, cleared, "failed shader loads queued uploads");
+        // An error after uploading must not keep an unbounded sequence
+        // of staging writes awaiting the next successful submission.
+        let mut first = None;
+        for _ in 0..12 {
+            engine.set_source(picture());
+            assert!(engine.render_export(&plain, (0, 480), None).is_err());
+            let now = resources(&engine);
+            let base = *first.get_or_insert(now);
+            assert_eq!(now.1, base.1);
+            // wgpu-hal 28 GLES create_buffer skips the increment for
+            // emulated MAP_WRITE, but destroy_buffer still decrements it.
+            // On that driver only the upper bound is meaningful.
+            if engine.info.backend == wgpu::Backend::Gl {
+                assert!(now.0 <= base.0);
+            } else {
+                assert_eq!(now.0, base.0);
+            }
+        }
+        engine.render(&plain, (160, 120)).unwrap();
+        let upload = engine.upload_texture.clone().unwrap();
+        let readback = engine.readbacks[0].clone();
+        let other = Image::new(160, 120, [240, 0, 0, 255].repeat(160 * 120));
+        let shown = engine.render_preview_baked(&plain, plan, false, &other).unwrap();
+        assert_eq!(shown.rgba[0], 240);
+        assert_eq!(engine.upload_texture.as_ref(), Some(&upload));
+        assert_eq!(engine.render(&plain, (160, 120)).unwrap().rgba, picture().rgba);
+        assert_ne!(engine.readbacks[0], readback, "display resized");
+        let readback = engine.readbacks[0].clone();
+        engine.set_source(other.clone());
+        assert_eq!(engine.render(&plain, (160, 120)).unwrap().rgba, other.rgba);
+        assert_eq!(engine.readbacks[0], readback, "same size");
+    }
+}
+
+#[cfg(test)]
 mod adapter_tests {
     use super::*;
     use wgpu::DeviceType::*;
@@ -1830,6 +2109,30 @@ mod adapter_tests {
         assert_eq!(adapter_order(&adapters, &backends, Some(Vulkan), &[]), vec![0, 1, 2, 3]);
         assert_eq!(adapter_order(&adapters, &backends, None, &[0]), vec![1, 2, 3, 0]);
         assert_eq!(adapter_order(&adapters, &backends, Some(Vulkan), &[0, 1]), vec![2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn only_the_same_uhd_chips_available_dx12_path_moves_ahead_of_vulkan() {
+        use wgpu::Backend::*;
+        let gpu = |i| {
+            let (device, backend, name) = match i {
+                0 => (1, Vulkan, "Intel(R) UHD Graphics"),
+                1 => (1, Dx12, "Intel(R) UHD Graphics 620"),
+                2 => (2, Dx12, "Intel(R) UHD Graphics"),
+                3 => (1, Gl, "Intel(R) UHD Graphics"),
+                4 => (1, Vulkan, "Intel(R) Iris(R) Xe Graphics"),
+                _ => return None, // discrete, software, or previously failed
+            };
+            Some(IntegratedGpuInfo { name, vendor: 0x8086, device, backend })
+        };
+        let mut order = [5, 0, 1, 3, 6];
+        prefer_uhd_dx12(&mut order, gpu);
+        assert_eq!(order, [5, 1, 0, 3, 6]);
+        for mut other in [[0, 2], [0, 3], [4, 1], [0, 6], [1, 0]] {
+            let before = other;
+            prefer_uhd_dx12(&mut other, gpu);
+            assert_eq!(other, before);
+        }
     }
 
     #[test]

@@ -17,6 +17,8 @@ path = "src/bin/ntscrt-cli.rs"
 
 [dependencies]
 anyhow.workspace = true
+# Verify the decoded RGBA bytes before an export reuses a preview bake.
+blake3 = "1"
 ntscrt-media = { path = "../media" }
 image.workspace = true
 ntscrt-engine = { path = "../engine" }

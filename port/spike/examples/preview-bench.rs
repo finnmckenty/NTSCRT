@@ -37,12 +37,11 @@ fn main() -> Result<()> {
         let mut processed = clean.clone();
         cpu_stages(&mut digital, &settings, &mut processed, None)?;
         let c = t.elapsed().as_secs_f64() * 1000.0;
-        let t = Instant::now();
-        engine.set_prepared(clean, &processed, &settings);
-        let u = t.elapsed().as_secs_f64() * 1000.0;
+        engine.set_prepared(clean, processed, &settings);
         let t = Instant::now();
         let _ = engine.bake_and_preview(&settings, plan, false, None)?;
-        let g = t.elapsed().as_secs_f64() * 1000.0;
+        let u = engine.last_prepare_ms;
+        let g = t.elapsed().as_secs_f64() * 1000.0 - u;
         if n >= 3 {
             (cpu, up, gpu) = (cpu + c, up + u, gpu + g);
         }

@@ -429,6 +429,16 @@ impl Gpu {
         }
     }
 
+    fn release_vcr(&self) {
+        *self.vcr_output.lock().expect("vcr texture") = None;
+        self.vcr.release();
+    }
+
+    pub(crate) fn release(&self) {
+        self.release_vcr();
+        *self.other_field.lock().expect("other field") = None;
+    }
+
     /// Draw the frame `plan` describes from `input` into `output` (same
     /// size): its field — and with Use both fields the field before it, on
     /// the rows of the other parity, as an interlaced picture holds them.
@@ -440,6 +450,7 @@ impl Gpu {
             return;
         };
         if slot.as_ref().map(|t| (t.width(), t.height())) != Some((output.width(), output.height())) {
+            *slot = None;
             *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("other field"),
                 size: wgpu::Extent3d { width: output.width(), height: output.height(), depth_or_array_layers: 1 },
@@ -488,15 +499,13 @@ impl Gpu {
         let snap = |v: f32, target: f32| if (v - target).abs() < 1e-6 { target } else { v };
         // The VCR off: nothing of its is kept for a frame that won't come.
         if plan.vcr.is_none() {
-            if let Ok(mut slot) = self.vcr_output.lock() {
-                *slot = None;
-            }
-            self.vcr.release();
+            self.release_vcr();
         }
         // The VCR plays the picture from tape first; the TV receives that.
         let vcr_tex = plan.vcr.as_ref().map(|vp| {
             let mut slot = self.vcr_output.lock().expect("vcr texture");
             if slot.as_ref().map(|t| (t.width(), t.height())) != Some((input.width(), input.height())) {
+                *slot = None;
                 *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("vcr output"),
                     size: wgpu::Extent3d { width: input.width(), height: input.height(), depth_or_array_layers: 1 },

@@ -506,6 +506,8 @@ impl VcrGpu {
                 return work.clone();
             }
         }
+        // A resize must not require two full sets of tape buffers.
+        *kept = None;
         let samples = rows * SAMPLES_PER_LINE as u64;
         let make = |size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.max(16), usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let work = Work {
@@ -552,9 +554,6 @@ impl VcrGpu {
         while list.len() <= i {
             list.push(make());
         }
-        if (list[i].width(), list[i].height()) != (like.width(), like.height()) {
-            list[i] = make();
-        }
         list[i].clone()
     }
 
@@ -566,6 +565,13 @@ impl VcrGpu {
         let rows = plan.lines.len().min(input.height() as usize) as u64;
         if rows == 0 {
             return;
+        }
+        {
+            let mut list = self.pass_textures.lock().expect("pass textures");
+            if list.first().is_some_and(|t| t.size() != input.size()) {
+                list.clear();
+            }
+            list.truncate(plan.earlier.len().min(2));
         }
         let work = self.work(device, rows);
         let mut source = input.clone();

@@ -123,7 +123,7 @@ fn background_digital_reruns_land_on_the_exact_frame() {
         let visit: Box<dyn FnMut(i64, &mut dyn FnMut(&[u8], usize, usize, usize)) -> bool> = Box::new(visit_clip);
         Some(visit)
     });
-    engine.set_clip_opener(Some(opener));
+    engine.set_clip_opener(Some(opener.clone()));
     for change in [None, Some(("quality", 0.15)), Some(("data_loss", 0.7))] {
         if let Some((k, v)) = change {
             s.digital.as_mut().unwrap().settings.set(k, v); // turned while paused
@@ -132,6 +132,11 @@ fn background_digital_reruns_land_on_the_exact_frame() {
         let mut visit = visit_clip;
         engine.bake(&s, Some(&mut visit)).expect("meanwhile");
         assert!(engine.last_interim(), "{change:?}: a 50-capture re-run goes to the background");
+        // Changing just the downstream preview asks for that same Digital
+        // frame again. It is still unsafe to put into either cache.
+        let plan = ntscrt_engine::preview::plan((480, 360), (480, 360), false);
+        engine.bake_and_preview(&s, plan, false, Some(&mut visit)).expect("downstream edit");
+        assert!(engine.last_interim(), "a repeated provisional frame is still provisional");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !engine.take_landed() {
             assert!(std::time::Instant::now() < deadline, "background re-run never landed");
@@ -145,6 +150,22 @@ fn background_digital_reruns_land_on_the_exact_frame() {
         let mut visit = visit_clip;
         let want = exact.bake(&s, Some(&mut visit)).expect("exact");
         assert_eq!(landed.rgba, want.rgba, "{change:?}");
+        if change.is_none() {
+            // Start playback before the paused re-run lands. The codec
+            // handed to the producer must reconstruct the exact history.
+            engine.forget_source();
+            engine.set_clip_opener(Some(opener.clone()));
+            engine.set_source(clip_frame(50));
+            engine.bake(&s, Some(&mut visit)).unwrap();
+            assert!(engine.last_interim());
+            let codec = engine.take_digital();
+            assert!(!engine.background_pending());
+            engine.put_digital(codec);
+            engine.digital_in_background = false;
+            let played = engine.bake(&s, Some(&mut visit)).unwrap();
+            assert!(played == want, "playback inherited a provisional frame");
+            engine.digital_in_background = true;
+        }
     }
 }
 

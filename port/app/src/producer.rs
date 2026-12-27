@@ -72,6 +72,17 @@ pub fn settings_for_frame(template: &Settings, n: usize) -> Settings {
     s
 }
 
+/// When Compare still needs the originals of a fully cached clip, the
+/// producer only decodes them. In particular it must not open another
+/// decoder for history or run the codec invisibly behind the preview.
+pub fn playback_settings(settings: &Settings, complete: bool) -> Settings {
+    let mut template = settings.clone();
+    if complete {
+        template.digital = None;
+    }
+    template
+}
+
 impl Producer {
     /// Start at frame `from`. `cached`: frames the cache holds baked under
     /// these settings, whose CPU stages can be skipped.
@@ -116,10 +127,14 @@ impl Producer {
             // Nothing near `want` (it jumped): make room for frames that are.
             st.ready.clear();
             if let Some(e) = st.error.take() {
+                cv.notify_all();
                 return Err(anyhow::anyhow!(e));
             }
+            if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+                return Err(anyhow::anyhow!("the playback producer stopped"));
+            }
             cv.notify_all();
-            st = cv.wait(st).expect("producer");
+            st = cv.wait_timeout(st, std::time::Duration::from_secs(1)).expect("producer").0;
         }
     }
 }
@@ -142,7 +157,7 @@ impl Producer {
 
     fn stop(&mut self) -> Option<DigitalVideoRenderer> {
         let (lock, cv) = &*self.shared;
-        lock.lock().expect("producer").stop = true;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         cv.notify_all();
         self.thread.take().and_then(|t| t.join().ok())
     }
@@ -253,11 +268,9 @@ fn run(reader: &Prefetch, clip: Option<PathBuf>, template: &Settings, crop: Opti
             Err(e) => {
                 st.error = Some(format!("{e:#}"));
                 cv.notify_all();
-                drop(st);
-                // Wait to be stopped or asked for something else.
-                let mut st = lock.lock().expect("producer");
-                let want = st.want;
-                while !st.stop && st.want == want {
+                // Wait for the caller to observe the error. It may retry
+                // the same frame, so a changed playhead isn't required.
+                while !st.stop && st.error.is_some() {
                     st = cv.wait(st).expect("producer");
                 }
                 next = st.want % total;
@@ -271,6 +284,15 @@ fn run(reader: &Prefetch, clip: Option<PathBuf>, template: &Settings, crop: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exited_producer_cannot_leave_the_renderer_waiting_for_a_frame() {
+        let producer = Producer {
+            shared: Default::default(), thread: Some(std::thread::spawn(DigitalVideoRenderer::new)),
+            stamp: 1, with_clean: false, total: 10,
+        };
+        assert_eq!(producer.take(0).err().unwrap().to_string(), "the playback producer stopped");
+    }
 
     #[test]
     fn distances_go_around_the_loop() {

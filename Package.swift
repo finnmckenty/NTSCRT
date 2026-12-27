@@ -92,6 +92,11 @@ let package = Package(
             dependencies: ["CrtCore", "CrtAppBridge", "CrtCodec"],
             path: "Tests/CrtCoreTests"
         ),
+        .testTarget(
+            name: "CrtAppTests",
+            dependencies: ["CrtApp", "CrtCore"],
+            path: "Tests/CrtAppTests"
+        ),
         .executableTarget(
             name: "CrtApp",
             dependencies: ["CrtAppBridge", "CrtCore"],

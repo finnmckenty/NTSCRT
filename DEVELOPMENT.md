@@ -85,6 +85,15 @@ The "VHS (ntsc-rs)" panel appears enabled-able in the sidebar when the dylib is 
 
 Env overrides: `CRT_NTSCRS=<dylib path>`, `CRT_NTSC=1` (start with the stage enabled).
 
+Both the Mac bridge and the Windows renderer use `Vendor/ntscrs-optimized`. Cargo applies its scheduling patch to a private copy of `ntsc.rs` in the build directory. The other modules come directly from the submodule. When upgrading ntsc-rs, check the wrapper manifest against the new core dependencies and run the byte comparison against the original crate on both architectures. Rebuild the Mac dylib before wrapping the app.
+
+```sh
+cargo test --manifest-path Vendor/ntscrs-optimized/Cargo.toml --locked --release --test parity
+cargo test --manifest-path Vendor/ntscrs-optimized/Cargo.toml --locked --release --test parity -- --ignored --nocapture
+```
+
+Ordinary movie exports can reuse verified, downscaled NTSC frames from the open clip. Both apps keep decoding for frame identity and timing. Digital, keyframes and Screen Loop keep their own export processing. For hit counts, set `CRT_PERF_LOG=1` on Mac or `NTSCRT_PROFILE=1` on Windows. Measure after previewing the clip. A fresh command-line render has no preview cache. To time the Windows renderer's cache paths and check the output bytes, run `cargo test --release -p ntscrt --bin ntscrt cache_benchmark -- --ignored --nocapture --test-threads=1` in `port/`.
+
 ## Tests
 
 ```sh

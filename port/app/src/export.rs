@@ -69,6 +69,18 @@ pub struct Job {
     pub sink: Option<Arc<Mutex<DraftOutput>>>,
     /// Complete, matching Screen Loop signals from a previous draft.
     pub replay: Option<Arc<Vec<Image>>>,
+    /// The open clip's preview bakes, held weakly by the index.
+    pub preview: Option<Arc<crate::frame_cache::ExportFrames>>,
+}
+
+impl Job {
+    fn movie_inputs(&self, engine: &Engine) -> Option<&crate::frame_cache::ExportFrames> {
+        let (Format::Mp4(_), Media::Video(path)) = (self.format, &self.media) else { return None };
+        if self.howl.is_some() || self.timeline.is_some() || self.settings.digital.is_some() || self.settings.ntsc.is_none() {
+            return None;
+        }
+        self.preview.as_deref().filter(|p| p.compatible(path, engine))
+    }
 }
 
 /// The UI drains preview frames as they arrive. Signals stay private to
@@ -134,11 +146,28 @@ struct Failure {
 /// Exports started since the app was.
 static STARTED: AtomicU32 = AtomicU32::new(0);
 
+// Give an export the GPU time and memory that would otherwise go to
+// speculative frames of a paused clip. Interactive previews still work.
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed) != 0
+}
+
+struct ActiveExport;
+impl Drop for ActiveExport {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub fn run(job: Job, progress: Arc<Progress>) -> Result<String> {
     run_with_engine(job, progress, &mut None)
 }
 
 pub fn run_with_engine(job: Job, progress: Arc<Progress>, idle: &mut Option<Engine>) -> Result<String> {
+    ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let _active = ActiveExport;
     let nth = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
     retrying(&progress, |encoder| attempt(&job, &progress, encoder, idle), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
         if progress.cancel.load(Ordering::Relaxed) {
@@ -249,11 +278,19 @@ fn attempt(job: &Job, progress: &Progress, encoder: Encoder, idle: &mut Option<E
         Some(engine) => engine,
         None => Engine::new().map_err(|e| failed(e, None))?,
     };
+    if job.format != Format::Frames {
+        let a = engine.adapter_info();
+        crate::crash::graphics_checkpoint(&format!("export {:?}, {} × {}, {} ({:?}), {encoder:?}", job.format, job.size.0, job.size.1, a.name, a.backend));
+    }
     let mut writer = None;
     let result = make(job, progress, encoder, &step, &mut engine, &mut writer);
+    if let Some(why) = engine.lost() {
+        ntscrt_engine::avoid_adapter(engine.adapter_info());
+        return Err(failed(anyhow!("the graphics device was lost during export ({why})"), Some(&engine)));
+    }
     // A drag can cancel many drafts in a row. Keep just the device warm.
     if job.format == Format::Frames && (result.is_ok() || progress.cancel.load(Ordering::Relaxed)) {
-        engine.reset_howl();
+        engine.forget_source();
         *idle = Some(engine);
         return result.map_err(|e| failed(e, None));
     }
@@ -279,6 +316,11 @@ fn preview(engine: &mut Engine, render: &HowlRender, pic: &Image, settings: &Set
     let pixels = image::imageops::resize(&source, w, h, image::imageops::FilterType::Nearest);
     let proxy = Image::new(w, h, pixels.into_raw());
     let quick = engine.howl_preview(render.clone(), &proxy, settings, fps, job.size, &abort);
+    // A failed proxy may be skipped, but a lost device cannot run the
+    // full pass. Let the export worker retire it before allocating again.
+    if let Some(why) = engine.lost() {
+        bail!("the graphics device was lost during Screen Loop preview ({why})");
+    }
     let due = {
         let mut draft = sink.lock().expect("sink");
         draft.quick = quick.ok();
@@ -448,6 +490,8 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
             }
             let total = (frames * loops).min(limit);
             let pipeline = job.howl.is_none() && writer.is_some();
+            let preview = job.movie_inputs(engine);
+            let hits = Cell::new(0usize);
             let mut digital = ntscrt_engine::codec::DigitalVideoRenderer::new();
             let mut prepare = |i: usize, clip: &mut Option<crate::clip_frames::ClipFrames>| -> Result<(Settings, Arc<Image>)> {
                 let clip_frame = i % frames;
@@ -459,6 +503,13 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 let seconds = i as f64 * fps.1 as f64 / fps.0 as f64;
                 animate(&mut s, clip_frame as f64 / frames.saturating_sub(1).max(1) as f64, seconds);
                 if pipeline {
+                    // Always decode on the export's clock. A verified hit
+                    // replaces exactly NTSC and Downscale. The receiver,
+                    // shader, audio, movie timestamps and encoder run as usual.
+                    if let Some(baked) = preview.and_then(|p| p.movie_input(clip_frame, job.crop, &mut s, &pic)) {
+                        hits.set(hits.get() + 1);
+                        return Ok((s, baked));
+                    }
                     // This frame belongs only to the export. Process it in
                     // place and keep a single codec across loop boundaries.
                     crate::clip_frames::with_visitor(clip, |v| ntscrt_engine::cpu_stages(&mut digital, &s, Arc::make_mut(&mut pic), v))?;
@@ -474,13 +525,16 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
                 for i in 0..total {
                     step.set(Step::Render(i + 1, total));
                     let (s, pic) = next.take().expect("prepared frame")?;
-                    next = engine.movie_frame(Arc::unwrap_or_clone(pic), &s, job.size, || {
+                    next = engine.movie_frame(pic, &s, job.size, || {
                         (i + 1 < total && !progress.cancel.load(Ordering::Relaxed)).then(|| prepare(i + 1, &mut clip))
                     }, |rgba| {
                         step.set(Step::Write(i + 1, total));
                         w.write(rgba)
                     })?;
                     tick(i, total)?;
+                }
+                if std::env::var_os("NTSCRT_PROFILE").is_some() {
+                    eprintln!("profile movie: {}/{total} verified preview frames", hits.get());
                 }
             } else {
                 for i in 0..total {
@@ -570,9 +624,14 @@ fn make(job: &Job, progress: &Progress, encoder: Encoder, step: &Cell<Step>, eng
 }
 
 #[cfg(test)]
+mod cache_benchmark;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ntscrt_media::EncoderFailure;
+
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn screen_loop_signal_budget_includes_every_frame() {
@@ -650,7 +709,7 @@ mod tests {
         assert_eq!(format!("{:#}", said.unwrap_err()), "encode: none");
     }
 
-    fn job(path: &str, media: Media) -> Job {
+    pub(super) fn job(path: &str, media: Media) -> Job {
         Job {
             format: Format::Mp4(Codec::H264),
             path: path.into(),
@@ -670,7 +729,83 @@ mod tests {
             frame_limit: None,
             sink: None,
             replay: None,
+            preview: None,
         }
+    }
+
+    #[test]
+    fn only_constant_ordinary_movies_on_the_same_clip_can_use_preview_frames() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::new() else { eprintln!("no GPU: skipped"); return };
+        let path = PathBuf::from("input.mp4");
+        let mut j = job("output.mp4", Media::Video(path.clone()));
+        assert!(j.movie_inputs(&engine).is_none());
+        let mut cache = crate::frame_cache::FrameCache::default();
+        j.preview = cache.open(path.clone(), &engine);
+        assert!(j.movie_inputs(&engine).is_none(), "no NTSC");
+        j.settings.ntsc = Some(NtscSettings::Default);
+        assert_eq!(j.movie_inputs(&engine).is_some(), engine.raw_readback());
+        j.media = Media::Video("different.mp4".into());
+        assert!(j.movie_inputs(&engine).is_none());
+        j.media = Media::Video(path);
+        j.timeline = Some((Vec::new(), HashMap::new(), Vec::new()));
+        assert!(j.movie_inputs(&engine).is_none());
+        j.timeline = None;
+        j.howl = Some(HowlRender { settings: Default::default(), length: 1.0 });
+        assert!(j.movie_inputs(&engine).is_none());
+        j.howl = None;
+        j.format = Format::Gif;
+        assert!(j.movie_inputs(&engine).is_none());
+        j.format = Format::Png;
+        assert!(j.movie_inputs(&engine).is_none());
+    }
+
+    #[test]
+    fn screen_loop_preview_propagates_loss_before_loading_the_feedback_shader() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut engine) = Engine::new() else { eprintln!("no GPU: skipped"); return };
+        let pic = Arc::new(Image::new(64, 48, [80, 140, 220, 255].repeat(64 * 48)));
+        let mut j = job("draft", Media::Still(pic.clone()));
+        j.format = Format::Frames;
+        j.sink = Some(Default::default());
+        j.settings.shader = Some(ntscrt_engine::ShaderSpec { preset: "missing-for-test.slangp".into(), params: vec![] });
+        let render = HowlRender { settings: Default::default(), length: 1.0 };
+        engine.lose_device_for_testing();
+        let err = preview(&mut engine, &render, &pic, &j.settings, 30.0, &j, &Progress::default()).unwrap_err();
+        assert!(err.to_string().contains("graphics device was lost"), "{err}");
+        let err = engine.howl_begin(render, j.settings.shader.as_ref(), (64, 48)).unwrap_err();
+        assert!(err.to_string().contains("graphics device was lost"), "{err}");
+    }
+
+    /// Issue #34. Exercise real encoder setup, finalization and teardown
+    /// on successive export threads while a preview device stays alive.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows Media Foundation H.264 and a working graphics device"]
+    fn repeated_movie_exports_in_one_process() {
+        let mut preview = Engine::new().unwrap();
+        let a = preview.adapter_info();
+        eprintln!("preview on {} ({:?})", a.name, a.backend);
+        let dir = std::env::temp_dir().join(format!("ntscrt-exports-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let still = Arc::new(Image::new(640, 480, [90, 160, 220, 255].repeat(640 * 480)));
+        preview.set_source((*still).clone());
+        for n in 1..=5 {
+            let path = dir.join(format!("{n}.mp4"));
+            let mut task = job(path.to_str().unwrap(), Media::Still(still.clone()));
+            task.frame_limit = Some(6);
+            preview.render(&task.settings, task.size).unwrap();
+            let saved = std::thread::spawn(move || run(task, Arc::new(Progress::default()))).join().unwrap().unwrap();
+            eprintln!("{n}: {saved}, {}", memory_now());
+            let mut reader = VideoReader::open(&path).unwrap();
+            assert_eq!(reader.info().total_frames, 6);
+            let last = reader.frame(5).unwrap();
+            assert_eq!((last.width, last.height), (640, 480));
+            assert!(last.rgba[2] > 150);
+            drop(reader);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// The entry says what failed, at what and with what memory, and not

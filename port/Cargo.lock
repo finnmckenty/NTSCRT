@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "ntsc-rs"
-version = "0.1.2"
+version = "0.1.2+ntscrt"
 dependencies = [
  "fearless_simd",
  "hifijson",
@@ -2731,6 +2731,7 @@ name = "ntscrt"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "eframe",
  "gif",
  "image",

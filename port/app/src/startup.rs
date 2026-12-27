@@ -36,6 +36,8 @@ pub const FALLBACKS: [&str; 3] = ["dx12", "gl", "vulkan"];
 /// How long the watcher waits for a child that neither gets up nor dies
 /// (shaders compiling on a slow PC): after this it leaves it to it.
 const WATCH_FOR: Duration = Duration::from_secs(120);
+/// The window opened but this replacement couldn't run the effects.
+const NO_EFFECTS: i32 = 73;
 
 /// This run is a watched child that hasn't said it is up yet.
 static STARTING: AtomicBool = AtomicBool::new(false);
@@ -52,6 +54,17 @@ pub fn mode() -> Option<&'static str> {
 /// The next graphics system to try after those in `tried` have failed.
 pub fn next_mode(tried: &[Option<&'static str>]) -> Option<&'static str> {
     FALLBACKS.iter().copied().find(|m| !tried.contains(&Some(*m)))
+}
+
+/// Only an automatic replacement may give up a working window to try
+/// another backend. A normal start keeps the no-device explanation.
+fn fallback(mode: Option<&'static str>, tried: &[Option<&'static str>], failed: &[&'static str]) -> (Option<&'static str>, bool) {
+    let mut excluded = tried.to_vec();
+    excluded.push(mode);
+    excluded.extend(failed.iter().copied().map(Some));
+    let next = next_mode(&excluded);
+    let retry_no_device = mode.is_some() && next.is_some() && (!tried.is_empty() || !failed.is_empty());
+    (next, retry_no_device)
 }
 
 fn name(mode: Option<&str>) -> &'static str {
@@ -83,9 +96,11 @@ pub fn watch() -> Option<i32> {
     let exe = std::env::current_exe().ok()?;
     let dir = crate::crash::log_path().parent().map(PathBuf::from)?;
     let marker = dir.join(format!("starting-{}.txt", std::process::id()));
-    let chosen = recover::preferred_backend();
+    let chosen = mode();
+    let failed = recover::failed_backends();
     let mut mode = chosen;
     let mut tried: Vec<Option<&'static str>> = Vec::new();
+    let mut window_only = None;
     loop {
         let _ = std::fs::create_dir_all(&dir);
         if std::fs::write(&marker, mode.unwrap_or("auto")).is_err() {
@@ -94,6 +109,12 @@ pub fn watch() -> Option<i32> {
         }
         let mut child = std::process::Command::new(&exe);
         child.args(std::env::args_os().skip(1)).env("NTSCRT_CHILD", "1").env("NTSCRT_STARTING", &marker).env("NTSCRT_GRAPHICS_MODE", mode.unwrap_or("auto"));
+        let (next, retry_no_device) = fallback(mode, &tried, &failed);
+        if retry_no_device {
+            child.env("NTSCRT_RETRY_NO_DEVICE", "1");
+        } else {
+            child.env_remove("NTSCRT_RETRY_NO_DEVICE");
+        }
         match tried.first() {
             // What it couldn't start with, for the window to say.
             Some(first) => child.env("NTSCRT_GRAPHICS_FELL_BACK", first.unwrap_or("auto")),
@@ -124,10 +145,16 @@ pub fn watch() -> Option<i32> {
         // business.
         if !marker.exists() || code == 0 {
             let _ = std::fs::remove_file(&marker);
+            recover::finish_takeover();
             return Some(code);
         }
         tried.push(mode);
-        let next = next_mode(&tried);
+        if retry_no_device && code == NO_EFFECTS {
+            window_only = mode;
+        }
+        // If the remaining drivers couldn't even open a window, go back
+        // once to one that could, to show the usual no-device guidance.
+        let next = next.or_else(|| window_only.take());
         crate::crash::log(&format!(
             "NTSCRT ended before its window was up, on {} (exit code {code:#x}): {}",
             name(mode),
@@ -137,6 +164,7 @@ pub fn watch() -> Option<i32> {
             Some(n) => mode = Some(n),
             None => {
                 let _ = std::fs::remove_file(&marker);
+                recover::finish_takeover();
                 let list: Vec<&str> = tried.iter().map(|m| name(*m)).collect();
                 crate::crash::alert(&format!(
                     "NTSCRT couldn't start on this PC.\n\nIt closed before its window opened with each graphics system it tried ({}). Updating the graphics driver is the most likely fix.\n\nThe details are in:\n{}\n\nPlease send that file with a bug report: github.com/finnmckenty/NTSCRT/issues",
@@ -163,12 +191,22 @@ pub fn starting() -> bool {
 /// The window is drawn and the engine made: tell the watcher (once). When
 /// this start was a fallback, the graphics system that worked is kept for
 /// next time, and what to tell the user comes back.
-pub fn up() -> Option<String> {
+pub fn up(engine_worked: bool) -> Option<String> {
     if !STARTING.swap(false, Ordering::Relaxed) {
         return None;
     }
     if let Some(marker) = std::env::var_os("NTSCRT_STARTING") {
+        if !engine_worked && std::env::var_os("NTSCRT_RETRY_NO_DEVICE").is_some() && std::path::Path::new(&marker).exists() {
+            // Leave both marker and recovery snapshot for the next child.
+            std::process::exit(NO_EFFECTS);
+        }
         let _ = std::fs::remove_file(marker);
+        recover::finish_takeover();
+    }
+    // A working window alone doesn't prove that this choice can draw
+    // effects. Recovery also waits for the first successful preview.
+    if !engine_worked || recover::recovery_backend().is_some() {
+        return None;
     }
     let from = std::env::var("NTSCRT_GRAPHICS_FELL_BACK").ok()?;
     let now = mode()?;
@@ -197,6 +235,16 @@ pub fn test_abort(phase: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_replacements_with_an_untried_backend_retry_a_missing_engine() {
+        assert_eq!(fallback(None, &[], &[]), (Some("dx12"), false));
+        assert_eq!(fallback(Some("gl"), &[], &[]), (Some("dx12"), false));
+        assert_eq!(fallback(Some("gl"), &[], &["dx12"]), (Some("vulkan"), true));
+        assert_eq!(fallback(Some("dx12"), &[None], &[]), (Some("gl"), true));
+        assert_eq!(fallback(Some("vulkan"), &[Some("gl")], &["dx12"]), (None, false));
+        assert_eq!(fallback(Some("gl"), &[Some("gl"), Some("vulkan")], &["dx12"]), (None, false));
+    }
 
     #[test]
     fn a_failed_start_goes_to_directx_then_opengl_then_vulkan_then_stops() {

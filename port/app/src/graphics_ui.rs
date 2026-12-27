@@ -2,8 +2,8 @@
 //!
 //! 0.30.2 could be told only through a text file (`graphics.txt` beside the
 //! crash log: recover.rs), which is no way to ask anybody to change a
-//! setting. This window writes that file: Automatic (no file: wgpu's own
-//! order, Vulkan first where there is one), or DirectX 12, Vulkan or OpenGL
+//! setting. This window writes that file: Automatic (no file, with a
+//! DirectX 12 preference on Intel UHD), or DirectX 12, Vulkan or OpenGL
 //! alone, for the window and the effects. It takes effect at the next
 //! start, which the window offers to do there and then, with the picture and
 //! the look put back (recover::restart_now).
@@ -29,8 +29,9 @@ pub struct GraphicsWindow {
     /// The choice as it stands (None: Automatic), and as it was at launch.
     chosen: Option<&'static str>,
     at_launch: Option<&'static str>,
-    /// The choice at launch was the app's own (after two lost devices).
+    /// The choice at launch was the app's own after a graphics failure.
     automatic: bool,
+    recovery: Option<&'static str>,
     error: Option<String>,
 }
 
@@ -40,8 +41,15 @@ impl GraphicsWindow {
             Ok(list) => Some(BACKENDS.iter().map(|b| b.0).filter(|b| list.split(|c: char| !c.is_ascii_alphanumeric()).any(|x| x == *b)).collect()),
             Err(_) => available,
         };
-        let chosen = recover::preferred_backend();
-        Self { open: std::env::var("NTSCRT_GRAPHICS").as_deref() == Ok("1"), available, chosen, at_launch: chosen, automatic: recover::preference_is_the_apps_own(), error: None }
+        let chosen = crate::startup::mode();
+        Self { open: std::env::var("NTSCRT_GRAPHICS").as_deref() == Ok("1"), available, chosen, at_launch: chosen, automatic: recover::preference_is_the_apps_own(), recovery: recover::recovery_backend(), error: None }
+    }
+
+    pub fn preview_worked(&mut self) {
+        if let Some(b) = self.recovery.take().filter(|b| Some(*b) == self.chosen) {
+            recover::keep_recovery(b);
+            self.automatic = true;
+        }
     }
 
     pub fn open(&mut self) {
@@ -110,7 +118,7 @@ impl GraphicsWindow {
                 }
             }
             if self.automatic && self.chosen == self.at_launch {
-                ui.label(egui::RichText::new("NTSCRT chose this itself, after its graphics device was lost twice in a row.").weak());
+                ui.label(egui::RichText::new("NTSCRT chose this after a graphics failure.").weak());
             }
             if let Some(e) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, e);

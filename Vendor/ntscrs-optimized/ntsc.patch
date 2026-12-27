@@ -1,0 +1,110 @@
+--- a/ntsc.rs
++++ b/ntsc.rs
+@@ -482,7 +482,8 @@
+     // For all four demodulation methods, we copy the original modulated signal to the scratch buffer, then write the
+     // demodulated Y signal back into yiq.y
+     let modulated = &mut yiq.scratch;
+-    modulated.copy_from_slice(yiq.y);
++    // Notch needs only the current row, so it can copy a block immediately
++    // before filtering it. Comb filters need neighboring original rows.
+
+     // The comb filters only work if we have at least 2 lines. To avoid a panic, use a notch filter if we have only 1 line.
+     if height == 1
+@@ -494,6 +495,10 @@
+         filter_mode = ChromaDemodulationFilter::Notch;
+     }
+
++    if !matches!(filter_mode, ChromaDemodulationFilter::Notch) {
++        modulated.copy_from_slice(yiq.y);
++    }
++
+     match filter_mode {
+         ChromaDemodulationFilter::Box => {
+             let lines = ZipChunks::new([yiq.y, yiq.i, yiq.q, modulated], width);
+@@ -504,15 +509,26 @@
+             });
+         }
+         ChromaDemodulationFilter::Notch => {
+-            // Apply a notch filter to the signal to remove the high-frequency chroma carrier, and store it in the
+-            // scratch buffer. We can then get *just* the chroma by subtracting the filtered signal from the original.
+-            let filter: TransferFunction = make_notch_filter(0.5, 2.0);
+-            filter_plane(info, yiq.y, width, &filter, InitialCondition::Zero, 0);
+-
+-            let lines = ZipChunks::new([yiq.y, yiq.i, yiq.q, modulated], width);
+-            lines.par_for_each(|index, [y, i, q, modulated]| {
+-                let xi = chroma_phase_shift(phase_shift, phase_offset, info.frame_num, index * 2);
+-                demodulate_chroma_line(y, i, q, modulated, xi, info.level);
++            let filter = make_notch_filter(0.5, 2.0);
++            // Preserve filter_plane's SIMD grouping, including its scalar
++            // tail. Each job owns its original signal and all three planes.
++            let blocks = ZipChunks::new([yiq.y, yiq.i, yiq.q, modulated], width * 8);
++            blocks.par_for_each(|block, [y, i, q, original]| {
++                original.copy_from_slice(y);
++                if y.len() == width * 8 && filter.should_use_simd(info.level) {
++                    let mut lines = y.chunks_exact_mut(width);
++                    let mut rows = std::array::from_fn(|_| lines.next().unwrap());
++                    filter.filter_signal_in_place::<8>(info.level, &mut rows, [0.0; 8], 0);
++                } else {
++                    for row in y.chunks_exact_mut(width) {
++                        filter.filter_signal_in_place::<1>(info.level, &mut [row], [0.0], 0);
++                    }
++                }
++                ZipChunks::new([y, i, q, original], width).seq_for_each(|row, [y, i, q, signal]| {
++                    let line = block * 8 + row;
++                    let xi = chroma_phase_shift(phase_shift, phase_offset, info.frame_num, line * 2);
++                    demodulate_chroma_line(y, i, q, signal, xi, info.level);
++                });
+             });
+         }
+         ChromaDemodulationFilter::OneLineComb => {
+@@ -1075,13 +1091,12 @@
+         noise_dest,
+     );
+
+-    for plane in [&mut yiq.y, &mut yiq.i, &mut yiq.q] {
+-        ZipChunks::new([plane], width).par_for_each(|index, [row]| {
+-            let shift =
+-                (noise_dest[index] / 0.022) * settings.intensity * 0.5 * info.horizontal_scale;
++    ZipChunks::new([yiq.y, yiq.i, yiq.q], width).par_for_each(|index, rows| {
++        let shift = (noise_dest[index] / 0.022) * settings.intensity * 0.5 * info.horizontal_scale;
++        for row in rows {
+             shift_row(row, shift, BoundaryHandling::Extend, info.level);
+-        })
+-    }
++        }
++    });
+ }
+
+ /// Drop out the chrominance signal from random lines.
+@@ -1503,15 +1518,22 @@
+                         _ => unreachable!(),
+                     };
+
+-                if let Some(yiq_upper) = yiq_upper.as_mut() {
+-                    yiq_upper.field = YiqField::Upper;
+-                    self.apply_effect_to_yiq_field(yiq_upper, frame_num_upper, scale_factor);
+-                }
+-
+-                if let Some(yiq_lower) = yiq_lower.as_mut() {
+-                    yiq_lower.field = YiqField::Lower;
+-                    self.apply_effect_to_yiq_field(yiq_lower, frame_num_lower, scale_factor);
+-                }
++                // split_at_row gives each field disjoint pixels and scratch.
++                // Keep the original field numbers (and thus noise seeds).
++                thread_pool::join(
++                    || {
++                        if let Some(upper) = yiq_upper.as_mut() {
++                            upper.field = YiqField::Upper;
++                            self.apply_effect_to_yiq_field(upper, frame_num_upper, scale_factor);
++                        }
++                    },
++                    || {
++                        if let Some(lower) = yiq_lower.as_mut() {
++                            lower.field = YiqField::Lower;
++                            self.apply_effect_to_yiq_field(lower, frame_num_lower, scale_factor);
++                        }
++                    },
++                );
+             }
+         }
+     }

@@ -22,6 +22,10 @@ bytemuck = { version = "1", features = ["derive"] }
 # over as pixels.
 wgpu = "28"
 
+[dev-dependencies]
+# Count live GPU resources in the regression tests only.
+wgpu = { version = "28", features = ["counters"] }
+
 # Why DirectX 12 took a device away, asked of the device itself for the
 # crash log (Engine::removed_reason).
 [target.'cfg(windows)'.dependencies]

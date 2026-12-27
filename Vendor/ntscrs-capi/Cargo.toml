@@ -10,7 +10,7 @@ name = "ntscrs_capi"
 crate-type = ["cdylib"]
 
 [dependencies]
-ntsc-rs = { path = "../ntsc-rs/crates/ntscrs" }
+ntsc-rs = { path = "../ntscrs-optimized" }
 
 [profile.release]
 lto = true

@@ -1,6 +1,7 @@
 import XCTest
 import Metal
 import AVFoundation
+import CrtAppBridge
 @testable import CrtCore
 
 /// One frame index means one picture on every path: counting decoded frames
@@ -138,7 +139,11 @@ final class VideoFrameTimeTests: XCTestCase {
             XCTAssertEqual(number(first.texture), i, "\(label): a reader from \(i)")
             XCTAssertEqual(first.presentationTime.seconds, times[i], accuracy: timeAccuracy, "\(label): a reader from \(i)")
             if i + 1 < frames {
-                XCTAssertEqual(number(try XCTUnwrap(from.nextFrame()).texture), i + 1, "\(label): after \(i)")
+                // An uncropped texture borrows the decoder's surface. Keep
+                // its frame alive through the CPU read, just as export does.
+                let next = try XCTUnwrap(from.nextFrame())
+                let observed = withExtendedLifetime(next) { number(next.texture) }
+                XCTAssertEqual(observed, i + 1, "\(label): after \(i)")
             }
         }
     }
@@ -196,6 +201,146 @@ final class VideoFrameTimeTests: XCTestCase {
             XCTAssertEqual(number(frame.clean), expected, "playback's frame \(expected)")
             XCTAssertEqual(frame.mediaTime, clip.seconds(ofFrame: expected), accuracy: 1e-6)
         }
+    }
+
+    private func next(_ pipe: PlaybackPipeline, generation: Int = 0) async throws -> PlaybackPipeline.Output {
+        for _ in 0..<500 {
+            if let out = pipe.takeOldest(generation: generation) { return out }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try XCTUnwrap(pipe.takeOldest(generation: generation), "Timed out waiting for video decode")
+    }
+
+    func testOnlyACompleteCacheBypassesDigitalAndAnEditResumesProcessing() async throws {
+        let clip = try await makeClip("cached.mp4", frames: 6, frameDuration: CMTime(value: 1, timescale: 24))
+        let cache = ChainInputCache(), stamp = ChainInputCache.Stamp(generation: 0, downscale: nil)
+        let called = ManagedAtomic(false)
+        let settings = DigitalSettings(values: [:])
+        let digital = PlaybackPipeline.Digital(settings: settings, history: DigitalHistory(id: 1) { _ in
+            called.store(true)
+            return settings
+        }, downscale: nil, sourceFPS: 24)
+        let config = PlaybackPipeline.Config(enabled: false, baseJSON: nil, perFrameJSON: nil,
+                                             generation: 0, digital: digital)
+        config.setCacheProbe { cache.isCached(frame: $0, generation: $1) }
+        let reader = try clip.makeSequentialReader()
+        for i in 0..<clip.totalFrames {
+            let frame = try XCTUnwrap(reader.nextFrame())
+            cache.insert(frame: i, texture: frame.texture, stamp: stamp)
+            if i == clip.totalFrames - 2 {
+                config.setCompleteCache(cache, stamp: stamp, frames: clip.totalFrames)
+                XCTAssertNil(config.snapshot().completeFrames)
+            }
+        }
+        config.setCompleteCache(cache, stamp: stamp, frames: clip.totalFrames)
+        let pipe = PlaybackPipeline(source: clip, device: context.device, startFrame: 3, config: config)
+        pipe.start()
+        defer { pipe.stop() }
+        for i in 3..<11 {
+            let out = try await next(pipe)
+            XCTAssertNil(out.processed)
+            XCTAssertEqual(number(out.clean), i % clip.totalFrames)
+            XCTAssertEqual(out.mediaTime, clip.seconds(ofFrame: i % clip.totalFrames), accuracy: 1e-6)
+        }
+        XCTAssertFalse(called.load())
+        cache.invalidateAll()
+        config.update(enabled: false, baseJSON: nil, perFrameJSON: nil, generation: 1, digital: digital)
+        XCTAssertNil(config.snapshot().completeFrames)
+        let resumed = try await next(pipe, generation: 1)
+        XCTAssertNotNil(resumed.processed)
+        XCTAssertTrue(called.load())
+    }
+
+    /// Capture the exact bytes before compression, excluding row padding.
+    private final class MovieCapture: @unchecked Sendable {
+        var pixels = Data()
+        var times: [CMTime] = []
+        func receive(_ buffer: CVPixelBuffer, _ time: CMTime) {
+            guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return XCTFail() }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<CVPixelBufferGetHeight(buffer) {
+                pixels.append(base + y * CVPixelBufferGetBytesPerRow(buffer), count: CVPixelBufferGetWidth(buffer) * 4)
+            }
+            times.append(time)
+        }
+    }
+
+    func testWarmMovieMatchesFreshThroughSeekWrapAndPartialCache() async throws {
+        let lib = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Vendor/ntscrs-capi/ntscrs_capi.dylib")
+        guard FileManager.default.fileExists(atPath: lib.path) else { throw XCTSkip("Build ntsc-rs first") }
+        if !NTSCFilter.isLibraryLoaded() { try NTSCFilter.loadLibrary(lib.path) }
+        let json = try XCTUnwrap(NtscStage()?.settingsJSON())
+        let clip = try await makeClip("warm.mp4", frames: 6, frameDuration: CMTime(value: 1001, timescale: 30000))
+        let crop = SourceCrop(ratio: .square)
+        let scale = DownscaleSpec(width: 96, height: 96, method: .area)
+        let stamp = ChainInputCache.Stamp(generation: 0, downscale: scale)
+        let cache = ChainInputCache()
+        let config = PlaybackPipeline.Config(enabled: true, baseJSON: json, perFrameJSON: nil,
+                                             generation: 0, digital: nil)
+        let pipe = PlaybackPipeline(source: clip, device: context.device, startFrame: 4, config: config, crop: crop)
+        pipe.start()
+        defer { pipe.stop() }
+        let pipeline = Pipeline(context: context)
+        // A seek can report an artificial PTS. After the wrap we have
+        // genuine sequential frames again. Leave one gap in the snapshot.
+        for i in 4..<12 {
+            let out = try await next(pipe)
+            XCTAssertEqual(out.frameIndex, i % 6)
+            XCTAssertEqual(out.movie != nil, i >= 6)
+            if i < 6 || i == 8 { continue }
+            let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+            let copy = try XCTUnwrap(pipeline.makeChainInputCopy(source: XCTUnwrap(out.processed),
+                                                                  downscale: scale, commandBuffer: cb))
+            XCTAssertTrue(cache.insert(output: out, texture: copy, stamp: stamp, commandBuffer: cb))
+            if i == 6 { XCTAssertNil(cache.snapshot(stamp: stamp)) }
+            cb.commit()
+            await cb.completed()
+            XCTAssertEqual(cb.status, .completed)
+        }
+        pipe.stop()
+        let snapshot = try XCTUnwrap(cache.snapshot(stamp: stamp))
+        cache.invalidateAll()
+        let reader = try clip.makeSequentialReader(crop: crop)
+        let first = try XCTUnwrap(reader.nextFrame())
+        let second = try XCTUnwrap(reader.nextFrame())
+        func lookup(_ frame: VideoSource.SequentialReader.Frame, _ index: Int,
+                    _ settings: String, _ region: SourceCrop?, _ downscale: DownscaleSpec?) -> MTLTexture? {
+            snapshot.lookup(source: clip, crop: region, downscale: downscale, json: settings,
+                            frame: frame, index: index)
+        }
+        XCTAssertNotNil(lookup(first, 0, json, crop, scale))
+        // Even an identical timestamp, source URL and raster size must
+        // miss if the input changed by one byte.
+        let firstByte = try XCTUnwrap(first.cropped?.buffer.contents()).assumingMemoryBound(to: UInt8.self)
+        firstByte.pointee ^= 1
+        XCTAssertNil(lookup(first, 0, json, crop, scale))
+        firstByte.pointee ^= 1
+        XCTAssertNotNil(lookup(first, 0, json, crop, scale))
+        XCTAssertNil(lookup(second, 0, json, crop, scale))
+        XCTAssertNil(lookup(first, 0, "{}", crop, scale))
+        XCTAssertNil(lookup(first, 0, json, nil, scale))
+        XCTAssertNil(lookup(first, 0, json, crop, nil))
+        func movie(_ cached: ChainInputCache.Snapshot?) async throws -> MovieCapture {
+            let capture = MovieCapture()
+            var settings = Mp4Exporter.Settings(outputURL: tmp.appendingPathComponent(UUID().uuidString + ".mp4"),
+                outputWidth: 192, outputHeight: 192, downscale: scale, presetPath: "", shaderEnabled: false,
+                glitch: GlitchSettings(values: ["vcr": 1, "both_fields": 1]), digital: nil, loopCount: 2, crop: crop)
+            settings.preview = { capture.receive($0, $1) }
+            settings.playbackCache = cached
+            try await Mp4Exporter(context: context).export(source: clip, paramValues: [:], settings: settings,
+                                                            ntscSettingsJSON: json, progress: { _ in })
+            return capture
+        }
+        let fresh = try await movie(nil)
+        let warm = try await movie(snapshot)
+        XCTAssertEqual(fresh.times.count, 12)
+        XCTAssertEqual(warm.times, fresh.times)
+        XCTAssertEqual(warm.pixels, fresh.pixels)
+        try FileManager.default.moveItem(at: clip.url, to: tmp.appendingPathComponent("renamed.mp4"))
+        XCTAssertNil(lookup(first, 0, json, crop, scale))
     }
 
     // MARK: which frame length

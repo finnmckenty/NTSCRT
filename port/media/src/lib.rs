@@ -246,12 +246,11 @@ mod wic {
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory, WICBitmapDitherTypeNone,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
     pub fn read(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         unsafe {
-            // Already initialized on this thread (the window's is STA): fine either way.
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _apartment = crate::mf::Apartment::enter()?;
             let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).context("Windows Imaging Component didn't start")?;
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let decoder = factory

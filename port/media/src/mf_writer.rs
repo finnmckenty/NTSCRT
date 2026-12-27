@@ -67,7 +67,7 @@ fn claim(path: &Path) -> Result<()> {
 /// The names of the encoders Windows has for this codec that run on a
 /// graphics card, for the log.
 pub(crate) fn hardware_encoders(codec: Codec) -> Result<Vec<String>> {
-    startup()?;
+    let _apartment = startup()?;
     let made = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
     let mut names = Vec::new();
     unsafe {
@@ -102,6 +102,8 @@ pub struct Writer {
     fps: (u32, u32),
     frame: u64,
     audio: Option<Audio>,
+    // Keep COM live through release of the sink and its audio reader.
+    _apartment: crate::mf::Apartment,
 }
 
 /// The clip's first audio track as 16-bit PCM (None: it has no sound, or
@@ -138,7 +140,7 @@ impl Writer {
         audio_from: Option<&Path>,
         loops: usize,
     ) -> Result<Self> {
-        startup()?;
+        let apartment = startup()?;
         let (w, h) = size;
         if w % 2 != 0 || h % 2 != 0 {
             bail!("video sizes must be even ({w} × {h})");
@@ -202,7 +204,7 @@ impl Writer {
                 }
             }
             sink.BeginWriting().context(EncoderFailure("couldn't start writing"))?;
-            Ok(Self { sink, encoder, video, size, fps, frame: 0, audio })
+            Ok(Self { sink, encoder, video, size, fps, frame: 0, audio, _apartment: apartment })
         }
     }
 

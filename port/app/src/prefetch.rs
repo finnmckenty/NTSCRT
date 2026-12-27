@@ -62,7 +62,7 @@ impl Prefetch {
             };
             let info = reader.info();
             let _ = tx.send(Ok(info));
-            run(&mut reader, info, &s);
+            run(|i| reader.frame(i), info, &s);
         });
         let info = rx.recv().map_err(|_| anyhow!("the decoder stopped"))??;
         Ok(Self { shared, thread: Some(thread), info })
@@ -87,7 +87,10 @@ impl Prefetch {
             if let Some(e) = st.error.take() {
                 return Err(anyhow!(e));
             }
-            st = cv.wait(st).expect("prefetch");
+            if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+                return Err(anyhow!("the video decoder stopped"));
+            }
+            st = cv.wait_timeout(st, std::time::Duration::from_secs(1)).expect("prefetch").0;
         }
     }
 }
@@ -95,7 +98,7 @@ impl Prefetch {
 impl Drop for Prefetch {
     fn drop(&mut self) {
         let (lock, cv) = &*self.shared;
-        lock.lock().expect("prefetch").stop = true;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         cv.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -103,7 +106,7 @@ impl Drop for Prefetch {
     }
 }
 
-fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condvar)) {
+fn run(mut decode: impl FnMut(usize) -> Result<ntscrt_media::Frame>, info: VideoInfo, shared: &(Mutex<State>, Condvar)) {
     let (lock, cv) = shared;
     let last = info.total_frames.saturating_sub(1);
     let ahead = ahead_for(info.width, info.height);
@@ -115,6 +118,12 @@ fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condva
             loop {
                 if st.stop {
                     return;
+                }
+                // Leave the failed position unset until the caller has
+                // chosen the frame to retry or seek past.
+                if st.error.is_some() {
+                    st = cv.wait(st).expect("prefetch");
+                    continue;
                 }
                 let want = st.want;
                 // Drop what's behind the one asked for, but keep the newest
@@ -135,15 +144,19 @@ fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condva
                     st.ring.clear();
                     pos = Some(want);
                 }
-                let p = pos.expect("set");
-                if p <= (want + ahead).min(last) && st.error.is_none() {
-                    break p;
+                // Decoding *ahead* may have failed while the requested
+                // frame is still cached. There is no next position until
+                // the next uncached request restarts decoding.
+                if let Some(p) = pos {
+                    if p <= (want + ahead).min(last) {
+                        break p;
+                    }
                 }
                 st = cv.wait(st).expect("prefetch");
             }
         };
         // Decode without holding the lock.
-        let decoded = reader.frame(next);
+        let decoded = decode(next);
         let mut st = lock.lock().expect("prefetch");
         match decoded {
             Ok(f) => {
@@ -162,6 +175,29 @@ fn run(reader: &mut VideoReader, info: VideoInfo, shared: &(Mutex<State>, Condva
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bad_future_frame_does_not_kill_the_decoder_or_lose_the_current_picture() {
+        let info = VideoInfo { width: 1, height: 1, fps: 3.0, fps_rational: (3, 1), total_frames: 3, duration: 1.0, rotation: 0 };
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let s = shared.clone();
+        let thread = std::thread::spawn(move || {
+            run(|index| {
+                if index == 1 {
+                    anyhow::bail!("broken frame");
+                }
+                Ok(ntscrt_media::Frame { index, width: 1, height: 1, rgba: vec![index as u8; 4] })
+            }, info, &s);
+        });
+        let reader = Prefetch { info, shared, thread: Some(thread) };
+        let (lock, cv) = &*reader.shared;
+        let (st, _) = cv.wait_timeout_while(lock.lock().unwrap(), std::time::Duration::from_secs(3), |s| s.error.is_none()).unwrap();
+        assert!(st.error.is_some());
+        drop(st);
+        assert_eq!(reader.frame(0).unwrap().rgba[0], 0);
+        assert_eq!(reader.frame(1).err().unwrap().to_string(), "broken frame");
+        assert_eq!(reader.frame(2).unwrap().rgba[0], 2);
+    }
 
     #[test]
     fn large_frames_are_read_less_far_ahead() {

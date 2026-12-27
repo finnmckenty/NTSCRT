@@ -15,6 +15,7 @@ Vendor/librashader/librashader_ld.h
 build/
 Vendor/ntscrs-capi/ntscrs_capi.dylib
 Vendor/ntscrs-capi/target/
+Vendor/ntscrs-optimized/target/
 dist/
 .build-x86/
 .build-tests/

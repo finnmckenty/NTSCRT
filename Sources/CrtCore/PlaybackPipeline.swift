@@ -42,6 +42,7 @@ public final class PlaybackPipeline {
         public let mediaTime: Double
         public let generation: Int
         let retain: CVPixelBuffer
+        let movie: ChainInputCache.MovieInput?
     }
 
     /// The Digital video stage for playback (nil = off): it runs on every
@@ -82,9 +83,26 @@ public final class PlaybackPipeline {
         /// the producer skips the NTSC step for that frame (it still decodes
         /// it — the clean frame feeds the compare side).
         private var isCached: (@Sendable (Int, Int) -> Bool)?
+        private var completeFrames: Int?
 
         public func setCacheProbe(_ probe: (@Sendable (Int, Int) -> Bool)?) {
-            lock.lock(); isCached = probe; lock.unlock()
+            lock.lock()
+            isCached = probe
+            completeFrames = nil
+            lock.unlock()
+        }
+
+        /// Main-thread only. Cache entries are never evicted during a
+        /// generation. Keep checking the live probe to catch invalidation
+        /// even before the new settings reach the producer.
+        public func setCompleteCache(_ cache: ChainInputCache, stamp: ChainInputCache.Stamp,
+                                     frames: Int) {
+            guard cache.isComplete(stamp: stamp, frames: frames) else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == stamp.generation, let digital,
+                  digital.downscale == stamp.downscale, isCached != nil else { return }
+            completeFrames = frames
         }
 
         /// - Parameter enabled: the NTSC stage.
@@ -102,6 +120,7 @@ public final class PlaybackPipeline {
                            perFrameJSON: (@Sendable (Int) -> String?)?,
                            generation: Int, digital: Digital?) {
             lock.lock()
+            if self.generation != generation { completeFrames = nil }
             self.enabled = enabled
             self.baseJSON = baseJSON
             self.perFrameJSON = perFrameJSON
@@ -114,10 +133,10 @@ public final class PlaybackPipeline {
                             perFrameJSON: (@Sendable (Int) -> String?)?,
                             generation: Int,
                             isCached: (@Sendable (Int, Int) -> Bool)?,
-                            digital: Digital?) {
+                            digital: Digital?, completeFrames: Int?) {
             lock.lock()
             defer { lock.unlock() }
-            return (enabled, baseJSON, perFrameJSON, generation, isCached, digital)
+            return (enabled, baseJSON, perFrameJSON, generation, isCached, digital, completeFrames)
         }
     }
 
@@ -278,6 +297,9 @@ public final class PlaybackPipeline {
         var appliedJSON: [String?] = [nil, nil]
         var reader = try? source.makeSequentialReader(startingAtFrame: startFrame, crop: crop)
         var frameIndex = startFrame
+        // A seeked reader can assign a synthetic first timestamp. Only
+        // reuse a pass decoded from the start, in its original order.
+        var ordinal = startFrame == 0 ? 0 : -1
         var absolute = startFrame
         workingAbsolute.store(absolute)
         let total = max(1, source.totalFrames)
@@ -295,18 +317,16 @@ public final class PlaybackPipeline {
             let wantsNtsc: Bool
             /// The frame is emitted processed (NTSC and/or Digital video).
             let wantsOutput: Bool
+            let eligibleForMovie: Bool
             /// Already holds the Digital video stage's picture.
             let slot: PoolSlot?
         }
 
-        // The Digital video stage keeps a stream's state from frame to
-        // frame, so it sees every decoded frame in order — late and cached
-        // ones too, in scratch memory rather than a pool slot (a burst of
-        // them would otherwise cycle through slots still queued or on
-        // screen). Its
-        // re-runs from a keyframe (at start, after a seek) decode earlier
-        // frames with a reader of their own.
-        let digitalRenderer = DigitalVideoRenderer()
+        // Partial caches still need every frame in order to feed the next
+        // miss. With full coverage no later frame depends on this stream.
+        // Drop it so a settings edit resumes like a seek, rebuilding from
+        // the right keyframe with the independent earlier-frame reader.
+        var digitalRenderer: DigitalVideoRenderer?
         let clipFrames = DigitalClipFrames(source: source, crop: crop)
         var scratch: [UInt8] = []
 
@@ -319,6 +339,7 @@ public final class PlaybackPipeline {
                 guard let frame = r.nextFrame() else {
                     reader = try? source.makeSequentialReader(startingAtFrame: 0, crop: crop)
                     frameIndex = 0
+                    ordinal = 0
                     continue
                 }
                 workingAbsolute.store(absolute)
@@ -329,20 +350,24 @@ public final class PlaybackPipeline {
                 let snap = config.snapshot()
                 let cached = snap.isCached?(frameIndex, snap.generation) ?? false
                 var digitalSlot: PoolSlot?
-                if let digital = snap.digital {
+                if cached && snap.completeFrames == total {
+                    digitalRenderer = nil
+                } else if let digital = snap.digital {
+                    let renderer = digitalRenderer ?? DigitalVideoRenderer()
+                    digitalRenderer = renderer
                     if hopeless || cached {
                         frame.withPixels { base, w, h, rb in
                             if scratch.count != w * h * 4 { scratch = [UInt8](repeating: 0, count: w * h * 4) }
                             scratch.withUnsafeMutableBytes { dst in
                                 for y in 0..<h { memcpy(dst.baseAddress! + y * w * 4, base + y * rb, w * 4) }
                                 digital.input(frame: frameIndex, width: w, height: h, earlier: clipFrames.visitor)
-                                    .apply(digitalRenderer, pixels: dst.baseAddress!, width: w, height: h, rowBytes: w * 4)
+                                    .apply(renderer, pixels: dst.baseAddress!, width: w, height: h, rowBytes: w * 4)
                             }
                         }
                     } else if let slot = preparedSlot(for: frame) {
                         digital.input(frame: frameIndex, width: slot.width, height: slot.height,
                                       earlier: clipFrames.visitor)
-                            .apply(digitalRenderer, pixels: slot.bytes, width: slot.width,
+                            .apply(renderer, pixels: slot.bytes, width: slot.width,
                                    height: slot.height, rowBytes: slot.rowBytes)
                         digitalSlot = slot
                     }
@@ -355,8 +380,11 @@ public final class PlaybackPipeline {
                                          json: snap.perFrameJSON?(frameIndex) ?? snap.baseJSON,
                                          wantsNtsc: snap.enabled && !cached,
                                          wantsOutput: (snap.enabled || snap.digital != nil) && !cached,
+                                         eligibleForMovie: ordinal == frameIndex && snap.enabled &&
+                                             snap.perFrameJSON == nil && snap.digital == nil,
                                          slot: digitalSlot))
                 }
+                if ordinal >= 0 { ordinal += 1 }
                 frameIndex = (frameIndex + 1) % total
                 absolute += 1
                 // Don't wait around assembling a pair while the consumer is
@@ -376,14 +404,25 @@ public final class PlaybackPipeline {
             }
             if batch.contains(where: { $0.wantsNtsc }) {
                 let batchCopy = batch
+                // Record successful settings before dispatch. The workers
+                // mustn't concurrently mutate the shared Swift array.
+                for (i, p) in batch.enumerated() where p.wantsNtsc {
+                    if let f = filters[i], let json = p.json, json != appliedJSON[i] {
+                        do {
+                            try f.setSettingsJSON(json)
+                            appliedJSON[i] = json
+                        } catch {
+                            appliedJSON[i] = nil
+                        }
+                    }
+                }
                 slots.withUnsafeMutableBufferPointer { slotsPtr in
                     DispatchQueue.concurrentPerform(iterations: batchCopy.count) { i in
                         guard batchCopy[i].wantsNtsc,
                               let f = filters[i],
                               let slot = slotsPtr[i] else { return }
-                        if let json = batchCopy[i].json, json != appliedJSON[i] {
-                            try? f.setSettingsJSON(json)
-                            appliedJSON[i] = json
+                        if batchCopy[i].eligibleForMovie {
+                            slotsPtr[i]?.sourcePixels = .init(slot.bytes, slot.width, slot.height, slot.rowBytes)
                         }
                         if !f.processBGRA8(slot.bytes, width: UInt(slot.width),
                                            height: UInt(slot.height),
@@ -399,13 +438,20 @@ public final class PlaybackPipeline {
             // Emit in order.
             let tPush = DispatchTime.now().uptimeNanoseconds
             for (i, p) in batch.enumerated() {
+                var movie: ChainInputCache.MovieInput?
+                if p.eligibleForMovie, p.wantsNtsc, let slot = slots[i], let pixels = slot.sourcePixels,
+                   let json = p.json, appliedJSON[i] == json {
+                    movie = .init(source: source, crop: crop, time: p.frame.presentationTime,
+                                  seed: p.frameIndex + 1, width: slot.width, height: slot.height,
+                                  json: json, pixels: pixels)
+                }
                 let out = Output(clean: p.frame.texture,
                                  processed: slots[i]?.texture,
                                  frameIndex: p.frameIndex,
                                  absoluteIndex: p.absolute,
                                  mediaTime: CMTimeGetSeconds(p.frame.presentationTime),
                                  generation: p.generation,
-                                 retain: p.frame._retain)
+                                 retain: p.frame._retain, movie: movie)
                 if !queue.push(out) { return }
             }
             if Self.perfLog {
@@ -430,6 +476,7 @@ public final class PlaybackPipeline {
     /// pixels straight into texture memory and ntsc-rs processes them in
     /// place — one copy total, no upload step.
     struct PoolSlot {
+        var sourcePixels: ChainInputCache.PixelDigest?
         let buffer: MTLBuffer
         let texture: MTLTexture
         let width: Int

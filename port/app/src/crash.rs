@@ -105,27 +105,45 @@ pub fn take_last() -> Option<String> {
     LAST.lock().ok().and_then(|mut l| l.take())
 }
 
+/// A hard reset may leave no panic or device callback (#41). Keep the
+/// most recent changes of graphics workload separately from errors. This
+/// contains no file paths, look names, pixels or graphics library messages.
+pub fn graphics_checkpoint(what: &str) {
+    if !cfg!(windows) { return }
+    let Some(mut f) = open_log(log_path().with_file_name("graphics.log"), 128 << 10) else { return };
+    let _ = writeln!(f, "{} — {what}", context(true));
+}
+
+fn open_log(path: PathBuf, limit: u64) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > limit) {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    options.create(true).open(path).ok()
+}
+
+fn context(graphics_only: bool) -> String {
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let context = CONTEXT.lock().map(|c| c.iter()
+        .filter(|(k, _)| !graphics_only || matches!(*k, "os" | "memory" | "window gpu" | "gpu" | "video memory" | "held to" | "stages" | "picture"))
+        .map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    format!("[unix {when}] NTSCRT {} ({}); {context}", crate::update::current_version(), std::env::consts::OS)
+}
+
 /// Append an entry to the log. Never fails loudly: this runs while things
 /// are already going wrong.
 pub fn log(what: &str) {
-    let path = log_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // (Kept short: start over past a megabyte.)
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
-        let _ = std::fs::remove_file(&path);
-    }
-    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
-    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let context = CONTEXT.lock().map(|c| c.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    let Some(mut f) = open_log(log_path(), 1 << 20) else { return };
     // What the graphics libraries said since the last entry.
     let said: Vec<String> = RECENT
         .lock()
         .map(|mut r| r.drain(..).map(|(line, times)| if times > 1 { format!("  {line} (×{times})") } else { format!("  {line}") }).collect())
         .unwrap_or_default();
     let said = if said.is_empty() { String::new() } else { format!("\nthe graphics libraries said, before this:\n{}", said.join("\n")) };
-    let _ = writeln!(f, "[unix {when}] NTSCRT {} ({}); {context}\n{what}{said}\n", crate::update::current_version(), std::env::consts::OS);
+    let _ = writeln!(f, "{}\n{what}{said}\n", context(false));
 }
 
 /// A panic's payload as text.

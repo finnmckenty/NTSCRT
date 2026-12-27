@@ -108,9 +108,12 @@ extension AppState {
 
         case .clip:
             let vs = videoSource!
-            let settings = mp4ExportSettings(route: .video, outputURL: url, size: size,
+            var settings = mp4ExportSettings(route: .video, outputURL: url, size: size,
                                              bitrate: exportBitrate(for: size),
                                              codec: exportFormat.codec ?? .h264)
+            if !Self.frameCacheOff, ntscJSON != nil, settings.digital == nil, !hasTimelineKeys {
+                settings.playbackCache = chainInputCache.snapshot(stamp: currentCacheStamp)
+            }
             try await Mp4Exporter(context: context).export(
                 source: vs, paramValues: params, settings: settings,
                 ntscSettingsJSON: ntscJSON, frameParams: exportFrameParams, progress: progress)
