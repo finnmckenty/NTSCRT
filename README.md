@@ -236,3 +236,9 @@ NTSCRT is free software under the [GNU General Public License, version 3 or late
 - Versions up to 0.31.0 were released under the MIT License and stay under it.
 
 The bundled ntsc-rs, librashader and RetroArch shaders keep their own licenses. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists them, and the full texts ship inside the app.
+
+## Linux (unofficial)
+
+Adds FFmpeg video import and MP4 export to the port, December 2026. Preview sound is not supported yet.
+
+Needs git, rustup and ffmpeg. Run port/fetch-librashader.sh once, then in port/: cargo run --release -p ntscrt --bin ntscrt
