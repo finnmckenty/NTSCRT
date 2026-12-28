@@ -242,3 +242,9 @@ The bundled ntsc-rs, librashader and RetroArch shaders keep their own licenses. 
 Adds FFmpeg video import and MP4 export to the port, December 2026. Preview sound is not supported yet.
 
 Needs git, rustup and ffmpeg. Run port/fetch-librashader.sh once, then in port/: cargo run --release -p ntscrt --bin ntscrt
+
+## Linux (unofficial)
+
+Adds FFmpeg video import and MP4 export to the port, December 2026. Preview sound is not supported yet.
+
+Needs git, rustup and ffmpeg. Run port/fetch-librashader.sh once, then in port/: cargo run --release -p ntscrt --bin ntscrt
