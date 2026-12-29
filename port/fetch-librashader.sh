@@ -3,28 +3,8 @@
 # librashader 0.12.1 includes the push-constant fix. Keep serial pipeline
 # creation on OpenGL to avoid a context-lock timeout on cold starts.
 set -euo pipefail
-PIN=07ac790cdb9826f37cf8e1daf5011f03e3c4daa7 # librashader-v0.12.1
 here="$(cd "$(dirname "$0")" && pwd)"
-dest="$here/vendor/librashader"
-# Parameter grouping follows declaration order on both platforms.
-patches=("$here/../licenses/librashader-parameter-order.patch" "$here/librashader-wgpu-serial-gl.patch")
-upstream=https://github.com/SnowflakePowered/librashader.git
-if [ ! -d "$dest/.git" ]; then
-  mkdir -p "$here/vendor"
-  git clone --quiet --no-checkout --depth 1 --branch librashader-v0.12.1 "$upstream" "$dest"
-fi
-# A checkout from an earlier build may predate the new pin. Once the
-# commit is present, subsequent runs and patch changes work offline.
-if ! git -C "$dest" cat-file -e "${PIN}^{commit}" 2>/dev/null; then
-  git -C "$dest" fetch --quiet --no-tags "$upstream" "$PIN"
-fi
-if [ "$(git -C "$dest" rev-parse HEAD)" = "$PIN" ] && git -C "$dest" -c core.autocrlf=false apply --reverse --check "${patches[@]}" 2>/dev/null; then
-  echo "librashader $PIN: patch already applied"
-else
-  git -C "$dest" -c core.autocrlf=false checkout --quiet --force --detach "$PIN"
-  git -C "$dest" -c core.autocrlf=false apply "${patches[@]}"
-  echo "librashader $PIN: patched"
-fi
+"$here/../scripts/prepare-librashader.sh" wgpu
 
 # A one-second Vulkan presentation stall can lose the window device (#41).
 # Remove this and the Cargo patch when using a release with gfx-rs/wgpu#11000.

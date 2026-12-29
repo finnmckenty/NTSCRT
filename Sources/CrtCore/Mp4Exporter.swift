@@ -383,7 +383,11 @@ public final class Mp4Exporter {
                                             earlier: clipFrames?.visitor))
                         }
                         let glitchFrame = zip(glitchRenderer, frameGlitch).map {
-                            GlitchFrame(renderer: $0.0, time: seconds, settings: $0.1)
+                            GlitchFrame(renderer: $0.0, time: seconds, settings: $0.1,
+                                clip: VcrClipFrame(source: source, index: passFrame, crop: settings.crop,
+                                                   downscale: settings.downscale, digital: digital) { i in
+                                    frameParams?(i, totalFrames).ntscJSON ?? ntscSettingsJSON
+                                })
                         }
                         let pts = pass == 0 ? frame.presentationTime : CMTimeAdd(
                             frame.presentationTime, CMTimeMultiply(clipDuration, multiplier: Int32(pass)))

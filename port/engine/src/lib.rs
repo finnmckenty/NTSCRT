@@ -1262,7 +1262,23 @@ impl Engine {
         // Baking ends before the CRT. It doesn't need the shader.
         self.begin_with_size(settings, None, self.source_size())?;
         let t = std::time::Instant::now();
-        let input = self.prepare(settings, earlier)?;
+        // A fresh, unfiltered source is already retained for Compare.
+        let keep_processed = self.prepared.is_some() || settings.digital.is_some() || settings.ntsc.is_some();
+        let prepared = self.prepare_frame(settings, earlier)?;
+        // A paused video fills its cache even with every effect off (#41).
+        // Digital and NTSC also finish in RAM. Only Downscale or a driver
+        // requiring a colour conversion needs a round trip for these pixels.
+        if settings.downscale.is_none() && self.raw_readback() {
+            if let PreparedFrame::Pixels(baked) = prepared.frame {
+                if keep_processed && !self.last_interim {
+                    self.prepared = Some(Prepared { frame: PreparedFrame::Pixels(baked.clone()), ..prepared });
+                }
+                self.pending_frame = false; // No queue writes to drain next time.
+                self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
+                return Ok(baked);
+            }
+        }
+        let input = self.upload_prepared(prepared).0;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let chain_input = match settings.downscale {
@@ -1272,14 +1288,25 @@ impl Engine {
         self.read_back(enc, &chain_input)
     }
 
-    /// `bake` and the preview from it in one go: one trip to the GPU and
-    /// back instead of two, and no re-upload.
+    /// Bake and preview together, with at most one trip to the GPU.
     pub fn bake_and_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<(Image, Image)> {
+        let raster = settings.downscale.map(|s| (s.width, s.height)).or_else(|| self.source_size());
+        if raster.is_some_and(|size| self.show_as_is(settings, plan, full_render, size)) {
+            let baked = self.bake(settings, earlier)?;
+            return Ok((baked.clone(), baked));
+        }
         self.begin(settings, None)?;
         let t = std::time::Instant::now();
-        let input = self.prepare(settings, earlier)?;
+        let prepared = self.prepare_frame(settings, earlier)?;
+        let (input, pixels) = self.upload_prepared(prepared);
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // The preview may need the GPU even when the cache already has
+        // its exact input on the CPU. Read back only the displayed image.
+        if let Some(baked) = pixels.filter(|_| settings.downscale.is_none() && self.raw_readback()) {
+            let shown = self.preview_from(enc, input, settings, plan, full_render)?;
+            return Ok((baked, shown));
+        }
         let chain_input = match settings.downscale {
             Some(spec) => self.downscale(&mut enc, &input, spec),
             None => input,
@@ -1314,9 +1341,19 @@ impl Engine {
     pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, baked: &Image) -> Result<Image> {
         self.begin(settings, Some((baked.width, baked.height)))?;
         self.last_interim = false;
+        if self.show_as_is(settings, plan, full_render, (baked.width, baked.height)) {
+            self.pending_frame = false;
+            return Ok(baked.clone());
+        }
         let tex = self.upload(baked);
         let enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         self.preview_from(enc, tex, settings, plan, full_render)
+    }
+
+    // At 1:1 the cached frame itself can go straight to the window.
+    fn show_as_is(&self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, (w, h): (u32, u32)) -> bool {
+        self.raw_readback() && settings.shader.is_none() && settings.glitch.is_none() && !full_render
+            && (w, h) == (plan.display_width, plan.display_height) && plan.whole_pixel_grids(w, h)
     }
 
     fn preview_from(&mut self, mut enc: wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, full_render: bool) -> Result<Image> {
@@ -1358,8 +1395,7 @@ impl Engine {
             // Skip the 6x intermediate. Check actual rows (including One
             // field) and both grids, since the planner may cap a large input.
             let (iw, ih) = (chain_input.width(), chain_input.height());
-            let whole = |(w, h): (u32, u32)| w % iw == 0 && h % ih == 0;
-            if !full_render && whole(size) && whole(display) {
+            if !full_render && plan.whole_pixel_grids(iw, ih) {
                 size = display;
                 if size == (iw, ih) {
                     return Ok(chain_input);
@@ -1489,26 +1525,20 @@ impl Engine {
     /// The source after the NTSC stage, on the GPU (cached until the source,
     /// NTSC settings or frame change).
     fn prepare(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<wgpu::Texture> {
+        let frame = self.prepare_frame(settings, earlier)?;
+        Ok(self.upload_prepared(frame).0)
+    }
+
+    fn prepare_frame(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Prepared> {
         let (id, source) = self.source.as_ref().context("no picture loaded")?;
         let key = prepared_key(*id, settings);
         if let Some(p) = self.prepared.take().filter(|p| p.key == key) {
             self.last_interim = false;
-            return match p.frame {
-                PreparedFrame::Pixels(pixels) => Ok(self.upload_prepared(key, &pixels)),
-                PreparedFrame::Uploaded(texture) => {
-                    self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(texture.clone()), downscaled: p.downscaled });
-                    Ok(texture)
-                }
-            };
+            return Ok(p);
         }
         let mut pixels = source.clone();
         self.preview_cpu_stages(settings, &mut pixels, earlier)?;
-        let tex = self.upload_prepared(key, &pixels);
-        if self.last_interim {
-            // Not the frame: the exact one replaces it once it lands.
-            self.prepared = None;
-        }
-        Ok(tex)
+        Ok(Prepared { key, frame: PreparedFrame::Pixels(pixels), downscaled: None })
     }
 
     /// A frame whose CPU stages (`cpu_stages` with these settings) already
@@ -1520,10 +1550,16 @@ impl Engine {
         self.prepared = Some(Prepared { key, frame: PreparedFrame::Pixels(processed), downscaled: None });
     }
 
-    fn upload_prepared(&mut self, key: PreparedKey, pixels: &Image) -> wgpu::Texture {
-        let tex = self.upload(pixels);
-        self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(tex.clone()), downscaled: None });
-        tex
+    /// Return ownership of any CPU pixels to the caller for the clip cache.
+    fn upload_prepared(&mut self, prepared: Prepared) -> (wgpu::Texture, Option<Image>) {
+        let (tex, pixels) = match prepared.frame {
+            PreparedFrame::Pixels(img) => (self.upload(&img), Some(img)),
+            PreparedFrame::Uploaded(tex) => (tex, None),
+        };
+        if !self.last_interim {
+            self.prepared = Some(Prepared { frame: PreparedFrame::Uploaded(tex.clone()), ..prepared });
+        }
+        (tex, pixels)
     }
 
     fn upload(&mut self, pixels: &Image) -> wgpu::Texture {

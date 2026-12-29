@@ -30,6 +30,18 @@ public enum VcrChannel {
     /// gain of 5 (14 dB) — zero at 122 kHz, pole at 612 kHz.
     static let emphasisZeroMHz = 1 / (2 * Double.pi * 1.3)
     static let emphasisPoleMHz = 5 / (2 * Double.pi * 1.3)
+    /// Half of a 61-tap Hamming-windowed sinc, center first. Keeps Y
+    /// aligned with color. Otherwise fine detail generates FM sidebands
+    /// that land on the tape's color-under carrier.
+    static let recordTaps: [Float] = {
+        let f = TapeSystem.vhs.recordMHz / sampleRate
+        let a = (0...30).map { i -> Double in
+            let x = Double.pi * Double(i)
+            return (i == 0 ? 2 * f : sin(2 * f * x) / x) * (0.54 + 0.46 * cos(x / 30))
+        }
+        let gain = 2 * a.reduce(0, +) - a[0]
+        return a.map { Float($0 / gain) }
+    }()
     /// Recorded FM is clipped at these levels after emphasis (IRE).
     static let whiteClipIRE: Float = 226, darkClipIRE: Float = -82
     /// The FM band's analytic band-pass, and the demodulated luma low-pass:
@@ -257,6 +269,7 @@ public struct VcrFieldPlan {
     /// and the seconds since this recording started (they move).
     public var oldAmount: Float = 0
     public var oldTime: Float = 0
+    public var recordingStart: Double?
 
     public init(lines: [VcrLine], tape: TapeParams, deck: DeckParams, format: TapeFormat = .sp,
                 earlier: [VcrFieldPlan] = []) {
@@ -293,7 +306,7 @@ public final class VcrStage {
         self.device = device
         let library = try device.makeLibrary(source: Self.metalSource, options: nil)
         var p: [String: MTLComputePipelineState] = [:]
-        for name in ["vcr_input", "vcr_record", "vcr_tape", "vcr_magnet", "vcr_play", "vcr_fmband",
+        for name in ["vcr_input", "vcr_limit", "vcr_record", "vcr_tape", "vcr_magnet", "vcr_play", "vcr_fmband",
                      "vcr_demod", "vcr_line", "vcr_comb", "vcr_burst", "vcr_acc", "vcr_out"] {
             guard let fn = library.makeFunction(name: name) else {
                 throw NSError(domain: "VcrStage", code: 1,
@@ -344,7 +357,7 @@ public final class VcrStage {
         var l2b2: Float, l2a1: Float, l2a2: Float, recLP: Float
         var r1b0: Float, r1b1: Float, r1b2: Float, r1a1: Float
         var r1a2: Float, r2b0: Float, r2b1: Float, r2b2: Float
-        var r2a1: Float, r2a2: Float, recPad0: Float, recPad1: Float
+        var r2a1: Float, r2a2: Float, limitY: UInt32, detail: Float
     }
 
     /// A copying deck's composite input: a trap at the color subcarrier
@@ -408,7 +421,7 @@ public final class VcrStage {
     /// through first, on a copy.
     public func encode(into cb: MTLCommandBuffer, input: MTLTexture, output: MTLTexture,
                        plan: VcrFieldPlan, settings: GlitchSettings, raster: ReceiverRaster,
-                       fieldIndex: UInt32) {
+                       fieldIndex: UInt32, old: MTLTexture? = nil, age: Float = 0) {
         var source = input
         for (i, gen) in plan.earlier.enumerated() {
             guard let tex = passTexture(i % 2, like: input) else { return }
@@ -418,12 +431,12 @@ public final class VcrStage {
         }
         encodePass(into: cb, input: source, output: output, plan: plan,
                    compensate: settings.flag("dropout_compensation"), picture: DeckPicture(settings),
-                   raster: raster, fieldIndex: fieldIndex)
+                   raster: raster, fieldIndex: fieldIndex, old: old, age: age)
     }
 
     private func encodePass(into cb: MTLCommandBuffer, input: MTLTexture, output: MTLTexture,
                             plan: VcrFieldPlan, compensate: Bool, picture: DeckPicture,
-                            raster: ReceiverRaster, fieldIndex: UInt32) {
+                            raster: ReceiverRaster, fieldIndex: UInt32, old: MTLTexture? = nil, age: Float = 0) {
         let rows = min(plan.lines.count, input.height)
         guard rows > 0 else { return }
         let n = VcrChannel.samplesPerLine, segs = VcrChannel.segments
@@ -436,8 +449,8 @@ public final class VcrStage {
         let lp2 = VcrChannel.lowPass(sys.lumaMHz, q: VcrChannel.lumaQ.1)
         // The record side's low-pass (`TapeSystem.recordMHz`).
         let rec = sys.recordMHz
-        let r1 = VcrChannel.lowPass(rec ?? 1, q: VcrChannel.lumaQ.0)
-        let r2 = VcrChannel.lowPass(rec ?? 1, q: VcrChannel.lumaQ.1)
+        let r1 = VcrChannel.lowPass(rec, q: VcrChannel.lumaQ.0)
+        let r2 = VcrChannel.lowPass(rec, q: VcrChannel.lumaQ.1)
         let cp = VcrChannel.lowPass(VcrChannel.chromaMHz)
         let ck = VcrChannel.lowPass(Self.inputChromaMHz)
         var u = Uniforms(
@@ -479,9 +492,10 @@ public final class VcrStage {
             fmTip: Float(sys.syncTipMHz), irePerMHz: Float(140 / sys.deviationMHz),
             fmLo: Float(sys.fmLimitsMHz.0), fmHi: Float(sys.fmLimitsMHz.1),
             l2b0: lp2[0], l2b1: lp2[1], l2b2: lp2[2], l2a1: lp2[3], l2a2: lp2[4],
-            recLP: rec == nil ? 0 : 1,
+            recLP: sys == .vhs ? 0 : 1,
             r1b0: r1[0], r1b1: r1[1], r1b2: r1[2], r1a1: r1[3], r1a2: r1[4],
-            r2b0: r2[0], r2b1: r2[1], r2b2: r2[2], r2a1: r2[3], r2a2: r2[4], recPad0: 0, recPad1: 0)
+            r2b0: r2[0], r2b1: r2[1], r2b2: r2[2], r2a1: r2[3], r2a2: r2[4],
+            limitY: sys == .vhs && !plan.linked ? 1 : 0, detail: sys == .vhs && fmt.speed == 2 ? 0.40 : 0)
 
         let samples = rows * n
         let lineBytes = rows * MemoryLayout<VcrLine>.stride
@@ -536,7 +550,11 @@ public final class VcrStage {
         enc.setTexture(input, index: 0)
         enc.setTexture(output, index: 1)
 
+        var elapsed: Float = old == nil ? -1 : age
+        enc.setBytes(&elapsed, length: 4, index: 15)
+        enc.setTexture(old ?? input, index: 2)
         grid("vcr_input", n, rows)
+        if u.limitY != 0 { grid("vcr_limit", n, rows) }
         perRow("vcr_record", lanes: plan.linked ? 2 : 1)
         grid("vcr_tape", segs, rows)
         grid("vcr_magnet", n, rows)
@@ -588,7 +606,7 @@ public final class VcrStage {
                          tapeW: t.width, refUM: 58, fmTip: 0, irePerMHz: 0, fmLo: 0, fmHi: 0,
                          l2b0: 0, l2b1: 0, l2b2: 0, l2a1: 0, l2a2: 0, recLP: 0,
                          r1b0: 0, r1b1: 0, r1b2: 0, r1a1: 0, r1a2: 0,
-                         r2b0: 0, r2b1: 0, r2b2: 0, r2a1: 0, r2a2: 0, recPad0: 0, recPad1: 0)
+                         r2b0: 0, r2b1: 0, r2b2: 0, r2a1: 0, r2a2: 0, limitY: 0, detail: 0)
         var raw: [Float] = []
         for p in points { raw += [Float(bitPattern: UInt32(bitPattern: p.base)), p.offset, p.y, 0] }
         let inBuf = device.makeBuffer(bytes: raw, length: raw.count * 4, options: .storageModeShared)!
@@ -638,7 +656,8 @@ public final class VcrStage {
         float l2b2, l2a1, l2a2, recLP;
         float r1b0, r1b1, r1b2, r1a1;
         float r1a2, r2b0, r2b1, r2b2;
-        float r2a1, r2a2, recPad0, recPad1;
+        float r2a1, r2a2;
+        uint limitY; float detail;
     };
     inline float bq(thread float4& s, float x, float b0, float b1, float b2, float a1, float a2) {
         float y = b0 * x + b1 * s.x + b2 * s.y - a1 * s.z - a2 * s.w;
@@ -893,6 +912,8 @@ public final class VcrStage {
     // Borrow playback's luma/chroma buffers until vcr_demod. A first
     // recording needs no composite separation. Write its Y and IQ directly.
     kernel void vcr_input(constant VcrU& U [[buffer(0)]],
+                          constant float& elapsed [[buffer(15)]],
+                          texture2d<float, access::read> prior [[texture(2)]],
                           device float* rf [[buffer(2)]],
                           device float* inputY [[buffer(7)]],
                           device float2* inputC [[buffer(8)]],
@@ -920,6 +941,16 @@ public final class VcrStage {
             float3 q = rgb2yiq(mix(a, b, f));
             ire = 7.5 + 92.5 * q.x;
             c = q.yz;
+            if (elapsed >= 0.0f) {
+                // Residual low-frequency color-under at the edit. The old
+                // track beats against the new one until the tape settles.
+                float2 prev = rgb2yiq(prior.read(uint2(clamp(ix, 0, w - 1), y)).rgb).yz;
+                float angle = 24.0f * elapsed + 0.019f * float(y) + 0.045f * u;
+                float2 rot = float2(cos(angle), sin(angle));
+                float leakage = 0.85f * exp(-5.4f * elapsed);
+                c = c * (1.0f - 0.45f * leakage)
+                    + leakage * (prev.x * rot + prev.y * float2(-rot.y, rot.x));
+            }
         }
         if (U.link != 0u) {
             // A copy arrives over composite: color on the 3.58 MHz
@@ -931,10 +962,32 @@ public final class VcrStage {
             inputY[j] = comp;
             inputC[j] = (2.0 / 92.5) * comp * float2(cs, sn);
         } else {
-            rf[j] = ire;
+            if (U.limitY != 0) inputY[j] = ire;
+            else rf[j] = ire;
             iq[j] = c;
         }
     }
+
+    // Dubs already passed through a deck and a composite input trap.
+    // Only the first recording has the source's full bandwidth.
+    constant float recTaps[31] = {\(VcrChannel.recordTaps.map { String($0) }.joined(separator: ","))};
+    kernel void vcr_limit(constant VcrU& U [[buffer(0)]],
+                          device const float* inputY [[buffer(7)]],
+                          device float* rf [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+        int i = int(gid.x), n = int(U.n), row = int(gid.y)*n;
+        float y = inputY[row+i] * recTaps[0];
+        for (int k = 1; k <= 30; k++)
+            y += (inputY[row+max(0,i-k)] + inputY[row+min(n-1,i+k)]) * recTaps[k];
+        rf[row+i] = y;
+    }
+
+    // EP detail emphasis. Boost small excursions above a 1 MHz low-pass,
+    // limiting the extra boost on hard edges. Playback solves the inverse
+    // quadratic and updates the same low-pass with the recovered signal.
+    // Knee and gain are tuning choices.
+    constant float DETAIL_STEP = \(Float(1 - exp(-2 * Double.pi / VcrChannel.sampleRate)));
+    constant float KNEE = 6.0;
 
     // Only the recursive filters and FM phase need scan order. On a
     // copy, run the two independent signal paths concurrently.
@@ -981,9 +1034,14 @@ public final class VcrStage {
             }
         }
         float phase = 6.2831853 * tuni(U.seed ^ 0xA5A5u, U.field, int(y), 1);
-        float xPrev = rf[row], ePrev = xPrev;
+        float xPrev = rf[row], ePrev = xPrev, trend = xPrev;
         for (uint i = 0; i < U.n; i++) {
             float ire = rf[row + i];
+            if (U.detail > 0) {
+                float h = ire - trend;
+                trend += DETAIL_STEP * h;
+                ire += U.detail * h * KNEE / (KNEE + abs(h));
+            }
             // Main emphasis, then the white and dark clips.
             float e = U.emB0 * ire + U.emB1 * xPrev - U.emA1 * ePrev;
             xPrev = ire; ePrev = e;
@@ -1356,11 +1414,18 @@ public final class VcrStage {
         for (int i = int(N) - 1; i >= 0; i--)
             luma[row + uint(i)] = biquad(s2, biquad(s, luma[row + uint(i)], U.lb0, U.lb1, U.lb2, U.la1, U.la2),
                                          U.l2b0, U.l2b1, U.l2b2, U.l2a1, U.l2a2);
-        float xp = luma[row], yp = luma[row], low = luma[row];
+        float xp = luma[row], yp = luma[row], low = luma[row], trend = xp;
         for (uint i = 0; i < N; i++) {
             float x = luma[row + i];
             float v = U.deB0 * x + U.deB1 * xp - U.deA1 * yp;
             xp = x; yp = v;
+            if (U.detail > 0) {
+                float z = v - trend;
+                float b = KNEE * (1.0 + U.detail) - abs(z);
+                float h = sign(z) * 0.5 * (sqrt(b*b + 4.0 * KNEE * abs(z)) - b);
+                v = trend + h;
+                trend += DETAIL_STEP * h;
+            }
             luma[row + i] = v;
             // The canceller's low-pass, forward.
             low += NC_STEP * (v - low);
@@ -1373,7 +1438,10 @@ public final class VcrStage {
         for (int i = int(N) - 1; i >= 0; i--) {
             low += NC_STEP * (lowPass[row + uint(i)] - low);
             float v = luma[row + uint(i)];
-            v -= clamp(v - low, -U.ncClip, U.ncClip);
+            // EP has already attenuated fine grain in de-emphasis.
+            // Back off the canceller by the small-signal gain so the two
+            // stages together don't erase low-contrast texture.
+            v -= clamp(v - low, -U.ncClip, U.ncClip) / (1.0 + U.detail);
             lowPass[row + uint(i)] = v;
         }
     }
@@ -1497,21 +1565,37 @@ public final class VcrStage {
         float2 c = float2(0.0);
         for (int i = n0; i < n1; i++) {
             float v = luma[gid.y * U.n + uint(i)];
+            float2 iq = chroma[gid.y * U.n + uint(i)];
             if (v > 5000.0) {
                 v -= 10000.0;
-                // Dropout: with compensation, the deck replays the line
-                // before from its one-line delay — that line's own output,
-                // so a tall flaw repeats one line down several.
+                // Recirculating one-line delay. Trace back only through
+                // flagged samples. Timing wanders a little on every trip.
+                // The bandwidth of repeated delays falls as 1/sqrt(trips).
+                // Leave the detector's leading spark and uncompensated
+                // signal alone when the hold runs out.
                 if (U.doc != 0u) {
-                    for (int k = 1; k <= 64 && int(gid.y) - k >= 0; k++) {
-                        float w = luma[uint(int(gid.y) - k) * U.n + uint(i)];
-                        if (w < 5000.0) { v = w; break; }
-                        v = w - 10000.0;
+                    int j = i;
+                    for (uint k = 1; k <= 12 && k <= gid.y; k++) {
+                        uint row = (gid.y - k) * U.n;
+                        float slip = tuni(U.seed, U.field, int(gid.y-k), 103);
+                        j = clamp(j + int(round((slip - 0.5) * 3.0)), 0, int(U.n)-1);
+                        float w = luma[row + uint(j)];
+                        if (w > 5000.0) continue;
+                        int radius = int(round(2.0 * sqrt(float(k))));
+                        float a = luma[row + uint(max(0, j-radius))];
+                        float b = luma[row + uint(min(int(U.n)-1, j+radius))];
+                        float blur = 0.5 * w + 0.25 * ((a > 5000.0 ? w : a) + (b > 5000.0 ? w : b));
+                        v = mix(50.0, blur, exp(-0.038 * float(k)));
+                        // Color-under can survive long after FM drops
+                        // out. Keep the live low band, feeding in a little
+                        // of the delayed color only for short interruptions.
+                        iq = mix(iq, chroma[row + uint(j)], 0.52 * exp(-0.65 * float(k)));
+                        break;
                     }
                 }
             }
             ire += v;
-            c += chroma[gid.y * U.n + uint(i)];
+            c += iq;
         }
         float cnt = float(n1 - n0);
         ire /= cnt; c /= cnt;

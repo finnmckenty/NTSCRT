@@ -165,6 +165,7 @@ public final class GifExporter {
                                   height: Int(source.pixelSize.height),
                                   downscale: settings.downscale))
         let reader = try source.makeSequentialReader(crop: settings.crop)
+        ctx.clip = source
         ctx.clipFrames = settings.digital.map { _ in DigitalClipFrames(source: source, crop: settings.crop) }
         try await Task.detached { [pipeline = self.pipeline] in
             var sourceIndex = 0
@@ -210,6 +211,7 @@ public final class GifExporter {
         let ntscStage: NtscStage?
         let digitalStage: DigitalStage?
         /// A clip's earlier frames, for the Digital stage's re-runs.
+        var clip: VideoSource?
         var clipFrames: DigitalClipFrames?
         let target: MTLTexture
         /// Set when the requested size would alias the scanlines.
@@ -328,7 +330,12 @@ public final class GifExporter {
             // Render big and integrate down, so the scanline pattern isn't
             // aliased into bands at GIF sizes.
             let glitchFrame = zip(glitchRenderer, glitch).map { pair in
-                GlitchFrame(renderer: pair.0, time: time, settings: pair.1)
+                GlitchFrame(renderer: pair.0, time: time, settings: pair.1, clip: clip.map {
+                    VcrClipFrame(source: $0, index: digitalFrame, crop: settings.crop,
+                                 downscale: settings.downscale, digital: settings.digital) { [ntscStage] _ in
+                        ntscStage?.settingsJSON()
+                    }
+                })
             }
             try ExportFrame.encode(into: cb, pipeline: pipeline,
                                    chain: chain, bypass: bypass, supersample: supersample,

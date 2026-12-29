@@ -40,6 +40,7 @@ public final class GlitchRenderer {
         case history(Int, Double)
     }
     private var output: MTLTexture?
+    private var pictures: VcrPictures?
     private var otherField: MTLTexture?
     private var scratch: MTLTexture?
     public private(set) var lastPlan: GlitchFieldPlan?
@@ -111,7 +112,8 @@ public final class GlitchRenderer {
                        chainInput: MTLTexture,
                        time: Double,
                        settings: GlitchSettings,
-                       history: @autoclosure () -> GlitchHistory? = nil) throws -> MTLTexture {
+                       history: @autoclosure () -> GlitchHistory? = nil,
+                       clip: VcrClipFrame? = nil) throws -> MTLTexture {
         let raster = ReceiverRaster(width: chainInput.width, activeLines: chainInput.height)
         // A finished background re-run is taken up by the next frame drawn.
         // (Waiting for its own hop to the main queue held the old state on
@@ -183,6 +185,16 @@ public final class GlitchRenderer {
         // Both fields: the one before, from the other head, on the rows
         // between this one's.
         let before = settings.vcr && settings.flag("both_fields") ? sim.plan(back: 1) : nil
+        let start = plan.vcr?.recordingStart
+        if let clip, before != nil || start != nil {
+            let cache = pictures ?? VcrPictures()
+            pictures = cache
+            let pair = try cache.inputs(clip, current: chainInput, time: time, both: before != nil,
+                                        start: start, context: context, cb: cb)
+            return try render(into: cb, chainInput: chainInput, plan: plan, before: before,
+                              previous: pair.field, old: pair.old, age: Float(time - (start ?? time)))
+        }
+        pictures = nil
         return try render(into: cb, chainInput: chainInput, plan: plan, before: before)
     }
 
@@ -193,6 +205,7 @@ public final class GlitchRenderer {
     public func restart() {
         cancelRerun()
         simulator = nil
+        pictures = nil
         checkpoints = []
         checkpointKey = nil
         lastSettings = nil
@@ -319,16 +332,18 @@ public final class GlitchRenderer {
     /// Draw a plan again without moving time (a still export of exactly what
     /// the preview shows).
     public func render(into cb: MTLCommandBuffer, chainInput: MTLTexture,
-                       plan: GlitchFieldPlan, before: GlitchFieldPlan? = nil) throws -> MTLTexture {
+                       plan: GlitchFieldPlan, before: GlitchFieldPlan? = nil,
+                       previous: MTLTexture? = nil, old: MTLTexture? = nil, age: Float = 0) throws -> MTLTexture {
         let out = try texture(&output, width: chainInput.width, height: chainInput.height,
                               format: chainInput.pixelFormat, usage: [.shaderRead, .shaderWrite])
-        stage.encode(into: cb, input: chainInput, output: out, plan: plan)
+        stage.encode(into: cb, input: chainInput, output: out, plan: plan, old: old, age: age)
         if let before {
             // An interlaced frame: this field keeps the rows of its own
             // parity, and the field before it is drawn on the others.
             let other = try texture(&otherField, width: chainInput.width, height: chainInput.height,
                                     format: chainInput.pixelFormat, usage: [.shaderRead, .shaderWrite])
-            stage.encode(into: cb, input: chainInput, output: other, plan: before)
+            stage.encode(into: cb, input: previous ?? chainInput, output: other, plan: before,
+                         old: old, age: age - Float(1 / NTSCTiming.fieldRate))
             stage.weave(into: cb, field: other, output: out,
                         rows: UInt32(truncatingIfNeeded: plan.signalField + 1) & 1)
         }

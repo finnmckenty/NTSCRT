@@ -31,6 +31,14 @@ pub struct PreviewPlan {
 }
 
 impl PreviewPlan {
+    /// Both grids must preserve every actual input texel, including the
+    /// shorter raster of a single field and any render-size cap.
+    pub(crate) fn whole_pixel_grids(&self, width: u32, height: u32) -> bool {
+        width != 0 && height != 0
+            && self.render_width.max(1) % width == 0 && self.render_height.max(1) % height == 0
+            && self.display_width.max(1) % width == 0 && self.display_height.max(1) % height == 0
+    }
+
     pub fn needs_downsample(&self) -> bool {
         self.render_width != self.display_width || self.render_height != self.display_height
     }

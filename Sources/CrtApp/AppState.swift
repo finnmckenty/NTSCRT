@@ -1093,6 +1093,20 @@ final class AppState {
         return r
     }()
 
+    var vcrClip: VcrClipFrame? {
+        guard let source = videoSource, glitchSettings.vcr,
+              glitchSettings.flag("both_fields") || glitchSettings.flag("recording_start") else { return nil }
+        return VcrClipFrame(source: source, index: currentFrameIndex, crop: activeCrop,
+                            downscale: downscaleSpec, generation: ntscGeneration,
+                            digital: digitalExport, cached: { [weak self] index in
+            guard let self, !Self.frameCacheOff, self.bakesChainInput else { return nil }
+            return self.chainInputCache.lookup(frame: index, stamp: self.currentCacheStamp)
+        }) { [weak self] index in
+            guard let self, self.ntscEnabled else { return nil }
+            return self.perFrameNtscJSON()?(index) ?? self.ntscStage?.settingsJSON()
+        }
+    }
+
     /// The receiver's clock for the frame on screen: a video's own time, the
     /// timeline's playhead on a still, or wall-clock time while Animate runs
     /// on a still without a timeline. Exports use the same mapping.
@@ -1925,7 +1939,7 @@ final class AppState {
                                         target: (size.width, size.height))
             let glitchFrame = (glitchStageActive ? glitchRenderer : nil).map {
                 GlitchFrame(renderer: $0, time: glitchTime, settings: stageGlitchSettings,
-                            history: glitchHistory)
+                            history: glitchHistory, clip: vcrClip)
             }
             try ExportFrame.encode(into: cb, pipeline: pipeline,
                                    chain: exportChain, bypass: ShaderBypass(context: context),

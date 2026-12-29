@@ -29,7 +29,7 @@ Sources/
   CrtSmoke/        CLI verifier: input image → optional downscale → shader → PNG
   CrtApp/          SwiftUI app: sidebar UI + MTKView preview + PNG export
 Vendor/
-  librashader/     librashader.dylib + headers (built locally; not in git)
+  librashader/     librashader.dylib (built locally)
   slang-shaders/   submodule of libretro/slang-shaders (preset .slangp files)
 ```
 
@@ -38,29 +38,12 @@ Vendor/
 - macOS 14+ on Apple Silicon
 - Xcode Command Line Tools (`xcode-select --install`) — enough for the CLI
 - Full Xcode (App Store) — only for `swift test` (XCTest) and universal `--arch` builds; the app itself builds with the CLT
-- Rust toolchain (`brew install rust`) — to build librashader from source
+- Stable Rust for librashader. A universal build needs both macOS targets. On Apple Silicon, install them with `brew install rustup`, `rustup toolchain install stable` and `rustup target add --toolchain stable x86_64-apple-darwin`.
 
 ## Build
 
 ```sh
 git submodule update --init --recursive
-
-# Build librashader once (universal). The `stable` feature lets it compile on
-# stable Rust. Homebrew's rust is host-only; install rustup for the x86_64
-# target: brew install rustup && rustup toolchain install stable &&
-#         rustup target add --toolchain stable x86_64-apple-darwin
-# Keep shader controls in their original order on both platforms.
-# See docs/librashader-comparison.md for the Royale test and memory results.
-git clone --depth 1 --branch librashader-v0.12.1 https://github.com/SnowflakePowered/librashader.git /tmp/librashader-src
-git -C /tmp/librashader-src checkout 07ac790cdb9826f37cf8e1daf5011f03e3c4daa7
-git -C /tmp/librashader-src apply "$PWD/licenses/librashader-parameter-order.patch"
-mkdir -p Vendor/librashader
-TC="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin"
-(cd /tmp/librashader-src && RUSTC="$TC/bin/rustc" "$TC/bin/cargo" build --locked --release -p librashader-capi --features stable --target aarch64-apple-darwin)
-(cd /tmp/librashader-src && RUSTC="$TC/bin/rustc" "$TC/bin/cargo" build --locked --release -p librashader-capi --features stable --target x86_64-apple-darwin)
-lipo -create /tmp/librashader-src/target/aarch64-apple-darwin/release/liblibrashader_capi.dylib /tmp/librashader-src/target/x86_64-apple-darwin/release/liblibrashader_capi.dylib -output Vendor/librashader/librashader.dylib
-install_name_tool -id @rpath/librashader.dylib Vendor/librashader/librashader.dylib
-codesign --force --sign - Vendor/librashader/librashader.dylib
 
 # Build the CLI verifier and the SwiftUI app.
 # Use release — the app encodes GPU work on every preview draw, and debug
@@ -69,6 +52,10 @@ codesign --force --sign - Vendor/librashader/librashader.dylib
 swift build -c release --product crt-smoke
 ./scripts/wrap-app.sh
 ```
+
+Both `wrap-app.sh` and `make-release.sh` run `scripts/build-librashader.sh`. You can also run it on its own for the CLI or tests. Cargo reuses the compiled Metal library in `build/librashader-src/target`. A local build uses the installed architectures. A release requires both Apple Silicon and Intel.
+
+[scripts/prepare-librashader.sh](scripts/prepare-librashader.sh) pins librashader 0.12.1 for Metal and wgpu and applies the shared parameter-order patch. It manages separate source checkouts in `build/librashader-src` and `port/vendor/librashader`. See [the memory and rendering comparison](docs/librashader-comparison.md) for the Royale checks and the seven shader measurements.
 
 ## Windows port (in progress)
 
@@ -289,7 +276,7 @@ open build/NTSCRT.app
 
 Use `./scripts/wrap-app.sh` for local Mac app builds. It builds in release mode by default, embeds the libraries and presets, and signs the bundle locally. Pass `debug` for a debug build. A plain `swift build` or test run only produces SwiftPM artifacts.
 
-Pin `build/NTSCRT.app` in the Dock once. Both the local build and the release script verify the new bundle and swap its contents into that same folder, preserving the Dock bookmark and the app ID. If NTSCRT is running, quit and reopen it to use the new executable.
+Pin `build/NTSCRT.app` in the Dock once. Both the local build and the release script verify the new bundle and swap its contents into that same folder, preserving the Dock bookmark and the app ID. That holds from any checkout: `scripts/install-local-app.sh` finds the main one, so a build made in a git worktree or in a clone under `build/` still updates the app in the Dock. If NTSCRT is running, quit and reopen it to use the new executable.
 
 ### How it finds external assets
 

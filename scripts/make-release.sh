@@ -41,6 +41,9 @@ else
   echo "== signing as: $IDENTITY =="
 fi
 
+# Run the preview and export tests with the library we will package.
+./scripts/build-librashader.sh
+
 # ---- regression gates ----
 # Preview sizing has broken silently before (integer scale quietly stopped
 # snapping). Cheap to check, so check every release.
@@ -49,10 +52,6 @@ echo "== running tests =="
 
 # ---- build everything ----
 echo "== building dylibs + app (release) =="
-if [[ ! -f Vendor/librashader/librashader.dylib ]]; then
-  echo "Vendor/librashader/librashader.dylib missing — see README build steps." >&2
-  exit 1
-fi
 ./scripts/build-ntscrs.sh
 # Universal app binary: SPM's multi-arch --arch flags need full Xcode's
 # XCBuild; per-triple builds + lipo work with just the Command Line Tools.
@@ -93,7 +92,7 @@ for bin in "$APP/Contents/MacOS/NTSCRT" "$APP/Contents/Frameworks/librashader.dy
   archs=$(lipo -archs "$bin")
   if [[ "$archs" != *arm64* || "$archs" != *x86_64* ]]; then
     echo "NOT UNIVERSAL: $bin ($archs)" >&2
-    echo 'librashader: build both targets and lipo (see DEVELOPMENT.md); ntscrs: install rustup stable + x86_64 target, re-run scripts/build-ntscrs.sh' >&2
+    echo 'Install rustup stable with both macOS targets and rebuild (see DEVELOPMENT.md).' >&2
     exit 1
   fi
 done

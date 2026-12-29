@@ -79,7 +79,7 @@ public final class GlitchStage {
     public func encode(into cb: MTLCommandBuffer,
                        input: MTLTexture,
                        output: MTLTexture,
-                       plan: GlitchFieldPlan) {
+                       plan: GlitchFieldPlan, old: MTLTexture? = nil, age: Float = 0) {
         let raster = plan.raster
         let rows = plan.rows
         guard rows.count == input.height, output.width == input.width,
@@ -136,7 +136,7 @@ public final class GlitchStage {
         var picture = input
         if let vcrPlan = plan.vcr, let tex = vcrTexture(like: input) {
             vcr.encode(into: cb, input: input, output: tex, plan: vcrPlan, settings: s,
-                       raster: raster, fieldIndex: plan.fieldIndex)
+                       raster: raster, fieldIndex: plan.fieldIndex, old: old, age: age)
             picture = tex
         }
 

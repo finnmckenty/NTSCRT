@@ -189,6 +189,11 @@ public struct GlitchParam: Identifiable, Sendable {
             kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
             help: "A film smeared on the tape, holding the heads off it. Spacing costs the short-wavelength picture signal far more than the long-wavelength color, so the picture breaks into noise while color survives and smears. It rubs off onto the heads, too."),
 
+        GlitchParam(
+            id: "recording_start", label: "Recording start", group: .tape, kind: .toggle, defaultValue: 0,
+            help: "Start a recording here. The control track jumps and the deck catches up. On a clip the previous shot’s color leaks through briefly. Switch on at a cut, then off before the next cut to rearm.",
+            section: "Recorded over"),
+
         // What it was recorded over (RainbowNoise.swift).
         GlitchParam(
             id: "rainbow_noise", label: "Rainbow noise", group: .tape, kind: .toggle, defaultValue: 0,
@@ -251,6 +256,10 @@ public struct GlitchParam: Identifiable, Sendable {
             help: "The tracking control: it shifts when the tracking servo expects the control-track pulses, moving the tape along so the heads ride beside their tracks instead of on them (±100% is a whole track). The picture holds up until a head is mostly on its neighbor's track, recorded at the other azimuth — then noise bands break out wherever the tracks bend furthest from the heads' path. Tapes recorded on another deck need a little.",
             section: "Controls"),
         GlitchParam(
+            id: "auto_tracking", label: "Auto tracking", group: .deck, kind: .toggle, defaultValue: 0,
+            help: "The deck starts at the Tracking setting, then seeks a clearer picture. Leave this off to keep the noise bands you dialed in. Turn it on at a keyframe to show the deck recovering.",
+            section: "Controls"),
+        GlitchParam(
             id: "search_speed", label: "Search", group: .deck,
             kind: .slider(min: 1, max: 9, percent: false, unit: "×"), defaultValue: 1,
             help: "Fast-forward picture search: the tape runs n× as fast, so each head's sweep crosses n−1 tracks. On the tracks of its own azimuth it reads picture; on the others, noise, with the color gone where the comb filter cancels it. The bars stand still at odd speeds and drift between them.",
@@ -258,7 +267,7 @@ public struct GlitchParam: Identifiable, Sendable {
         GlitchParam(
             id: "dropout_compensation", label: "Dropout compensation", group: .deck,
             kind: .toggle, defaultValue: 1,
-            help: "The deck watches the signal coming off the heads and, where it drops out, repeats the line before — its sync pulse too. On, a dropout is a spark and a short smear of the line above; off, it shows as the demodulator's black and white streaks, and one that lands on a sync pulse jogs the picture sideways.",
+            help: "The deck watches the signal coming off the heads and, where it drops out, repeats the line before — its sync pulse too. On, a dropout is a short smear of the line above. Longer dropouts soften as that line circulates through the delay. Off, it shows as the demodulator's black and white streaks, and one that lands on a sync pulse jogs the picture sideways.",
             section: "Controls"),
         GlitchParam(
             id: "deck_sharpness", label: "Sharpness", group: .deck,
@@ -272,7 +281,7 @@ public struct GlitchParam: Identifiable, Sendable {
             section: "Controls"),
         GlitchParam(
             id: "both_fields", label: "Use both fields", group: .deck, kind: .toggle, defaultValue: 0,
-            help: "A TV picture is two fields, one from each of the deck's two heads, a sixtieth of a second apart on alternate lines. Off, each frame shows the latest field alone — at 30 frames a second that is always the same head. On, each frame holds the last two fields woven together, as a capture of a tape does: a mismatched or clogged head shows on every other line, and where the two fields sit differently (the jump at the head switch, a wavering tape) edges turn comb-toothed. Takes about twice as long to draw.",
+            help: "A TV picture is two fields, one from each of the deck's two heads, a sixtieth of a second apart on alternate lines. Off, each frame shows the latest field alone — at 30 frames a second that is always the same head. On, alternate lines come from successive moments on a video clip. Moving edges show fine comb teeth. On any source, a mismatched or clogged head shows on every other line, and where the two fields sit differently (the jump at the head switch, a wavering tape) edges turn comb-toothed. Takes about twice as long to draw.",
             section: "Controls"),
     ]
 

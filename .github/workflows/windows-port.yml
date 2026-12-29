@@ -6,12 +6,12 @@ name: Windows port
 on:
   push:
     branches: ["**"]
-    paths: ["port/**", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["port/**", "scripts/prepare-librashader.sh", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
     # A release tag always builds (path filters don't apply to tags): that
     # build is the release's Windows download, stamped with its version.
     tags: ["v*"]
   pull_request:
-    paths: ["port/**", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["port/**", "scripts/prepare-librashader.sh", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
   workflow_dispatch:
 
 jobs:
@@ -31,7 +31,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             port/target
-          key: windows-port-${{ hashFiles('port/Cargo.lock', 'port/*.patch', 'licenses/*.patch') }}
+          key: windows-port-${{ hashFiles('port/Cargo.lock', 'scripts/prepare-librashader.sh', 'port/*.patch', 'licenses/*.patch') }}
       - name: librashader and window wgpu-hal (pinned and patched)
         shell: bash
         run: port/fetch-librashader.sh

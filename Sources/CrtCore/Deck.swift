@@ -14,9 +14,12 @@ public struct DeckParams: Equatable {
     public init(_ s: GlitchSettings) {
         format = TapeFormat(s)
         func u(_ k: String) -> Float { Float(min(1, max(0, s[k]))) }
-        // (The slider's taper: wear's effects grow faster than the wear, so
-        // the lower half of the travel gets a little more of it.)
-        wear = powf(u("head_wear"), 0.85)
+        // The new VHS EP recording emphasis delays visible breakup. Increase
+        // the taper gradually to keep the old response at quarter, half and
+        // three-quarter wear without changing either endpoint.
+        let w = u("head_wear")
+        let ep = format.system == .vhs && format.speed == 2
+        wear = powf(w, ep ? 0.85 - 0.15 * w : 0.85)
         // (Tapered a little, so three quarters of the knob gives a third of
         // its full effect: the picture breaks up late, where the dirt
         // reaches the FM threshold.)

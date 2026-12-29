@@ -239,6 +239,7 @@ public final class ReceiverSimulator {
     private var lumpCache: [(seed: UInt64, lumps: [(size: Double, phase: Double)])] = []
     /// When the recording with rainbow noise started (seconds): the moment
     /// Rainbow noise was switched on, so a keyframe can start it at a cut.
+    private var recordingStart: Double?
     private var rainbowStart: Double?
     private var rainbowTable: (noise: RainbowNoise, table: [Double])?
     /// Within-field line where a healthy, locked set's vertical oscillator
@@ -276,6 +277,7 @@ public final class ReceiverSimulator {
         deck.reset(atField: 0)
         transport.reset()
         foldCache = []
+        recordingStart = nil
         rainbowStart = nil
     }
 
@@ -296,6 +298,7 @@ public final class ReceiverSimulator {
         fileprivate let thetaLog: [Double]
         fileprivate let deck: DeckSimulator.Snapshot
         fileprivate let transport: TransportSimulator.Snapshot
+        fileprivate let recordingStart: Double?
         fileprivate let rainbowStart: Double?
     }
 
@@ -306,7 +309,7 @@ public final class ReceiverSimulator {
         Snapshot(time: moment ?? time, r: r, theta: theta, integ: integ, vPhase: vPhase, vInteg: vInteg,
                  vAbove: vAbove, gateErr: gateErr, gateLog: gateLog,
                  triggers: triggers, thetaLog: thetaLog, deck: deck.snapshot(),
-                 transport: transport.snapshot(), rainbowStart: rainbowStart)
+                 transport: transport.snapshot(), recordingStart: recordingStart, rainbowStart: rainbowStart)
     }
 
     public func restore(_ s: Snapshot) {
@@ -316,6 +319,7 @@ public final class ReceiverSimulator {
         deck.restore(s.deck)
         transport.restore(s.transport)
         foldCache = []
+        recordingStart = s.recordingStart
         rainbowStart = s.rainbowStart
     }
 
@@ -325,8 +329,10 @@ public final class ReceiverSimulator {
         let k = Knobs(settings, raster: raster)
         if k.tape != knobs.tape || k.transport.format != knobs.transport.format { foldCache = [] }
         knobs = k
-        // The recording starts when Rainbow noise is switched on (at time
-        // zero, if it was on from the start).
+        // An edit and sustained rainbow noise have independent triggers.
+        // Both can start at time zero, after the receiver warmup.
+        if !k.transport.recordingStart { recordingStart = nil }
+        else if recordingStart == nil { recordingStart = self.time < 0 ? 0 : time }
         if k.rainbow == nil { rainbowStart = nil }
         else if rainbowStart == nil { rainbowStart = max(0, self.time) }
         deck.update(settings)
@@ -930,6 +936,9 @@ public final class ReceiverSimulator {
             }
         }
         var plan = VcrFieldPlan(lines: lines, tape: k.tape, deck: k.deck, format: fmt)
+        if let start = recordingStart, time - start < 1 {
+            plan.recordingStart = start
+        }
         if let old {
             plan.oldAmount = old.noise.amount
             plan.oldTime = Float(fieldTime(f * Int64(L)) - Self.warmup - old.start)

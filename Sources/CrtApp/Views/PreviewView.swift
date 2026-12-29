@@ -293,7 +293,7 @@ struct PreviewView: NSViewRepresentable {
                         chainSource = try glitch.encode(into: cb, chainInput: raster,
                                                         time: state.glitchTime,
                                                         settings: state.stageGlitchSettings,
-                                                        history: state.glitchHistory)
+                                                        history: state.glitchHistory, clip: state.vcrClip)
                         spec = nil
                     } catch {
                         // Show the unglitched frame rather than nothing.

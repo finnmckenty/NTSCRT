@@ -69,6 +69,14 @@ The sidebar runs top to bottom in signal order. A section's checkbox or switch t
 - **Copies**: **Generation** dubs the picture from tape to tape up to three times, over a composite cable, recording and playing it back again each time.
 - **Rainbow noise**: the recording was made over a tape that wasn't erased, so the old recording's color shows through, as drifting stripes of changing color. **Intensity** goes from one narrow stripe to many of different widths; **Color** is how saturated they are. It stays for as long as it is on; switch it on and off at keyframes to have it only at a cut.
 
+#### Mac VHS controls
+
+The Mac deck filters fine detail before recording and uses nonlinear emphasis on EP. **Dropout compensation** replays the previous scanline where the head loses signal. Repeated trips through that delay soften the picture until the deck gives up.
+
+- **Use both fields** weaves motion from successive video pictures. A 59.94 fps clip supplies a picture for each field. At lower rates the deck uses the previous available picture. A still keeps the same picture under both heads.
+- **Tape → Recorded over → Recording start** triggers a brief tracking disturbance. Switch it on at a cut to let the preceding shot’s color bleed through. Switch it off between cuts to rearm it.
+- Leave **Auto tracking** off for sustained distortion. To show a deck recovering, set **Tracking** to +82% on a clean tape and switch **Auto tracking** on at a keyframe. The picture will clear as the deck finds the track.
+
 ### Digital video
 
 Footage recorded digitally before it goes out as an analog signal. It runs real codecs, so blocks, smears and datamoshing come out of the compression rather than being drawn.

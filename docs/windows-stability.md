@@ -4,6 +4,14 @@
 
 The [reporter's follow-up](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8170009118) describes two system symptoms. Sometimes Windows freezes until the power button is held down. Sometimes the PC powers off on its own. The reporter says disabling Integer Scale helps. **Do not ask them to reproduce either failure.** The [attached log](https://github.com/user-attachments/files/36880678/crash.log) predates this description. It establishes a window crash and separate effects failures on 0.31.0. It cannot establish which version, backend or settings were active at power loss.
 
+### What the newer logs show
+
+The [next update](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8170692082) reports a shutdown with Integer Scale on and a freeze with it off. The crash log is identical to the earlier one. The new graphics log records 0.34.1 using Intel UHD through DirectX 12. Both sessions opened a 1440 × 1080, 50 fps video with 3,649 frames. The last checkpoint in each session lists no active effects. The log does not say whether playback was paused or what happened at the time of failure. We [asked for existing Windows Reliability Monitor entries](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8171347697).
+
+A paused clip starts filling its cache after 250 ms without a preview request. With effects off, 0.34.1 still uploaded each decoded frame and immediately read back the same pixels. The renderer now caches pixels directly from RAM when possible, including the output of Digital Video and NTSC. Downscale and drivers requiring a colour conversion keep their GPU path. When the displayed preview needs resizing, only the resized image needs to come back from the GPU.
+
+On an 8 GiB Windows 11 VM using software DX12 and a synthetic clip matching the reported dimensions, rate and length, idle cache filling went from 86 upload/readback pairs to zero in **each** scale mode. This saved about 1 GiB of cumulative transfers per run. Cache capacity stayed the same. All 86 frame hashes and the visible preview matched 0.34.1 in both modes. The [regression test](../port/app/tests/preview_transfers.rs) counts uploads, readbacks and submissions. The VM did not reproduce a system freeze or shutdown.
+
 ### Why the window crashed
 
 In the log, four Vulkan window failures occurred on 19 December at 17:20:32, 17:20:40, 17:22:09 and 17:22:23 UTC. Each reported `Unexpected error variant (driver implementation is at fault)`, followed by a dropped frame with `Validation` and a panic in egui's index upload. There was enough index space. Twice, the log also recorded surface timeouts and a separate effects device reporting `Device is lost` before the window error. One of those losses surfaced during an idle bake, which does not run the CRT or the display resize. A device can report a previous failure on its next use.
