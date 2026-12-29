@@ -11,9 +11,9 @@ final class VcrDeckTests: XCTestCase {
             for speed in system.speedNames.indices {
                 XCTAssertEqual(wear(0, system, speed), 0)
                 XCTAssertEqual(wear(1, system, speed), 1)
-                for value in [0.25, 0.5, 0.75] {
+                for value in [0.15, 0.25, 0.5, 0.75] {
                     let original = powf(Float(value), 0.85)
-                    if system == .vhs && speed == 2 {
+                    if system == .vhs && speed == 2 && value > 0.5 {
                         XCTAssertGreaterThan(wear(value, system, speed), original)
                     } else {
                         XCTAssertEqual(wear(value, system, speed), original, accuracy: 0.00001)

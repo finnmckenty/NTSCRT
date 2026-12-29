@@ -14,12 +14,14 @@ public struct DeckParams: Equatable {
     public init(_ s: GlitchSettings) {
         format = TapeFormat(s)
         func u(_ k: String) -> Float { Float(min(1, max(0, s[k]))) }
-        // The new VHS EP recording emphasis delays visible breakup. Increase
-        // the taper gradually to keep the old response at quarter, half and
-        // three-quarter wear without changing either endpoint.
+        // VHS EP recording emphasis delays visible breakup. Leave the
+        // calibrated range for sync and color alone through half wear.
+        // Add up to 0.025 at three quarters, tapering back to zero at full.
         let w = u("head_wear")
-        let ep = format.system == .vhs && format.speed == 2
-        wear = powf(w, ep ? 0.85 - 0.15 * w : 0.85)
+        wear = powf(w, 0.85)
+        if format.system == .vhs && format.speed == 2 && w > 0.5 {
+            wear += 0.4 * (w - 0.5) * (1 - w)
+        }
         // (Tapered a little, so three quarters of the knob gives a third of
         // its full effect: the picture breaks up late, where the dirt
         // reaches the FM threshold.)
