@@ -2,5 +2,7 @@
 mcpb/server/*.cmd text eol=crlf
 # The Rust build applies this patch to an LF-normalized copy on both platforms.
 Vendor/ntscrs-optimized/ntsc.patch text eol=lf
-# Applied to the crates.io archive, which contains LF files on Windows too.
+# These apply to LF sources, including in Git Bash on Windows.
+licenses/librashader-parameter-order.patch text eol=lf
+port/librashader-wgpu-serial-gl.patch text eol=lf
 port/wgpu-hal-vulkan-acquire.patch text eol=lf

@@ -11,7 +11,7 @@ The Windows version, in Rust on wgpu. Nothing here is used by the Mac app, which
 - `app/src/cli/` — the command line and MCP server (`ntscrt render|describe|looks|mcp|help`, the Mac's `Sources/CrtApp/CLI`), driving the app without a window. `app/src/bin/ntscrt-cli.rs` is `ntscrt-cli.exe`, the console launcher for terminals; `claude.rs` + `connect_ui.rs` are Help > Connect to Claude…. `scripts/cli-check.py <exe> <picture> <out dir>` checks it all end to end; `scripts/sync-mcp-text.py` copies the MCP instructions and guide from the Mac.
 - `spike/` — `ntscrt-spike`: a still through the engine from the command line, mirroring the Mac's `crt-smoke`. Plus `compare`, which measures how far two PNGs differ, and the `preview-bench` example, which times a preview frame's CPU stages, upload and GPU work for a look and picture size (any platform: `cargo run --release -p ntscrt-spike --example preview-bench -- <picture> <look.json> <width> <height>`).
 - `spike/ref-mac/` — `crt-smoke` renders of all seven CRT shaders, with and without NTSC, as references.
-- `fetch-librashader.sh` prepares the pinned librashader runtime and a checksum-verified copy of wgpu-hal 30.0.1 with the [Vulkan window timeout fix](https://github.com/gfx-rs/wgpu/pull/11000). Rerun it on existing checkouts when the pins or patches change.
+- `fetch-librashader.sh` prepares [librashader 0.12.1](../docs/librashader-comparison.md) and a checksum-verified copy of wgpu-hal 30.0.1 with the [Vulkan window timeout fix](https://github.com/gfx-rs/wgpu/pull/11000). Rerun it on existing checkouts when the pins or patches change.
 
 ## Build
 

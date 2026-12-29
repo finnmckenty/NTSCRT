@@ -72,7 +72,7 @@ struct GpuCtx {
 fn gpu() -> Result<&'static GpuCtx, String> {
     static CTX: OnceLock<Result<GpuCtx, String>> = OnceLock::new();
     CTX.get_or_init(|| {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -205,7 +205,7 @@ pub fn process(rgba: &mut [u8], width: usize, height: usize, time: f64, settings
     queue.submit([enc.finish()]);
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| format!("GPU: {e}"))?;
-    let data = buffer.slice(..).get_mapped_range();
+    let data = buffer.slice(..).get_mapped_range().map_err(|e| format!("GPU readback: {e}"))?;
     for (dst, src) in rgba.chunks_mut(row).zip(data.chunks(stride)) {
         dst.copy_from_slice(&src[..row]);
     }

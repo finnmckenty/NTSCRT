@@ -1,0 +1,24 @@
+diff --git a/librashader-runtime-wgpu/src/filter_chain.rs b/librashader-runtime-wgpu/src/filter_chain.rs
+index a33f8f04..7065a688 100644
+--- a/librashader-runtime-wgpu/src/filter_chain.rs
++++ b/librashader-runtime-wgpu/src/filter_chain.rs
+@@ -420,6 +420,19 @@ impl FilterChainWgpu {
+         let filters = if let Ok(thread_pool) = ThreadPoolBuilder::new()
+             // naga compilations can possibly use degenerate stack sizes.
+             .stack_size(10 * 1048576)
++            // NTSCRT patch: one thread on OpenGL. wgpu's OpenGL backend has a
++            // single context behind a lock that panics after waiting a second
++            // ("Could not lock adapter context"), and a pass's pipeline can
++            // take longer than that to compile: the passes made side by side
++            // killed the caller's thread on a cold start (crt-royale on
++            // OpenGL, NTSCRT 0.30.0). 0 is rayon's default (every core).
++            .num_threads(
++                if adapter_info.is_some_and(|info| info.backend == wgpu::Backend::Gl) {
++                    1
++                } else {
++                    0
++                },
++            )
+             .build()
+         {
+             thread_pool.install(|| filter_creation_fn())

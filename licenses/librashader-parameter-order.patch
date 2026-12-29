@@ -1,0 +1,33 @@
+--- a/librashader/src/lib.rs
++++ b/librashader/src/lib.rs
+@@ -76,19 +76,25 @@
+     pub fn get_parameter_meta(
+         preset: &ShaderPreset,
+     ) -> Result<impl Iterator<Item = ShaderParameter>, PreprocessError> {
+-        let mut map: FastHashMap<ShortString, ShaderParameter> = FastHashMap::default();
++        // Keep the first declaration of each control in pass order. Shader
++        // UIs use zero-range controls as section headers.
++        let mut indices: FastHashMap<ShortString, usize> = FastHashMap::default();
++        let mut params = Vec::new();
+         for pass in &preset.passes {
+             let source = ShaderSource::load(&pass.path, preset.features)?;
+             for (key, value) in source.parameters {
+-                map.insert(key, value);
++                if !indices.contains_key(&key) {
++                    indices.insert(key, params.len());
++                    params.push(value);
++                }
+             }
+         }
+         for parameter in &preset.parameters {
+-            if let Some(meta) = map.get_mut(&parameter.name) {
+-                meta.initial = parameter.value;
++            if let Some(&i) = indices.get(&parameter.name) {
++                params[i].initial = parameter.value;
+             }
+         }
+-        Ok(map.into_iter().map(|(_, v)| v))
++        Ok(params.into_iter())
+     }
+
+     #[cfg(test)]

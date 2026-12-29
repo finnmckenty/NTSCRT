@@ -413,7 +413,7 @@ impl Engine {
         let read = self.encode_read_into(&mut enc, camera, buffer);
         self.submit_and_wait(enc, std::slice::from_ref(&read), || ())?;
         let pixels = std::mem::take(&mut self.howl.as_mut().expect("running").pixels);
-        let image = self.read_image_into(&read, pixels);
+        let image = self.read_image_into(&read, pixels)?;
         read.buffer.unmap();
         let h = self.howl.as_mut().expect("running");
         h.camera_buffer = Some(read.buffer);
@@ -475,10 +475,10 @@ impl Engine {
             reads.push(self.encode_read_into(&mut enc, &signal, reuse));
         }
         self.submit_and_wait(enc, &reads, || ())?;
-        let image = self.read_image(&reads[0]);
+        let image = self.read_image(&reads[0])?;
         let cache = if saved {
             let read = reads.pop().expect("signal");
-            let signal = self.read_image(&read);
+            let signal = self.read_image(&read)?;
             read.buffer.unmap();
             self.howl.as_mut().expect("running").signal_buffer = Some(read.buffer);
             Some(signal)

@@ -397,7 +397,7 @@ impl Gpu {
                 },
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("glitch"), bind_group_layouts: &[&layout], immediate_size: 0 });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("glitch"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipe = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),

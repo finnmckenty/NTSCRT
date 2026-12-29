@@ -2,9 +2,8 @@
 //! source → NTSC (ntsc-rs, CPU, full resolution) → downscale (WGSL ports of
 //! the Mac's Metal kernels) → CRT shader (librashader on wgpu) → pixels.
 //!
-//! The engine owns its own wgpu device: librashader's wgpu runtime at the
-//! pinned commit is on wgpu 28, newer than nothing egui ships with, so the
-//! app's window can't share a device with it. Frames come back as RGBA8.
+//! The engine and the window use the same wgpu version, with independent
+//! devices and recovery. Frames come back as RGBA8.
 
 pub mod crop;
 pub mod export;
@@ -703,7 +702,10 @@ impl Engine {
     }
 
     fn new_with(stage_srgb_readback: bool) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(), ..Default::default() });
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: backends(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
         let traits: Vec<AdapterTraits> = adapters.iter().map(AdapterTraits::of).collect();
         let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
@@ -1417,10 +1419,10 @@ impl Engine {
         // A tight, ordinary readback can go straight into Media Foundation.
         // Padded rows and old drivers use exactly the preview's conversion.
         let result = if read.stride == tex.width() * 4 && self.raw_readback() {
-            let data = read.buffer.slice(..).get_mapped_range();
+            let data = read.buffer.slice(..).get_mapped_range().context("read movie frame from the graphics device")?;
             write(&data)
         } else {
-            write(&self.read_image(&read).rgba)
+            write(&self.read_image(&read)?.rgba)
         };
         read.buffer.unmap();
         self.movie_buffer = Some(read.buffer);
@@ -1674,7 +1676,7 @@ impl Engine {
     /// device made of it: an error it reported, or that it is gone.
     fn finish_reads(&mut self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
         self.submit_and_wait(enc, &reads, || ())?;
-        let images = reads.iter().map(|r| self.read_image(r)).collect();
+        let images = reads.iter().map(|r| self.read_image(r)).collect::<Result<Vec<_>>>()?;
         // Next time the baked frame is requested first, then the display.
         self.readbacks.clear();
         for r in reads.into_iter().rev() {
@@ -1735,13 +1737,13 @@ impl Engine {
         Ok(())
     }
 
-    fn read_image(&self, r: &PendingRead) -> Image {
+    fn read_image(&self, r: &PendingRead) -> Result<Image> {
         self.read_image_into(r, Vec::new())
     }
 
-    fn read_image_into(&self, r: &PendingRead, mut rgba: Vec<u8>) -> Image {
+    fn read_image_into(&self, r: &PendingRead, mut rgba: Vec<u8>) -> Result<Image> {
         let (w, h) = r.size;
-        let data = r.buffer.slice(..).get_mapped_range();
+        let data = r.buffer.slice(..).get_mapped_range().context("read picture from the graphics device")?;
         let row = (w * 4) as usize;
         rgba.clear();
         rgba.reserve(row * h as usize);
@@ -1763,7 +1765,7 @@ impl Engine {
                 }
             }
         }
-        Image::new(w, h, rgba)
+        Ok(Image::new(w, h, rgba))
     }
 }
 
@@ -1896,9 +1898,9 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
         *slot = None;
         let initial = preset_parameters(&shader.preset)?.into_iter().map(|p| (p.name, p.initial)).collect();
         let mut preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
-        // The pinned wgpu runtime (76462c03) always creates single-level
+        // The pinned librashader 0.12.1 wgpu runtime creates single-level
         // pass textures. A request for mipmaps makes OwnedImage::scale
-        // replace BOTH textures every frame, still with one level. Its
+        // recreate its output every frame, still with one level. Its
         // force_no_mipmaps option skips generation only, not resizing.
         // Match the levels actually sampled. Leave LUTs and files alone.
         for pass in &mut preset.passes {
@@ -2028,7 +2030,7 @@ mod resource_tests {
             let now = resources(&engine);
             let base = *first.get_or_insert(now);
             assert_eq!(now.1, base.1);
-            // wgpu-hal 28 GLES create_buffer skips the increment for
+            // wgpu-hal 30 GLES create_buffer skips the increment for
             // emulated MAP_WRITE, but destroy_buffer still decrements it.
             // On that driver only the upper bound is meaningful.
             if engine.info.backend == wgpu::Backend::Gl {

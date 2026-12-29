@@ -10,7 +10,7 @@ static TEXTURES: Creations = Creations(AtomicUsize::new(0));
 
 impl log::Log for Creations {
     fn enabled(&self, meta: &log::Metadata) -> bool {
-        meta.target() == "wgpu_core::device::global"
+        meta.target().starts_with("wgpu_core::device::")
     }
 
     fn log(&self, record: &log::Record) {
