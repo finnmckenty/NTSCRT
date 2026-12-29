@@ -282,6 +282,9 @@ fn apply_ntsc_into(image: &mut Image, settings: &NtscSettings, frame: usize, yiq
 struct Chain {
     preset: PathBuf,
     chain: FilterChain,
+    // One CRT output per chain. Preview and movie frames wait for readback
+    // before the next frame. Drop this along with the preset on bypass/Clear.
+    output: Option<wgpu::Texture>,
     /// The preset's own values, to put back when an override is dropped.
     initial: Vec<(String, f32)>,
 }
@@ -1218,24 +1221,7 @@ impl Engine {
         if settings.shader.is_none() {
             return self.read_back(enc, &chain_input);
         }
-        let chain = &mut self.chain.as_mut().expect("loaded").chain;
-        let out = texture(
-            &self.device,
-            output,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
-            "output",
-        );
-        let view = out.create_view(&Default::default());
-        let size = Size::new(output.0, output.1);
-        chain
-            .frame(
-                &chain_input,
-                &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, size, out.format()), size },
-                &mut enc,
-                settings.frame,
-                None,
-            )
-            .map_err(|e| anyhow!("shader: {e}"))?;
+        let out = self.draw_crt(&mut enc, &chain_input, output, settings.frame)?;
         self.read_back(enc, &out)
     }
 
@@ -1336,42 +1322,57 @@ impl Engine {
         self.read_back(enc, &shown)
     }
 
+    fn draw_crt(&mut self, enc: &mut wgpu::CommandEncoder, input: &wgpu::Texture, size: (u32, u32), frame: usize) -> Result<wgpu::Texture> {
+        let crt = self.chain.as_mut().expect("loaded");
+        if crt.output.as_ref().is_some_and(|t| (t.width(), t.height()) != size) {
+            crt.output = None;
+        }
+        let out = crt.output.get_or_insert_with(|| texture(
+            &self.device, size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            "CRT render",
+        ));
+        let view = out.create_view(&Default::default());
+        let size = Size::new(size.0, size.1);
+        crt.chain.frame(
+            input,
+            &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, size, out.format()), size },
+            enc, frame, None,
+        ).map_err(|e| anyhow!("shader: {e}"))?;
+        Ok(out.clone())
+    }
+
     /// The preview's GPU work from the chain input: the texture to show.
     fn encode_preview(&mut self, enc: &mut wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, full_render: bool) -> Result<wgpu::Texture> {
         let chain_input = self.apply_glitch(enc, chain_input, settings);
-        let size = (plan.render_width.max(1), plan.render_height.max(1));
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, size, usage, "preview render");
-        match &settings.shader {
-            Some(_) => {
-                let chain_input = self.shader_input(enc, &chain_input);
-                let chain = &mut self.chain.as_mut().expect("loaded").chain;
-                let view = rendered.create_view(&Default::default());
-                let sz = Size::new(size.0, size.1);
-                chain
-                    .frame(
-                        &chain_input,
-                        &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, sz, rendered.format()), size: sz },
-                        enc,
-                        settings.frame,
-                        None,
-                    )
-                    .map_err(|e| anyhow!("shader: {e}"))?;
+        let mut size = (plan.render_width.max(1), plan.render_height.max(1));
+        let display = (plan.display_width.max(1), plan.display_height.max(1));
+        let rendered = if settings.shader.is_some() {
+            let input = self.shader_input(enc, &chain_input);
+            self.draw_crt(enc, &input, size, settings.frame)?
+        } else {
+            // Without CRT, a whole-pixel enlargement followed by an area
+            // filter onto another whole-pixel grid never mixes source pixels.
+            // Skip the 6x intermediate. Check actual rows (including One
+            // field) and both grids, since the planner may cap a large input.
+            let (iw, ih) = (chain_input.width(), chain_input.height());
+            let whole = |(w, h): (u32, u32)| w % iw == 0 && h % ih == 0;
+            if !full_render && whole(size) && whole(display) {
+                size = display;
+                if size == (iw, ih) {
+                    return Ok(chain_input);
+                }
             }
-            None => {
-                let (iw, ih) = (chain_input.width(), chain_input.height());
-                self.dispatch(enc, &self.nearest, &chain_input, &rendered, &[iw, ih, size.0, size.1], size);
-            }
-        }
-        if full_render || !plan.needs_downsample() {
+            let out = texture(&self.device, size, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, "preview render");
+            self.dispatch(enc, &self.nearest, &chain_input, &out, &[iw, ih, size.0, size.1], size);
+            out
+        };
+        if full_render || size == display {
             return Ok(rendered);
         }
         let shown = texture(
             &self.device,
-            (plan.display_width.max(1), plan.display_height.max(1)),
+            display,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             "preview display",
         );
@@ -1466,29 +1467,15 @@ impl Engine {
                 render_size.1
             ));
         }
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, render_size, usage, "export render");
-        match &settings.shader {
-            Some(_) => {
-                let chain_input = self.shader_input(&mut enc, chain_input);
-                let chain = &mut self.chain.as_mut().expect("loaded").chain;
-                let view = rendered.create_view(&Default::default());
-                let sz = Size::new(render_size.0, render_size.1);
-                chain
-                    .frame(
-                        &chain_input,
-                        &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, sz, rendered.format()), size: sz },
-                        &mut enc,
-                        settings.frame,
-                        None,
-                    )
-                    .map_err(|e| anyhow!("shader: {e}"))?;
-            }
-            None => self.dispatch(&mut enc, &self.nearest, chain_input, &rendered, &[iw, ih, render_size.0, render_size.1], render_size),
-        }
+        let rendered = if settings.shader.is_some() {
+            let input = self.shader_input(&mut enc, chain_input);
+            self.draw_crt(&mut enc, &input, render_size, settings.frame)?
+        } else {
+            let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+            let tex = texture(&self.device, render_size, usage, "export render");
+            self.dispatch(&mut enc, &self.nearest, chain_input, &tex, &[iw, ih, render_size.0, render_size.1], render_size);
+            tex
+        };
         if render_size == out {
             return Ok((enc, rendered));
         }
@@ -1908,12 +1895,20 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
     if slot.as_ref().map(|c| &c.preset) != Some(&shader.preset) {
         *slot = None;
         let initial = preset_parameters(&shader.preset)?.into_iter().map(|p| (p.name, p.initial)).collect();
-        let preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
+        let mut preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
+        // The pinned wgpu runtime (76462c03) always creates single-level
+        // pass textures. A request for mipmaps makes OwnedImage::scale
+        // replace BOTH textures every frame, still with one level. Its
+        // force_no_mipmaps option skips generation only, not resizing.
+        // Match the levels actually sampled. Leave LUTs and files alone.
+        for pass in &mut preset.passes {
+            pass.meta.mipmap_input = false;
+        }
         // The adapter, so the chain builds its passes one at a time on
         // OpenGL; the pipeline cache stays off, as it was.
         let options = FilterChainOptions { force_no_mipmaps: false, enable_cache: false, adapter_info: Some(adapter.clone()) };
         let chain = FilterChain::load_from_preset(preset, device, queue, Some(&options)).map_err(|e| anyhow!("shader {}: {e}", shader.preset.display()))?;
-        *slot = Some(Chain { preset: shader.preset.clone(), chain, initial });
+        *slot = Some(Chain { preset: shader.preset.clone(), chain, output: None, initial });
     }
     let c = slot.as_mut().expect("loaded");
     let params = c.chain.parameters();

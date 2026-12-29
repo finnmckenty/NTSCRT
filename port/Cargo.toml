@@ -20,3 +20,8 @@ debug = false
 # created by port/fetch-librashader.sh.
 [patch."https://github.com/SnowflakePowered/librashader"]
 librashader = { path = "vendor/librashader/librashader" }
+
+# Windows Vulkan presentation fix for the egui window (gfx-rs/wgpu#11000).
+# fetch-librashader.sh prepares this copy. The effects engine stays on 28.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal-30.0.1" }

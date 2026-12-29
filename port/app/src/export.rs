@@ -260,7 +260,7 @@ fn entry(job: &Job, nth: u32, failure: &Failure, encoder: Encoder) -> String {
 
 /// The memory there is: each graphics card's, and the PC's.
 fn memory_now() -> String {
-    let said: Vec<String> = [crate::recover::video_memory(), crate::frame_cache::memory_left()].into_iter().flatten().collect();
+    let said: Vec<String> = [crate::recover::VideoMemory::default().query(), crate::frame_cache::memory_left()].into_iter().flatten().collect();
     if said.is_empty() { "not known".into() } else { said.join("; ") }
 }
 
@@ -783,6 +783,21 @@ mod tests {
     #[test]
     #[ignore = "requires Windows Media Foundation H.264 and a working graphics device"]
     fn repeated_movie_exports_in_one_process() {
+        repeat_exports(None);
+    }
+
+    /// Same encoder and source, with the 3840 × 2880 intermediate used
+    /// by the Hyllian look in #41. Keep both devices' CRT chains live.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows Media Foundation H.264, CRT shaders and a working graphics device"]
+    fn repeated_crt_movie_exports_in_one_process() {
+        let root = ntscrt_engine::find_shaders().expect("CRT shaders");
+        repeat_exports(Some(ntscrt_engine::ShaderSpec { preset: root.join("crt/crt-hyllian.slangp"), params: vec![] }));
+    }
+
+    #[cfg(windows)]
+    fn repeat_exports(shader: Option<ntscrt_engine::ShaderSpec>) {
         let mut preview = Engine::new().unwrap();
         let a = preview.adapter_info();
         eprintln!("preview on {} ({:?})", a.name, a.backend);
@@ -794,14 +809,21 @@ mod tests {
             let path = dir.join(format!("{n}.mp4"));
             let mut task = job(path.to_str().unwrap(), Media::Still(still.clone()));
             task.frame_limit = Some(6);
-            preview.render(&task.settings, task.size).unwrap();
+            task.settings.shader = shader.clone();
+            preview.render_export(&task.settings, task.size, None).unwrap();
             let saved = std::thread::spawn(move || run(task, Arc::new(Progress::default()))).join().unwrap().unwrap();
             eprintln!("{n}: {saved}, {}", memory_now());
             let mut reader = VideoReader::open(&path).unwrap();
             assert_eq!(reader.info().total_frames, 6);
             let last = reader.frame(5).unwrap();
             assert_eq!((last.width, last.height), (640, 480));
-            assert!(last.rgba[2] > 150);
+            if shader.is_some() {
+                // CRT masks and the dark border can obscure individual pixels.
+                let blue: u64 = last.rgba.chunks_exact(4).map(|p| u64::from(p[2])).sum();
+                assert!(blue > 640 * 480 * 50, "dark CRT export {n}");
+            } else {
+                assert!(last.rgba[2] > 150);
+            }
             drop(reader);
             std::fs::remove_file(path).unwrap();
         }

@@ -29,3 +29,47 @@ else
   git -C "$dest" apply "$patch"
   echo "librashader $PIN: patched"
 fi
+
+# The window's Vulkan backend is separate from wgpu 28 in the engine. A one-second
+# presentation stall can lose the window device (#41). Remove this and
+# the Cargo patch when egui uses a release containing gfx-rs/wgpu#11000.
+package=wgpu-hal-30.0.1
+checksum=b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58
+dest="$here/vendor/$package"
+patch="$here/wgpu-hal-vulkan-acquire.patch"
+if [ -d "$dest" ] && git -C "$dest" -c core.autocrlf=false apply --no-index --reverse --check "$patch" 2>/dev/null; then
+  echo "$package: patch already applied"
+  exit 0
+fi
+
+# Never modify Cargo's registry. Verify the published .crate before
+# unpacking it, whether from the local cache or directly from crates.io.
+stage="$(mktemp -d "$here/vendor/.wgpu-hal.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+archive="$stage/$package.crate"
+for cached in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"$package.crate"; do
+  if [ -f "$cached" ]; then
+    cp "$cached" "$archive"
+    break
+  fi
+done
+if [ ! -f "$archive" ]; then
+  curl --fail --location --retry 3 --output "$archive" "https://static.crates.io/crates/wgpu-hal/$package.crate"
+fi
+if command -v sha256sum >/dev/null; then
+  actual="$(sha256sum < "$archive")"
+else
+  actual="$(shasum -a 256 < "$archive")"
+fi
+if [ "${actual%% *}" != "$checksum" ]; then
+  echo "$package: wrong SHA-256 for the crate archive" >&2
+  exit 1
+fi
+tar -xzf "$archive" -C "$stage"
+git -C "$stage/$package" -c core.autocrlf=false apply --no-index "$patch"
+if [ -e "$dest" ]; then
+  echo "$dest already exists with different contents. Move it aside before retrying." >&2
+  exit 1
+fi
+mv "$stage/$package" "$dest"
+echo "$package: patched"

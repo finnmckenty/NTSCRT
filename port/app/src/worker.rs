@@ -433,6 +433,15 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         if test_lost {
             engine.lose_device_for_testing();
         }
+        // A hard freeze can precede the next crash callback. Record the
+        // actual raster (One field halves its rows) and display mode before
+        // submitting. Don't write on every video frame or resize step.
+        let changed = last_render.as_ref().is_none_or(|(_, old, prev, zoom, _, _, compare, play)| {
+            prev.display_multiple != plan.display_multiple || *zoom != full || *compare != want_source || *play != playing
+                || old.digital.is_some() != settings.digital.is_some()
+                || old.downscale.map(|d| d.line_height) != settings.downscale.map(|d| d.line_height)
+                || old.shader.as_ref().map(|s| &s.preset) != settings.shader.as_ref().map(|s| &s.preset)
+        });
         last_render = Some((seq, settings.clone(), plan, full, frame, crop, want_source, playing));
         if !playing {
             if let Some(p) = producer.take() {
@@ -441,7 +450,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         }
         last_request = Instant::now();
         let t = Instant::now();
-        crate::crash::note("preview work", format!("frame {frame}, render {} × {}, display {} × {}, playing {playing}", plan.render_width, plan.render_height, plan.display_width, plan.display_height));
+        let raster = settings.downscale.map_or_else(|| "source".to_string(), |d| format!("{} × {}", d.width, d.height));
+        crate::crash::note("preview work", format!(
+            "frame {frame}, raster {raster}, planned {} × {}, display {} × {}, multiple {}, zoomed {full}, compare {want_source}, playing {playing}",
+            plan.render_width, plan.render_height, plan.display_width, plan.display_height, plan.display_multiple,
+        ));
+        if changed {
+            crate::crash::graphics_checkpoint("preview requested");
+        }
         let mut shown_frame = frame;
         let result = (|| -> anyhow::Result<Image> {
             let decode_start = Instant::now();

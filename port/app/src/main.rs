@@ -272,6 +272,7 @@ struct App {
     /// No graphics adapter can run the effects: what each one did.
     no_device: Option<Vec<String>>,
     launched: Instant,
+    video_memory: recover::VideoMemory,
     memory_noted_at: Option<Instant>,
     /// The clip's frame to come back to when the render thread opens it
     /// again after starting over (it was the playhead; it isn't a new clip).
@@ -292,13 +293,14 @@ impl App {
             let looked_at_all = startup::mode().is_none() && std::env::var_os("WGPU_BACKEND").is_none();
             app.graphics = graphics_ui::GraphicsWindow::new(looked_at_all.then(|| recover::hardware_backends(state)));
         }
-        if let Some(memory) = recover::video_memory() {
+        if let Some(memory) = app.video_memory.query() {
             crash::note("video memory", memory);
         }
         app.apply_launch_hooks();
         // Started again after the window's graphics device was lost: the
         // picture and the look the last run had, and a word about it.
         if let Some((snapshot, notice)) = recover::take_over() {
+            app.integer_scale = snapshot.integer_scale;
             if let Some(p) = snapshot.source.filter(|p| p.exists()) {
                 app.open(&p);
             }
@@ -333,6 +335,7 @@ impl App {
             remembered_at: Instant::now(),
             no_device: None,
             launched: Instant::now(),
+            video_memory: recover::VideoMemory::default(),
             memory_noted_at: None,
             resume_frame: None,
             shaders: find_shaders(),
@@ -457,6 +460,9 @@ impl App {
         if std::env::var("NTSCRT_ANIMATE").as_deref() == Ok("0") {
             app.animate = false;
         }
+        if std::env::var("NTSCRT_INTEGER_SCALE").as_deref() == Ok("0") {
+            app.integer_scale = false;
+        }
         if let Some(p) = &app.auto_export {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             app.export_format = match ext.as_str() {
@@ -511,6 +517,7 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) {
+        crash::note("preview work", "opening");
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         self.sent = None;
@@ -584,6 +591,7 @@ impl App {
         // frames, its cache).
         let _ = self.requests.send(Request::Clear);
         crash::note("picture", "none");
+        crash::note("preview work", "none");
         self.remember_now();
     }
 
@@ -761,10 +769,10 @@ impl App {
     fn remember(&mut self) {
         // (For any later entry in the crash log: the graphics memory in
         // use, now and then. Not with the snapshot: asking Windows is not
-        // free, and the adapters are looked up once: recover::video_memory.)
+        // free, and the adapters are looked up once by recover::VideoMemory.)
         if self.memory_noted_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
             self.memory_noted_at = Some(Instant::now());
-            if let Some(memory) = recover::video_memory() {
+            if let Some(memory) = self.video_memory.query() {
                 crash::note("video memory", memory);
             }
         }
@@ -779,10 +787,14 @@ impl App {
     /// seconds before (through 0.30.2 it could come back with nothing).
     fn remember_now(&mut self) {
         self.remembered_at = Instant::now();
-        let snapshot = recover::Snapshot { source: self.source_path.clone().filter(|_| self.source.is_some()), look: self.look_json(), look_name: self.look_name.clone() };
+        let snapshot = recover::Snapshot {
+            source: self.source_path.clone().filter(|_| self.source.is_some()),
+            look: self.look_json(), look_name: self.look_name.clone(), integer_scale: self.integer_scale,
+        };
         if self.remembered.as_ref() != Some(&snapshot) {
             recover::remember(snapshot.clone());
             self.remembered = Some(snapshot);
+            crash::note("integer scale", if self.integer_scale { "on" } else { "off" });
             // The stages in use, for any later entry in the crash log.
             let mut on: Vec<String> = Vec::new();
             if self.crop_enabled { on.push("crop".into()) }
@@ -1354,8 +1366,11 @@ impl App {
         frame.show(ui, |ui| ui.horizontal(|ui| {
             ui.toggle_value(&mut self.compare, "Compare")
                 .on_hover_text("Split the view: the full pipeline on the left, the original on the right. Drag the line to move the split.");
-            ui.toggle_value(&mut self.integer_scale, "Integer scale")
-                .on_hover_text("Snap the picture to whole-pixel multiples, for perfectly even scanlines.");
+            if ui.toggle_value(&mut self.integer_scale, "Integer scale")
+                .on_hover_text("Snap the picture to whole-pixel multiples, for perfectly even scanlines.").changed() {
+                self.remember_now();
+                crash::graphics_checkpoint("integer scale changed");
+            }
             ui.toggle_value(&mut self.animate, "Live noise")
                 .on_hover_text("Keep tape noise and jitter moving.");
             ui.separator();
@@ -1729,6 +1744,13 @@ impl App {
             if self.seq <= self.shown_seq + 1 && self.last_tick.elapsed() >= interval && !self.snapshot_due() {
                 self.frame = self.frame.wrapping_add(1);
                 self.last_tick = Instant::now();
+                // A new receiver time changes the render settings. Advance
+                // it only with the frame, never on every UI repaint.
+                if !self.timeline_open {
+                    if let Some(last) = self.animate_last.replace(self.last_tick) {
+                        self.animate_clock += self.last_tick.duration_since(last).as_secs_f64().min(0.1);
+                    }
+                }
             }
             ctx.request_repaint_after(interval);
         }
@@ -1750,6 +1772,13 @@ impl App {
         // render thread never sits idle waiting for the window.
         let ready = self.playing.is_none() || self.seq <= self.shown_seq + 1;
         if self.sent.as_ref() != Some(&want) && ready {
+            // #41 showed two different CRTs a second apart. Keep the
+            // selected pass in the snapshot before the worker can fail.
+            if self.sent.as_ref().is_some_and(|prev| {
+                prev.0.shader.as_ref().map(|s| &s.preset) != want.0.shader.as_ref().map(|s| &s.preset)
+            }) {
+                self.remember_now();
+            }
             self.seq += 1;
             let _ = self.requests.send(Request::Render {
                 seq: self.seq,
@@ -1900,6 +1929,38 @@ fn update_picture(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, n
 }
 
 #[test]
+fn live_noise_repaints_do_not_rerender_the_same_still_frame() {
+    let ctx = egui::Context::default();
+    let (requests, rx) = channel();
+    let mut app = App::base(requests, channel().1, &ctx, true);
+    app.source = Some(("test".into(), 640, 480));
+    app.original_size = Some((640, 480));
+    app.digital_enabled = true;
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut paint = |app: &mut App| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
+        rx.try_iter().filter(|r| matches!(r, Request::Render { .. })).count()
+    };
+    for integer in [true, false] {
+        app.integer_scale = integer;
+        app.last_tick = Instant::now() - Duration::from_secs(1);
+        assert!(paint(&mut app) > 0);
+        app.shown_seq = app.seq;
+        app.last_tick = Instant::now() + Duration::from_secs(10);
+        for _ in 0..5 {
+            assert_eq!(paint(&mut app), 0);
+        }
+        app.compare = !app.compare;
+        assert_eq!(paint(&mut app), 1, "an actual change still renders immediately");
+        app.shown_seq = app.seq;
+    }
+}
+
+#[test]
 fn playback_updates_in_place_and_resizes_only_when_needed() {
     let ctx = egui::Context::default();
     let mut slot = None;
@@ -1907,8 +1968,9 @@ fn playback_updates_in_place_and_resizes_only_when_needed() {
         let image = egui::ColorImage::filled([width, 32], egui::Color32::BLACK);
         update_picture(&ctx, &mut slot, "preview", image, egui::TextureOptions::NEAREST);
         let id = slot.as_ref().unwrap().id();
-        let delta = ctx.tex_manager().write().take_delta();
+        let mut delta = ctx.tex_manager().write().take_delta();
         assert_eq!(delta.set[&id][0].pos, pos);
+        delta.clear();
     }
 }
 
@@ -2136,15 +2198,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(at - Instant::now());
             }
         }
-        // The receiver's wall clock while Live noise runs on a still (steps
-        // capped, so a stall doesn't read as a jump and re-simulate).
-        let running = self.animate && self.video.is_none() && !self.timeline_open && !self.snapshot_due();
-        if running {
-            if let Some(last) = self.animate_last {
-                self.animate_clock += last.elapsed().as_secs_f64().clamp(0.0, 0.1);
-            }
-            self.animate_last = Some(Instant::now());
-        } else {
+        if !self.animate || self.video.is_some() || self.timeline_open || self.snapshot_due() {
             self.animate_last = None;
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
@@ -2383,6 +2437,19 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
+    // A stall may never reach a panic handler. Keep a bounded record of
+    // acquisition timeouts, leaving egui's surface recovery policy intact.
+    let on_status = options.wgpu_options.on_surface_status.clone();
+    let timeouts = std::sync::atomic::AtomicUsize::new(0);
+    options.wgpu_options.on_surface_status = Arc::new(move |status| {
+        if matches!(status, eframe::wgpu::CurrentSurfaceTexture::Timeout) {
+            let count = timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                crash::graphics_checkpoint(&format!("window surface acquisition timed out ({count} this run)"));
+            }
+        }
+        on_status(status)
+    });
     // Explicit choices load only that backend. In Automatic the window
     // and engine both prefer DirectX 12 on Intel UHD (issue #41).
     if std::env::var_os("WGPU_BACKEND").is_none() {

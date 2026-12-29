@@ -34,7 +34,8 @@ def main():
         for d in nodes[x]["deps"]:
             if any(k["kind"] in (None, "normal") for k in d["dep_kinds"]):
                 stack.append(d["pkg"])
-    crates = sorted((pkgs[i] for i in seen if pkgs[i]["source"]), key=lambda p: (p["name"], p["version"]))
+    # The patched window wgpu-hal is still a third-party crate.
+    crates = sorted((pkgs[i] for i in seen if pkgs[i]["source"] or pkgs[i]["name"] == "wgpu-hal"), key=lambda p: (p["name"], p["version"]))
 
     texts, users, missing, copyleft = {}, {}, [], []
     for p in crates:

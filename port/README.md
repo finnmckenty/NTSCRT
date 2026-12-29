@@ -11,12 +11,12 @@ The Windows version, in Rust on wgpu. Nothing here is used by the Mac app, which
 - `app/src/cli/` — the command line and MCP server (`ntscrt render|describe|looks|mcp|help`, the Mac's `Sources/CrtApp/CLI`), driving the app without a window. `app/src/bin/ntscrt-cli.rs` is `ntscrt-cli.exe`, the console launcher for terminals; `claude.rs` + `connect_ui.rs` are Help > Connect to Claude…. `scripts/cli-check.py <exe> <picture> <out dir>` checks it all end to end; `scripts/sync-mcp-text.py` copies the MCP instructions and guide from the Mac.
 - `spike/` — `ntscrt-spike`: a still through the engine from the command line, mirroring the Mac's `crt-smoke`. Plus `compare`, which measures how far two PNGs differ, and the `preview-bench` example, which times a preview frame's CPU stages, upload and GPU work for a look and picture size (any platform: `cargo run --release -p ntscrt-spike --example preview-bench -- <picture> <look.json> <width> <height>`).
 - `spike/ref-mac/` — `crt-smoke` renders of all seven CRT shaders, with and without NTSC, as references.
-- `fetch-librashader.sh` + `librashader-wgpu-push-constants.patch` — librashader at the Mac app's pinned commit, with a fix its wgpu runtime needs at that commit.
+- `fetch-librashader.sh` prepares the pinned librashader runtime and a checksum-verified copy of wgpu-hal 30.0.1 with the [Vulkan window timeout fix](https://github.com/gfx-rs/wgpu/pull/11000). Rerun it on existing checkouts when the pins or patches change.
 
 ## Build
 
 ```sh
-port/fetch-librashader.sh          # once; Git Bash on Windows
+port/fetch-librashader.sh          # Git Bash on Windows
 cd port && cargo build --release   # target/release/ntscrt(.exe), ntscrt-spike, compare
 ```
 
@@ -33,6 +33,8 @@ COMPARE_BORDER=8 target/release/compare spike/ref-mac/crt-royale-ntsc.png out.pn
 - `NTSCRT_BACKEND=gl|dx12|vulkan|metal` picks the graphics backend (the spike also reads `SPIKE_BACKEND`).
 - In Automatic, the window and effects prefer hardware DirectX 12 over Vulkan on the same Intel UHD GPU. Issue #41 recorded repeated loss of both Vulkan devices. The engine still tests each adapter, and Help > Graphics… can still select a backend explicitly.
 - [Windows stability investigation](../docs/windows-stability.md) covers the reports, fault tests and remaining hardware checks. `%LOCALAPPDATA%\NTSCRT\crash.log` records errors and `graphics.log` records recent changes of graphics workload, even if no crash handler runs. `NTSCRT_CRASH_DIR=<folder>` redirects both. `NTSCRT_NO_ALERTS=1` sends alerts to stderr for scripts.
+- After a system freeze or unexpected power-off, do not try to reproduce it. [windows-graphics-report.ps1](scripts/windows-graphics-report.ps1) prints a local summary of Windows graphics, hardware, power and memory events in UTC, plus current display drivers. It defaults to 14 days and accepts `-Days 30`. It does not start the app or send data.
+- `NTSCRT_INTEGER_SCALE=0` starts a test with Integer Scale off. Recovery and Help > Graphics restarts keep the current checkbox setting independently of the look.
 - The preview worker starts over after a failure. It sets aside an adapter after one confirmed loss or two panics in two minutes. A third failure on that adapter or five in total within two minutes stop the preview. `NTSCRT_TEST_PANIC=worker` fails the worker once, `worker-always` every time, and `main` the window thread once a picture is up. `engine-lost` and `engine-lost-always` destroy the effects device.
 - When the window loses its device, the app restores the picture and look. After a confirmed loss, Automatic tries another hardware backend immediately if one is available. Otherwise it retries once before switching. A third loss in five minutes stops recovery. `NTSCRT_TEST_PANIC=window-lost` destroys the window device on every restart, `window-lost-once` only on the original run, `window-lost-until-switch` until the backend changes. `NTSCRT_RELAUNCH=1` enables restarts under scripted hooks, `0` disables them everywhere.
 - At startup the app watches its child process. If it exits abnormally before the window and engine are ready, the watcher tries DirectX 12, OpenGL and Vulkan separately, skipping failed backends. `NTSCRT_WATCHDOG=1` enables this under scripted hooks. `NTSCRT_TEST_ABORT=<window|engine>:<auto+dx12+gl+vulkan>` ends the process at that point under those modes. `NTSCRT_VIDEO_FRAME=n` opens a clip at a frame.
