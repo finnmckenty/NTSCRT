@@ -2155,3 +2155,6 @@ mod adapter_tests {
         assert_eq!(most as u32, AdapterTraits::STORAGE_BUFFERS, "vcr.rs KERNELS: the most storage buffers one kernel binds");
     }
 }
+
+#[cfg(test)]
+mod crt_profile;
