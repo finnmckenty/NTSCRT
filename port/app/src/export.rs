@@ -169,7 +169,7 @@ pub fn run_with_engine(job: Job, progress: Arc<Progress>, idle: &mut Option<Engi
     ACTIVE.fetch_add(1, Ordering::Relaxed);
     let _active = ActiveExport;
     let nth = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
-    retrying(&progress, |encoder| attempt(&job, &progress, encoder, idle), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
+    retrying(&progress, ntscrt_media::software_only(), |encoder| attempt(&job, &progress, encoder, idle), |failure, encoder| crate::crash::log(&entry(&job, nth, failure, encoder))).map_err(|e| {
         if progress.cancel.load(Ordering::Relaxed) {
             return e;
         }
@@ -184,9 +184,16 @@ pub fn run_with_engine(job: Job, progress: Arc<Progress>, idle: &mut Option<Engi
 /// use.) Each failure is logged; a canceled export is none.
 fn retrying(
     progress: &Progress,
+    software_only: bool,
     mut attempt: impl FnMut(Encoder) -> std::result::Result<String, Failure>,
     mut log: impl FnMut(&Failure, Encoder),
 ) -> Result<String> {
+    if software_only {
+        return attempt(Encoder::Software).map_err(|failure| {
+            if !progress.cancel.load(Ordering::Relaxed) { log(&failure, Encoder::Software); }
+            failure.error
+        });
+    }
     let first = match attempt(Encoder::Hardware) {
         Ok(said) => return Ok(said),
         Err(failure) => failure,
@@ -243,7 +250,7 @@ fn entry(job: &Job, nth: u32, failure: &Failure, encoder: Encoder) -> String {
             Encoder::Hardware => "the graphics card's, if it has one",
             Encoder::Software => "Windows' own",
         };
-        let has = match ntscrt_media::hardware_encoders(codec) {
+        let has = match if ntscrt_media::software_only() { None } else { ntscrt_media::hardware_encoders(codec) } {
             Some(names) if names.is_empty() => "none".to_string(),
             Some(names) => names.join(", "),
             None => "not known".to_string(),
@@ -657,6 +664,7 @@ mod tests {
         let mut answers = answers.into_iter();
         let said = retrying(
             progress,
+            false,
             |encoder| {
                 asked.push(encoder);
                 answers.next().expect("no more tries than answers")
@@ -664,6 +672,19 @@ mod tests {
             |_, _| logged += 1,
         );
         (said, asked, logged)
+    }
+
+    #[test]
+    fn safe_mode_never_attempts_hardware_encoding() {
+        let mut asked = Vec::new();
+        let progress = Progress::default();
+        let result = retrying(&progress, true, |encoder| {
+            asked.push(encoder);
+            Err(refused("no software encoder"))
+        }, |_, _| {});
+        assert!(result.is_err());
+        assert_eq!(asked, [Encoder::Software]);
+        assert!(!progress.again.load(Ordering::Relaxed));
     }
 
     #[test]

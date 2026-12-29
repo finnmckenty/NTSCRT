@@ -12,8 +12,12 @@ package=wgpu-hal-30.0.1
 checksum=b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58
 dest="$here/vendor/$package"
 patch="$here/wgpu-hal-vulkan-acquire.patch"
+warp="$here/wgpu-hal-warp-only.patch"
 if [ -d "$dest" ] && git -C "$dest" -c core.autocrlf=false apply --no-index --reverse --check "$patch" 2>/dev/null; then
-  echo "$package: patch already applied"
+  if ! git -C "$dest" -c core.autocrlf=false apply --no-index --reverse --check "$warp" 2>/dev/null; then
+    git -C "$dest" -c core.autocrlf=false apply --no-index "$warp"
+  fi
+  echo "$package: patches already applied"
   exit 0
 fi
 
@@ -41,7 +45,7 @@ if [ "${actual%% *}" != "$checksum" ]; then
   exit 1
 fi
 tar -xzf "$archive" -C "$stage"
-git -C "$stage/$package" -c core.autocrlf=false apply --no-index "$patch"
+git -C "$stage/$package" -c core.autocrlf=false apply --no-index "$patch" "$warp"
 if [ -e "$dest" ]; then
   echo "$dest already exists with different contents. Move it aside before retrying." >&2
   exit 1

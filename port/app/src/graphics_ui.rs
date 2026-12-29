@@ -19,7 +19,7 @@ use eframe::egui;
 use crate::recover;
 
 /// The order they are listed in, and what each is called.
-const BACKENDS: [(&str, &str); 3] = [("dx12", "DirectX 12"), ("vulkan", "Vulkan"), ("gl", "OpenGL")];
+const BACKENDS: [(&str, &str); 4] = [("dx12", "DirectX 12"), ("vulkan", "Vulkan"), ("gl", "OpenGL"), ("software", "Software (DirectX WARP, slower)")];
 
 pub struct GraphicsWindow {
     open: bool,
@@ -59,7 +59,7 @@ impl GraphicsWindow {
     /// Worth a menu item: there is more than one way to draw here, or one
     /// has been chosen already.
     pub fn has_a_choice(&self) -> bool {
-        self.chosen.is_some() || self.available.as_ref().is_none_or(|a| a.len() > 1)
+        cfg!(windows) || self.chosen.is_some() || self.available.as_ref().is_none_or(|a| a.len() > 1)
     }
 
     /// Choose (and write the file). For the launch hook, too.
@@ -93,7 +93,8 @@ impl GraphicsWindow {
             for (id, name) in BACKENDS {
                 // Listed unless it is known not to be here (and one named
                 // in the file stays listed whatever is known).
-                let missing = self.available.as_ref().is_some_and(|a| !a.contains(&id));
+                let missing = id != "software" && self.available.as_ref().is_some_and(|a| !a.contains(&id));
+                if id == "software" && !cfg!(windows) { continue; }
                 if !missing || self.chosen == Some(id) {
                     let label = if missing { format!("{name} (not found on this PC)") } else { name.to_string() };
                     ui.radio_value(&mut choice, Some(id), label);
@@ -103,13 +104,16 @@ impl GraphicsWindow {
                 self.choose(choice);
             }
             ui.add_space(8.0);
+            if recover::automatic_software() {
+                ui.label("Automatic uses software on this Intel UHD driver because system freezes were reported. Hardware choices can reintroduce the risk.");
+            }
             ui.label(egui::RichText::new(format!("In use now: {in_use}")).weak());
             // Chosen, in force since launch, and still not what is drawing:
             // it couldn't be used here (no such adapter, or it failed the
             // engine's self-test) and NTSCRT fell back. Say so.
             if let Some((id, name)) = BACKENDS.iter().find(|b| Some(b.0) == self.chosen && self.chosen == self.at_launch) {
                 let tag = match *id {
-                    "dx12" => "(Dx12",
+                    "dx12" | "software" => "(Dx12",
                     "vulkan" => "(Vulkan",
                     _ => "(Gl",
                 };

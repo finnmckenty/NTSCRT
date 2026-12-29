@@ -105,6 +105,7 @@ pub fn parse_preference(text: &str) -> Option<&'static str> {
     let word = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?.split_whitespace().next()?.to_ascii_lowercase();
     match word.as_str() {
         "dx12" | "directx" | "directx12" | "d3d12" => Some("dx12"),
+        "software" | "warp" => Some("software"),
         "vulkan" | "vk" => Some("vulkan"),
         "gl" | "opengl" => Some("gl"),
         _ => None,
@@ -128,7 +129,7 @@ pub fn preference_is_the_apps_own() -> bool {
 pub fn keep_fallback(now: &str, from: Option<&str>) {
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let text = format!(
-        "{now}\n{AUTOMATIC} (unix time {when}): NTSCRT couldn't start with {} on this PC, and could with {}.\n# Help > Graphics… changes it (or delete this file). The first line can be: dx12, vulkan or gl.\n",
+        "{now}\n{AUTOMATIC} (unix time {when}): NTSCRT couldn't start with {} on this PC, and could with {}.\n# Help > Graphics… changes it (or delete this file). The first line can be: dx12, vulkan, gl or software.\n",
         from.map_or("its usual setting (Automatic)", name_of),
         name_of(now)
     );
@@ -145,9 +146,55 @@ pub fn set_preference(backend: Option<&str>) -> std::io::Result<()> {
         },
         Some(b) => {
             std::fs::create_dir_all(dir())?;
-            std::fs::write(graphics_path(), format!("{b}\n# Chosen in Help > Graphics. The first line can be: dx12, vulkan or gl. Delete this file for Automatic.\n"))
+            std::fs::write(graphics_path(), format!("{b}\n# Chosen in Help > Graphics. The first line can be: dx12, vulkan, gl or software. Delete this file for Automatic.\n"))
         }
     }
+}
+
+/// The sole reported hardware/driver combination in #41 froze or shut
+/// down Windows across graphics APIs. Precaution in Automatic, not a
+/// diagnosis of the driver's internal fault. Leave other PCs unchanged.
+fn requires_software(cards: &[(u32, u32, Option<u64>)]) -> bool {
+    const REPORTED_DRIVER: u64 = (32 << 48) | (101 << 16) | 7095;
+    !cards.is_empty() && cards.iter().all(|&(vendor, device, version)| {
+        vendor == 0x8086 && device == 0xa721 && version == Some(REPORTED_DRIVER)
+    })
+}
+
+pub fn automatic_software() -> bool {
+    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAFE.get_or_init(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIDevice, DXGI_ADAPTER_FLAG_SOFTWARE};
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
+            let mut cards = Vec::new();
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else { return false };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                    let version = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+                    cards.push((desc.VendorId, desc.DeviceId, version));
+                }
+            }
+            return requires_software(&cards);
+        }
+        #[cfg(not(windows))]
+        false
+    })
+}
+
+fn software_window_index(infos: &[eframe::wgpu::AdapterInfo], compatible: impl Iterator<Item = usize>) -> Option<usize> {
+    compatible.into_iter().find(|&i| infos[i].backend == eframe::wgpu::Backend::Dx12 && infos[i].device_type == eframe::wgpu::DeviceType::Cpu)
+}
+
+pub fn software_window_adapter(adapters: &[eframe::wgpu::Adapter], surface: Option<&eframe::wgpu::Surface<'_>>) -> Result<eframe::wgpu::Adapter, String> {
+    let infos: Vec<_> = adapters.iter().map(|a| a.get_info()).collect();
+    software_window_index(&infos, (0..adapters.len()).filter(|&i| surface.is_none_or(|s| adapters[i].is_surface_supported(s))))
+        .map(|i| adapters[i].clone())
+        .ok_or_else(|| "Software rendering (DirectX WARP) is unavailable. NTSCRT will not retry on hardware in this mode.".to_string())
 }
 
 /// Automatic mode. Keep wgpu's power preference and stable ordering among
@@ -217,6 +264,7 @@ pub fn watch_window(state: &eframe::egui_wgpu::RenderState) {
     if let Ok(mut b) = BACKEND.lock() {
         *b = match info.backend {
             eframe::wgpu::Backend::Vulkan => Some("vulkan".into()),
+            eframe::wgpu::Backend::Dx12 if crate::startup::mode() == Some("software") => Some("software".into()),
             eframe::wgpu::Backend::Dx12 => Some("dx12".into()),
             eframe::wgpu::Backend::Gl => Some("gl".into()),
             _ => None,
@@ -267,6 +315,7 @@ impl VideoMemory {
     /// Windows counts this process's use across all graphics backends.
     /// Enumerating adapters can wake a sleeping GPU, so only do it once.
     pub fn query(&mut self) -> Option<String> {
+        if ntscrt_media::software_only() { return None; }
         #[cfg(windows)]
         unsafe {
             use windows::core::Interface;
@@ -395,6 +444,7 @@ fn spawn_with_snapshot(child: &mut std::process::Command) -> bool {
 fn name_of(backend: &str) -> &'static str {
     match backend {
         "dx12" => "DirectX 12",
+        "software" => "Software (DirectX WARP)",
         "vulkan" => "Vulkan",
         _ => "OpenGL",
     }
@@ -441,7 +491,7 @@ pub fn keep_recovery(backend: &str) {
 
 fn next_step(streak: Option<(u32, u64)>, now: u64, backend: Option<&str>, hardware: &[&str], failed: &[&str], confirmed: bool) -> (Step, (u32, u64)) {
     let (count, first) = streak.filter(|&(_, first)| now.saturating_sub(first) <= STREAK_SECONDS).unwrap_or((0, now));
-    if count >= 2 {
+    if backend == Some("software") || count >= 2 {
         return (Step::GiveUp, (count, first));
     }
     let options = ["dx12", "vulkan", "gl"];
@@ -474,7 +524,7 @@ fn enabled() -> bool {
 /// again with what it had. False when it shouldn't or couldn't (the caller
 /// then says what happened, as before).
 pub fn relaunch() -> bool {
-    if !enabled() {
+    if !enabled() || crate::startup::mode() == Some("software") {
         return false;
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -577,10 +627,32 @@ mod tests {
     }
 
     #[test]
+    fn only_reported_driver_without_alternative_hardware_uses_safe_default() {
+        let reported = (0x8086, 0xa721, Some((32u64 << 48) | (101 << 16) | 7095));
+        assert!(requires_software(&[reported]));
+        assert!(!requires_software(&[]));
+        assert!(!requires_software(&[(reported.0, reported.1, None)]));
+        assert!(!requires_software(&[(reported.0, reported.1, Some(reported.2.unwrap() + 1))]));
+        assert!(!requires_software(&[reported, (0x10de, 1, None)]));
+    }
+
+    #[test]
+    fn software_window_never_selects_hardware_or_other_backend() {
+        use eframe::wgpu::{AdapterInfo, Backend::*, DeviceType::*};
+        let all = [AdapterInfo::new(IntegratedGpu, Dx12), AdapterInfo::new(Cpu, Vulkan), AdapterInfo::new(Cpu, Dx12)];
+        assert_eq!(software_window_index(&all, 0..3), Some(2));
+        assert_eq!(software_window_index(&all, 0..2), None);
+        assert_eq!(software_window_index(&all, 2..3), Some(2));
+        assert_eq!(next_step(None, 1000, Some("software"), &["dx12", "vulkan"], &[], true).0, Step::GiveUp);
+    }
+
+    #[test]
     fn graphics_txt_names_a_backend_on_its_first_line() {
         assert_eq!(parse_preference("dx12\n# set by NTSCRT …\n"), Some("dx12"));
         assert_eq!(parse_preference("# a comment\n\n  Vulkan  \n"), Some("vulkan"));
         assert_eq!(parse_preference("opengl"), Some("gl"));
+        assert_eq!(parse_preference("software"), Some("software"));
+        assert_eq!(parse_preference("warp"), Some("software"));
         assert_eq!(parse_preference("fast please"), None);
         assert_eq!(parse_preference(""), None);
     }

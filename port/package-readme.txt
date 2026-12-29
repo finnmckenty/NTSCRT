@@ -31,3 +31,10 @@ goes wrong, the details are in %LOCALAPPDATA%\NTSCRT\crash.log.
 This is an early build of the Windows port: every feature of the Mac app
 except ProRes export. NTSCRT is free software under the GNU GPL, version 3 or later (LICENSE); the shaders and libraries
 it carries keep their own licenses (THIRD_PARTY_NOTICES.md, licenses\).
+
+If Windows freezes or shuts down while using NTSCRT, do not reproduce it.
+Help > Graphics > Software (DirectX WARP) avoids hardware rendering and
+uses software video encoding. It is slower. To start in this mode without
+opening the app, put software on the first line of
+%LOCALAPPDATA%\NTSCRT\graphics.txt. Automatic uses it for the Intel UHD
+8086:a721 driver 32.0.101.7095 when it is the only hardware adapter (#41).

@@ -45,10 +45,11 @@ static STARTING: AtomicBool = AtomicBool::new(false);
 /// The graphics system this run is held to (None: Automatic, all of them):
 /// the watcher's word, else graphics.txt.
 pub fn mode() -> Option<&'static str> {
-    match std::env::var("NTSCRT_GRAPHICS_MODE") {
+    let chosen = match std::env::var("NTSCRT_GRAPHICS_MODE") {
         Ok(m) => recover::parse_preference(&m),
         Err(_) => recover::preferred_backend(),
-    }
+    };
+    chosen.or_else(|| recover::automatic_software().then_some("software"))
 }
 
 /// The next graphics system to try after those in `tried` have failed.
@@ -59,6 +60,10 @@ pub fn next_mode(tried: &[Option<&'static str>]) -> Option<&'static str> {
 /// Only an automatic replacement may give up a working window to try
 /// another backend. A normal start keeps the no-device explanation.
 fn fallback(mode: Option<&'static str>, tried: &[Option<&'static str>], failed: &[&'static str]) -> (Option<&'static str>, bool) {
+    if mode == Some("software") {
+        // Do not restart on unsafe hardware merely because WARP failed.
+        return (None, false);
+    }
     let mut excluded = tried.to_vec();
     excluded.push(mode);
     excluded.extend(failed.iter().copied().map(Some));
@@ -70,6 +75,7 @@ fn fallback(mode: Option<&'static str>, tried: &[Option<&'static str>], failed: 
 fn name(mode: Option<&str>) -> &'static str {
     match mode {
         Some("dx12") => "DirectX 12",
+        Some("software") => "Software (DirectX WARP)",
         Some("vulkan") => "Vulkan",
         Some("gl") => "OpenGL",
         _ => "Automatic",
@@ -239,6 +245,7 @@ mod tests {
     #[test]
     fn only_replacements_with_an_untried_backend_retry_a_missing_engine() {
         assert_eq!(fallback(None, &[], &[]), (Some("dx12"), false));
+        assert_eq!(fallback(Some("software"), &[], &[]), (None, false));
         assert_eq!(fallback(Some("gl"), &[], &[]), (Some("dx12"), false));
         assert_eq!(fallback(Some("gl"), &[], &["dx12"]), (Some("vulkan"), true));
         assert_eq!(fallback(Some("dx12"), &[None], &[]), (Some("gl"), true));

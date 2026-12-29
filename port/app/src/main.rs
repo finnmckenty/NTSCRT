@@ -2389,6 +2389,16 @@ fn main() -> eframe::Result {
     // watcher that started this process (startup.rs).
     let mode = startup::mode();
     ntscrt_engine::only_backend(mode.and_then(ntscrt_engine::backend_named));
+    ntscrt_engine::only_software(mode == Some("software"));
+    ntscrt_media::only_software(mode == Some("software"));
+    // The pinned wgpu-hal normally creates probe devices during enumeration,
+    // before an adapter selector runs. In safe mode it must enumerate WARP
+    // directly; set this before starting any rendering threads.
+    if mode == Some("software") {
+        std::env::set_var("NTSCRT_WARP_ONLY", "1");
+    } else {
+        std::env::remove_var("NTSCRT_WARP_ONLY");
+    }
     if let Some(command) = args.first().filter(|c| cli::COMMANDS.contains(&c.as_str())) {
         cli::start(command, &args[1..]);
     }
@@ -2452,9 +2462,12 @@ fn main() -> eframe::Result {
     });
     // Explicit choices load only that backend. In Automatic the window
     // and engine both prefer DirectX 12 on Intel UHD (issue #41).
-    if std::env::var_os("WGPU_BACKEND").is_none() {
+    if mode == Some("software") || std::env::var_os("WGPU_BACKEND").is_none() {
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
-            if let Some(mode) = mode {
+            if mode == Some("software") {
+                setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+                setup.native_adapter_selector = Some(Arc::new(recover::software_window_adapter));
+            } else if let Some(mode) = mode {
                 setup.instance_descriptor.backends = match mode {
                     "dx12" => eframe::wgpu::Backends::DX12,
                     "vulkan" => eframe::wgpu::Backends::VULKAN,
