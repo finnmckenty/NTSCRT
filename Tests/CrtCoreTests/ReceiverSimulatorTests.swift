@@ -55,6 +55,19 @@ final class ReceiverSimulatorTests: XCTestCase {
         }
     }
 
+    func testBurstGateWrapsToTheNextLineOnCleanPlayback() {
+        // A clean tape can have a few ns of jitter. When the scan starts
+        // at the very end of the previous line, the burst still falls
+        // inside the gate. Missing it drove the first visible rows to
+        // nearly three times nominal color gain.
+        let sim = ReceiverSimulator(raster: ReceiverRaster(width: 720, activeLines: 480))
+        sim.advance(to: 1, settings: settings(["vcr": 1]))
+        let p = sim.plan()
+        XCTAssertGreaterThan(p.rows[0].u0, 63)
+        XCTAssertEqual(p.chromaGain, 1, accuracy: 1e-5)
+        XCTAssertEqual(p.killer, 1, accuracy: 1e-5)
+    }
+
     func testIdentityHoldsAtOtherRasterSizes() {
         for (w, h) in [(256, 332), (320, 180), (640, 480), (1920, 1080)] {
             let r = ReceiverRaster(width: w, activeLines: h)

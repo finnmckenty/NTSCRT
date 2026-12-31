@@ -94,6 +94,79 @@ final class GlitchStageTests: XCTestCase {
         }
     }
 
+    /// A seek reuses the preview's GPU resources for both fields of a dub.
+    /// Check the pixels too: the CPU checkpoint doesn't contain the deck's
+    /// burst measurements or the visible lines of the TV's color loop.
+    func testSeekingBackRestoresDamagedColorOnBothFields() throws {
+        let input = texture { x, _ in
+            (x / 40).isMultiple(of: 2) ? (0.85, 0.35, 0.2) : (0.2, 0.4, 0.85)
+        }
+        let settings = GlitchSettings(values: [
+            "vcr": 1, "both_fields": 1, "tape_generation": 1, "tape_speed": 2,
+            "tracking_offset": 0.69, "transport_flutter": 0.8, "tape_creases": 0.4,
+            "signal_strength": 0.55
+        ])
+        func pixels(_ renderer: GlitchRenderer, at time: Double) throws -> Data {
+            let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+            let out = try renderer.encode(into: cb, chainInput: input, time: time, settings: settings)
+            cb.commit()
+            cb.waitUntilCompleted()
+            if let error = cb.error { throw error }
+            return Data(readback(out))  // the renderer reuses its output texture
+        }
+        let preview = try GlitchRenderer(context: context)
+        let time = 1.27  // seeking back will resume at the 1 s checkpoint
+        let first = try pixels(preview, at: time)
+        XCTAssertNotEqual(try pixels(preview, at: time + 0.6), first)
+        let restored = try pixels(preview, at: time)
+        XCTAssertEqual(restored, first)
+        XCTAssertEqual(restored, try pixels(GlitchRenderer(context: context), at: time))
+    }
+
+    func testSyncAndBlankingRiseInSignalTime() throws {
+        // Slide the scope through both edges of sync on successive
+        // rows. Keep the flyback gates in lock, and expose below-black.
+        var plan = healthyPlan(["brightness": 1])
+        let start = NTSCTiming.activeStart + NTSCTiming.activeLength / (2 * Double(W))
+        func sample(_ y: Int, _ u: Double) {
+            plan.rows[y].u0 = Float(u - start)
+            plan.rows[y].gateShift = -plan.rows[y].u0
+        }
+        for i in 0...2 {
+            let offset = Double(i - 1) * 0.070
+            sample(10 + i, offset)
+            sample(20 + i, NTSCTiming.sync - offset)
+            sample(30 + i, NTSCTiming.activeStart - NTSCTiming.blankingEdge * 0.5 + offset)
+            sample(40 + i, NTSCTiming.activeEnd + NTSCTiming.blankingEdge * 0.5 - offset)
+            sample(50 + i, NTSCTiming.line * 0.5 + offset)
+            plan.rows[50 + i].fieldLine = 0
+        }
+        let px = try render(texture { _, _ in (1, 1, 1) }, plan: plan)
+        for (i, fraction) in [0.1, 0.5, 0.9].enumerated() {
+            for y in [10, 20, 50] {
+                XCTAssertEqual(luma(px, 0, y + i), (1 - fraction) * 40 / 140, accuracy: 0.004)
+            }
+            for y in [30, 40] {
+                XCTAssertEqual(luma(px, 0, y + i), (40 + fraction * 100) / 140, accuracy: 0.004)
+            }
+        }
+    }
+
+    func testBurstEnvelopeAsTheGateSlips() {
+        XCTAssertEqual(NTSCTiming.burstInGate(offset: 0), 1, accuracy: 1e-10)
+        // A 250 ns shift used to lose a whole gate sample in one jump.
+        var last = 1.0
+        for i in 0...400 {
+            let d = Double(i) / 100
+            let level = NTSCTiming.burstInGate(offset: d)
+            XCTAssertEqual(level, NTSCTiming.burstInGate(offset: -d), accuracy: 1e-10)
+            XCTAssertLessThanOrEqual(level, last + 1e-10)
+            XCTAssertLessThan(last - level, 0.006)
+            last = level
+        }
+        XCTAssertEqual(last, 0)
+    }
+
     // MARK: - the picture as a composite signal (RF input)
 
     /// Color strength (0…) and luma at a pixel.
@@ -329,7 +402,7 @@ final class GlitchStageTests: XCTestCase {
     /// at the ghost's level.
     func testTheGhostIsInTheCompositeSignal() throws {
         let input = texture { x, _ in x >= 100 && x < 124 ? (1, 1, 1) : (0, 0, 0) }
-        let delay = 6.0                                    // µs: well clear of the bar
+        let delay = 3.0              // µs: the reflected sync ends before the clamp key
         let shift = Int((delay / (NTSCTiming.activeLength / Double(W))).rounded())
         let px = try render(input, time: 2.0, ["rf": 1, "ghost_level": 0.3, "ghost_delay": delay])
         let plainPx = try render(input, time: 2.0, ["rf": 1])
@@ -340,6 +413,58 @@ final class GlitchStageTests: XCTestCase {
         let lift = mean(px, 112 + shift + 40) - mean(plainPx, 112 + shift + 40)
         XCTAssertEqual(lift, 0.3 * 7.5 / 92.5, accuracy: 0.01)
         XCTAssertEqual(mean(px, 112 + shift) - mean(plainPx, 112 + shift) - lift, 0.3, accuracy: 0.05)
+    }
+
+    func testReflectionOfSyncIntoTheBackPorchLiftsBlack() throws {
+        let input = texture { _, _ in (0, 0, 0) }
+        for rf in [0.0, 1.0] {
+            // At 6 µs the reflected −40 IRE sync pulse covers the clamp
+            // key. At 3 µs it misses, leaving just the reflected setup.
+            func level(_ delay: Double) throws -> Double {
+                let px = try render(input, ["rf": rf, "ghost_level": 0.3, "ghost_delay": delay])
+                let mean = (60..<180).map { luma(px, W / 2, $0) }.reduce(0, +) / 120
+                if rf == 0 {
+                    XCTAssertEqual(luma(px, W / 2, 0), mean, accuracy: 0.004, "already present during blanking")
+                }
+                return mean
+            }
+            XCTAssertEqual(try level(6) - level(3), 0.3 * 40 / 92.5, accuracy: 0.01)
+        }
+    }
+
+    func testLongReflectionCarriesThePreviousLineIntoTheBlackReference() throws {
+        // A 12 µs echo at the 8.6 µs key comes from 60.16 µs on the
+        // preceding line. Keep both the center and its ghost constant,
+        // changing only that late patch on the right.
+        func center(_ patch: Float, delay: Double) throws -> Double {
+            let input = texture { x, _ in
+                let y: Float = x > 295 ? patch : 0.4
+                return (y, y, y)
+            }
+            let px = try render(input, ["ghost_level": 0.25, "ghost_delay": delay])
+            return luma(px, W / 2, A / 2)
+        }
+        let darkening = try center(0, delay: 12) - center(0.6, delay: 12)
+        XCTAssertEqual(darkening, 0.25 * 0.6, accuracy: 0.005)
+        XCTAssertEqual(try center(0, delay: 3), try center(0.6, delay: 3), accuracy: 0.004)
+    }
+
+    func testBlackLevelRecoversFromOneBadKey() throws {
+        let input = texture { _, _ in (0.5, 0.5, 0.5) }
+        var plan = healthyPlan()
+        plan.rows[40].gateShift = -3.9  // catch the trailing edge of sync
+        plan.rows[80].gateShift = 1.1   // sample the start of picture
+        plan.rows[120].gateShift = 12   // no sync coincidence at all
+        let px = try render(input, plan: plan)
+        let base = luma(px, W / 2, 39)
+        for (y, sign) in [(40, 1.0), (80, -1.0)] {
+            let error = (luma(px, W / 2, y) - base) * sign
+            XCTAssertGreaterThan(error, y == 40 ? 0.008 : 0.04)
+            XCTAssertEqual(luma(px, W / 2, y), luma(px, W / 4, y), accuracy: 0.004)
+            XCTAssertEqual((luma(px, W / 2, y + 2) - base) * sign, error / exp(1.0), accuracy: 0.005)
+            XCTAssertEqual(luma(px, W / 2, y + 12), base, accuracy: 0.004)
+        }
+        XCTAssertEqual(luma(px, W / 2, 120), base, accuracy: 0.004)
     }
 
     func testRollingPictureShowsTheBlankingBar() throws {
@@ -427,6 +552,65 @@ final class GlitchStageTests: XCTestCase {
         }
         XCTAssertGreaterThan(saturation(2), 0.1, "color holds for a few lines...")
         XCTAssertLessThan(saturation(A - 1), 0.01, "...then the killer switches it off")
+    }
+
+    /// Remove just the reference burst, leaving picture chroma intact so
+    /// the measured saturation directly tracks the receiver's gain.
+    func testColorFadesAndReturnsOnTheSameLinesAsTheCPUReference() throws {
+        let input = texture { _, _ in (0.7, 0.45, 0.3) }
+        let nominal = color(readback(input), W / 2, 0)
+        var plan = healthyPlan()
+        for y in 10..<12 { plan.rows[y].burstScale = 0 }
+        for y in 40..<100 { plan.rows[y].burstScale = 0 }
+        for y in 150..<190 { plan.rows[y].burstScale = 0.75 }
+        let px = try render(input, plan: plan)
+        let saturation = (0..<A).map { color(px, W / 2, $0) / nominal }
+
+        let k = Knobs(plan.settings, raster: plan.raster)
+        var reference = ChromaReference()
+        for y in plan.rows.indices {
+            let amp = NTSCTiming.burstAmplitude * Double(plan.rows[y].burstScale)
+            reference.step(amp * NTSCTiming.burstI, amp * NTSCTiming.burstQ, k: k)
+            XCTAssertEqual(saturation[y], reference.gain * reference.envelope,
+                           accuracy: 0.02, "line \(y), allowing for 8-bit RGB rounding")
+        }
+        for y in 10..<20 {
+            XCTAssertEqual(saturation[y], 1, accuracy: 0.02, "hold through a brief dropout")
+        }
+        XCTAssertLessThan(saturation[99], 0.01)
+        for span in [40..<100, 100..<150] {
+            let fading = saturation[span].filter { $0 > 0.1 && $0 < 0.9 }
+            XCTAssertGreaterThanOrEqual(fading.count, 2, "intermediate levels during \(span)")
+        }
+        XCTAssertEqual(saturation[149], 1, accuracy: 0.02)
+    }
+
+    func testReceiverTracksABurstPhaseStepAndRecoversFromAttenuation() {
+        let k = Knobs(GlitchSettings(), raster: ReceiverRaster(width: W, activeLines: A))
+        var reference = ChromaReference()
+        func burst(_ level: Double, phase: Double = 0) {
+            let amp = level * NTSCTiming.burstAmplitude
+            let i = amp * NTSCTiming.burstI, q = amp * NTSCTiming.burstQ
+            reference.step(i * cos(phase) - q * sin(phase), i * sin(phase) + q * cos(phase), k: k)
+        }
+        let turn = Double.pi / 3
+        for _ in 0..<4 { burst(1, phase: turn) }
+        XCTAssertEqual(reference.phase / turn, 0.63, accuracy: 0.03, "four-line phase time constant")
+        for _ in 0..<24 { burst(1, phase: turn) }
+        XCTAssertEqual(reference.phase, turn, accuracy: 0.005)
+        for _ in 0..<24 { burst(1) }
+        XCTAssertEqual(reference.phase, 0, accuracy: 0.005)
+
+        // With both picture and burst attenuated the ACC restores the
+        // color. When the signal returns, excess gain takes time to drain.
+        for _ in 0..<48 { burst(0.75) }
+        XCTAssertEqual(0.75 * reference.gain * reference.envelope, 1, accuracy: 0.01)
+        burst(1)
+        let peak = reference.gain * reference.envelope
+        XCTAssertGreaterThan(peak, 1.05)
+        XCTAssertLessThan(peak, 1.29, "faster correction of excess gain")
+        for _ in 0..<24 { burst(1) }
+        XCTAssertEqual(reference.gain * reference.envelope, 1, accuracy: 0.01)
     }
 
     func testCaptionDataOnLine21() throws {
