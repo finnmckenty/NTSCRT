@@ -194,7 +194,9 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         }
     }
     let a = engine.adapter_info();
-    let adapter = if engine.software() {
+    let adapter = if crate::startup::mode() == Some("software") {
+        format!("{} ({:?}) — software safe mode, slower", a.name, a.backend)
+    } else if engine.software() {
         // (Windows' software DirectX 12: the PC's own driver can't run the
         // effects. Say so: it is slow, and the user should know why.)
         format!("{} ({:?}) — software rendering, slow: this PC's graphics driver can't run the effects", a.name, a.backend)

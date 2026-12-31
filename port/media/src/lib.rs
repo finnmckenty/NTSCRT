@@ -11,6 +11,14 @@
 
 use anyhow::Result;
 
+static SOFTWARE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn only_software(on: bool) {
+    SOFTWARE_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn software_only() -> bool {
+    SOFTWARE_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoInfo {
     /// Upright size (after the clip's rotation, as the Mac shows it).

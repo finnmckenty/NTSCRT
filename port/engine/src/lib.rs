@@ -439,6 +439,19 @@ fn brief_error(message: &str) -> String {
 static AVOIDED: std::sync::Mutex<Vec<(String, wgpu::Backend)>> = std::sync::Mutex::new(Vec::new());
 /// The one graphics system to use (see `only_backend`).
 static ONLY: std::sync::Mutex<Option<wgpu::Backend>> = std::sync::Mutex::new(None);
+static SOFTWARE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Restrict effects engines (preview, export and recovery) to CPU WARP.
+/// A failed software device must not switch back to hardware.
+pub fn only_software(on: bool) {
+    SOFTWARE_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+fn software_only() -> bool {
+    SOFTWARE_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn software_adapter(backend: Backend, device_type: wgpu::DeviceType) -> bool {
+    backend == Backend::Dx12 && device_type == wgpu::DeviceType::Cpu
+}
 
 /// From now on, engines are made on another adapter where there is one that
 /// works: this one lost its device. (The same graphics card through
@@ -556,6 +569,7 @@ pub struct Engine {
 
 /// `NTSCRT_BACKEND` (or the spike's `SPIKE_BACKEND`) = gl | dx12 | vulkan | metal.
 fn backends() -> wgpu::Backends {
+    if software_only() { return wgpu::Backends::DX12; }
     let pick = std::env::var("NTSCRT_BACKEND").or_else(|_| std::env::var("SPIKE_BACKEND"));
     match pick.as_deref() {
         Ok("gl") => wgpu::Backends::GL,
@@ -732,6 +746,9 @@ impl Engine {
             });
         }
         for i in order {
+            if software_only() && !software_adapter(kinds[i], traits[i].device_type) {
+                continue;
+            }
             // Held to one graphics system: its adapters, and the CPU's.
             if only.is_some_and(|b| kinds[i] != b && traits[i].device_type != wgpu::DeviceType::Cpu) {
                 continue;
@@ -753,6 +770,9 @@ impl Engine {
                 }
                 Err(e) => passed_over.push(format!("{} ({:?}): {e:#}", infos[i].name, infos[i].backend)),
             }
+        }
+        if software_only() {
+            return Err(anyhow!("software rendering (DirectX WARP) could not start: {}", passed_over.join("; ")));
         }
         Err(anyhow!(
             "no graphics adapter here can run the effects (they need compute shaders: DirectX 12, Vulkan or OpenGL 4.3). Found: {}",
@@ -2125,6 +2145,14 @@ mod resource_tests {
 
 #[cfg(test)]
 mod adapter_tests {
+    #[test]
+    fn software_selection_accepts_only_dx12_cpu() {
+        use super::*;
+        assert!(software_adapter(Backend::Dx12, wgpu::DeviceType::Cpu));
+        assert!(!software_adapter(Backend::Dx12, wgpu::DeviceType::IntegratedGpu));
+        assert!(!software_adapter(Backend::Vulkan, wgpu::DeviceType::Cpu));
+        assert!(!software_adapter(Backend::Dx12, wgpu::DeviceType::DiscreteGpu));
+    }
     use super::*;
     use wgpu::DeviceType::*;
 

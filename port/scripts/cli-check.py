@@ -47,8 +47,8 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def run(*args, timeout=900):
-    p = subprocess.run([*WRAP, exe, *args], capture_output=True, timeout=timeout)
+def run(*args, timeout=900, env=None):
+    p = subprocess.run([*WRAP, exe, *args], capture_output=True, timeout=timeout, env=env)
     stdout = p.stdout.decode("utf-8", "replace")
     stderr = p.stderr.decode("utf-8", "replace")
     lines = [l for l in stdout.splitlines() if l.strip()]
@@ -146,6 +146,34 @@ code, _, _, d = run("render", clip, "-o", join(out, "clip.mp4"), "--digital", "m
 check("clip → mp4", code == 0 and d and d["plan"]["route"] == "clip" and d["outputs"][0]["frames"] == 15 and d["look"]["digital"] != "off", d)
 code, _, _, d = run("render", clip, "-o", join(out, "clip.png"), "--time", "1", "--vcr", "on")
 check("clip → png at a time", code == 0 and d and d["outputs"][0]["time"] == 1, d)
+
+# Forced-software Media Foundation regression (Windows native CI).
+# The normal DX12 test above does not set the software-only media policy.
+# Use the generated 15-frame clip, and deliberately conflict with the
+# backend preference to ensure the software selection takes precedence.
+if os.name == "nt" and not WRAP:
+    software_env = {**os.environ, "NTSCRT_GRAPHICS_MODE": "software", "NTSCRT_BACKEND": "vulkan"}
+    warp_clip = join(out, "clip-warp.mp4")
+    code, _, stderr, d = run("render", clip, "-o", warp_clip, "--digital", "minidv", "--ntsc", "off", "--long-edge", "320", env=software_env)
+    result = d or {}
+    outputs = result.get("outputs", [])
+    valid = (
+        code == 0 and result.get("plan", {}).get("route") == "clip"
+        and result.get("plan", {}).get("frames") == 15
+        and result.get("look", {}).get("digital") not in (None, "off")
+        and len(outputs) == 1 and outputs[0].get("frames") == 15
+        and os.path.isfile(local(warp_clip)) and os.path.getsize(local(warp_clip)) > 1000
+    )
+    check("software-only clip → MP4 (15 frames)", valid, (d, stderr[-400:]))
+    if valid:
+        warp_png = join(out, "clip-warp-reopened.png")
+        code, _, stderr, d = run("render", warp_clip, "-o", warp_png, "--time", "1", env=software_env)
+        # Decode the produced MP4 through Media Foundation again.
+        outputs = (d or {}).get("outputs", [])
+        check("software-only MP4 reopens at 1s", code == 0 and len(outputs) == 1
+              and outputs[0].get("time") == 1
+              and os.path.isfile(local(outputs[0]["path"]))
+              and os.path.getsize(local(outputs[0]["path"])) > 1000, (d, stderr[-400:]))
 
 # a saved look, loaded again
 look_file = join(out, "looks", "saved look.json")

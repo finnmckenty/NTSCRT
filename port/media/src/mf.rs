@@ -98,7 +98,7 @@ impl Reader {
         let apartment = startup()?;
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 2)?;
+            MFCreateAttributes(&mut attrs, 4)?;
             let attrs = attrs.context("attributes")?;
             // Let the reader convert YUV to RGB32 for us. The advanced video
             // processor, not the basic one: the basic one misreads the
@@ -106,6 +106,10 @@ impl Reader {
             // (a 1112 px clip came out sheared), and the advanced one's
             // chroma is closer to the Mac's AVFoundation decode anyway.
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            if crate::software_only() {
+                attrs.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)?;
+                attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+            }
             let url = HSTRING::from(path.as_os_str());
             let reader = MFCreateSourceReaderFromURL(&url, &attrs).with_context(|| format!("couldn't open {}", path.display()))?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;

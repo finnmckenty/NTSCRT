@@ -7,13 +7,18 @@ here="$(cd "$(dirname "$0")" && pwd)"
 "$here/../scripts/prepare-librashader.sh" wgpu
 
 # A one-second Vulkan presentation stall can lose the window device (#41).
-# Remove this and the Cargo patch when using a release with gfx-rs/wgpu#11000.
+# The Vulkan patch can be removed once gfx-rs/wgpu#11000 ships. The WARP
+# patch separately prevents hardware adapter probing in software safe mode.
 package=wgpu-hal-30.0.1
 checksum=b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58
 dest="$here/vendor/$package"
 patch="$here/wgpu-hal-vulkan-acquire.patch"
+warp="$here/wgpu-hal-warp-only.patch"
 if [ -d "$dest" ] && git -C "$dest" -c core.autocrlf=false apply --no-index --reverse --check "$patch" 2>/dev/null; then
-  echo "$package: patch already applied"
+  if ! git -C "$dest" -c core.autocrlf=false apply --no-index --reverse --check "$warp" 2>/dev/null; then
+    git -C "$dest" -c core.autocrlf=false apply --no-index "$warp"
+  fi
+  echo "$package: patches already applied"
   exit 0
 fi
 
@@ -41,10 +46,10 @@ if [ "${actual%% *}" != "$checksum" ]; then
   exit 1
 fi
 tar -xzf "$archive" -C "$stage"
-git -C "$stage/$package" -c core.autocrlf=false apply --no-index "$patch"
+git -C "$stage/$package" -c core.autocrlf=false apply --no-index "$patch" "$warp"
 if [ -e "$dest" ]; then
   echo "$dest already exists with different contents. Move it aside before retrying." >&2
   exit 1
 fi
 mv "$stage/$package" "$dest"
-echo "$package: patched"
+echo "$package: Vulkan acquisition and WARP-only enumeration patches applied"

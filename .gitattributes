@@ -10,3 +10,6 @@ port/fetch-librashader.sh text eol=lf
 licenses/librashader-parameter-order.patch text eol=lf
 port/librashader-wgpu-serial-gl.patch text eol=lf
 port/wgpu-hal-vulkan-acquire.patch text eol=lf
+
+# Keep the WARP adapter patch LF when Git checks it out on Windows.
+port/wgpu-hal-warp-only.patch text eol=lf
