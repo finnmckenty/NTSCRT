@@ -47,6 +47,8 @@ pub struct Produced {
 struct State {
     /// The frame playback wants now.
     want: usize,
+    /// The renderer is blocked in `take` until a frame arrives.
+    waiting: bool,
     ready: VecDeque<Produced>,
     error: Option<String>,
     stop: bool,
@@ -115,10 +117,14 @@ impl Producer {
         let total = self.total;
         loop {
             let want = st.want;
-            // The newest at or just before `want` (around the loop), else
-            // one a little past it (playback rounded down).
-            let usable = st.ready.iter().rposition(|p| behind(p.frame, want, total) <= JUMP);
-            let i = usable.or_else(|| st.ready.iter().position(|p| ahead(p.frame, want, total) <= AHEAD));
+            // On a short loop even a frame just ahead is less than JUMP
+            // behind the other way around. Don't drain the lookahead
+            // instead of showing the requested frame.
+            let i = st.ready.iter().position(|p| p.frame == want)
+                .or_else(|| st.ready.iter().rposition(|p| {
+                    ahead(p.frame, want, total) > AHEAD && behind(p.frame, want, total) <= JUMP
+                }))
+                .or_else(|| st.ready.iter().position(|p| ahead(p.frame, want, total) <= AHEAD));
             if let Some(i) = i {
                 let p = st.ready.drain(..=i).next_back().expect("one");
                 cv.notify_all();
@@ -133,8 +139,10 @@ impl Producer {
             if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
                 return Err(anyhow::anyhow!("the playback producer stopped"));
             }
+            st.waiting = true;
             cv.notify_all();
             st = cv.wait_timeout(st, std::time::Duration::from_secs(1)).expect("producer").0;
+            st.waiting = false;
         }
     }
 }
@@ -194,6 +202,12 @@ fn run(reader: &Prefetch, clip: Option<PathBuf>, template: &Settings, crop: Opti
                 let past = ahead(next, want, total);
                 if past <= AHEAD {
                     if st.ready.len() <= AHEAD {
+                        // Only skip speculative frames. A direct request
+                        // takes precedence over the startup cache snapshot.
+                        if past != 0 && !digital_on && !with_clean && cached.contains(&next) {
+                            next = (next + 1) % total;
+                            continue;
+                        }
                         break (next, false);
                     }
                 } else if past > AHEAD + 1 {
@@ -218,17 +232,16 @@ fn run(reader: &Prefetch, clip: Option<PathBuf>, template: &Settings, crop: Opti
                         next = want;
                         continue;
                     }
+                } else if st.waiting && st.ready.is_empty() {
+                    // At the lookahead limit, the queue may already have
+                    // been consumed or skipped as cached. Playback can't
+                    // advance until we supply a frame for this request.
+                    break (want, false);
                 }
                 // AHEAD past `want` already: wait for playback.
                 st = cv.wait(st).expect("producer");
             }
         };
-        // Baked already, and nothing else needed of it: playback takes it
-        // from the cache, so there's nothing to make.
-        if !digital_on && !with_clean && cached.contains(&n) {
-            next = (n + 1) % total;
-            continue;
-        }
         let t = std::time::Instant::now();
         let mut decoded_ms = 0.0;
         let made = (|| -> anyhow::Result<Produced> {
@@ -284,6 +297,56 @@ fn run(reader: &Prefetch, clip: Option<PathBuf>, template: &Settings, crop: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    // Start with a full lookahead so the outcome doesn't depend on thread timing.
+    fn play(total: usize, cached: &[usize], compare: bool, requests: &[usize]) -> Vec<usize> {
+        let settings = Settings { ntsc: None, downscale: None, shader: None, frame: 0, glitch: None, digital: None };
+        let producer = Producer::start(Arc::new(Prefetch::synthetic(total)), None, settings, None, 1,
+            requests[0], cached.iter().copied().collect(), compare, DigitalVideoRenderer::new());
+        let (lock, cv) = &*producer.shared;
+        let timeout = Duration::from_secs(3);
+        let (st, _) = cv.wait_timeout_while(lock.lock().unwrap(), timeout, |s| s.ready.len() <= AHEAD).unwrap();
+        assert_eq!(st.ready.len(), AHEAD + 1);
+        drop(st);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let producer = &producer;
+            scope.spawn(move || {
+                for &n in requests {
+                    let frame = producer.take(n).map(|p| p.frame);
+                    if tx.send(frame).is_err() { return; }
+                }
+            });
+            requests.iter().map(|n| {
+                rx.recv_timeout(timeout).unwrap_or_else(|_| {
+                    // Unblock the scoped thread even if the stall regresses.
+                    lock.lock().unwrap().error = Some("timed out".into());
+                    cv.notify_all();
+                    panic!("playback stalled waiting for frame {n}");
+                }).unwrap()
+            }).collect()
+        })
+    }
+
+    #[test]
+    fn short_clip_plays_up_to_a_cached_loop_start_in_order() {
+        assert_eq!(play(60, &[0], false, &[56, 57, 58, 59]), [56, 57, 58, 59]);
+    }
+
+    #[test]
+    fn a_cached_loop_start_cannot_starve_a_repeat_of_the_last_frame() {
+        // The next three frames are cached, so the producer skips all
+        // of them. The renderer still needs the last frame again.
+        let requests = [43, 44, 45, 46, 46];
+        assert_eq!(play(47, &[0, 1, 2], false, &requests), requests);
+    }
+
+    #[test]
+    fn repeated_compare_requests_cannot_exhaust_the_lookahead() {
+        let shown = play(240, &[], true, &[0; AHEAD + 2]);
+        assert_eq!(shown.last(), Some(&0));
+    }
 
     #[test]
     fn an_exited_producer_cannot_leave_the_renderer_waiting_for_a_frame() {
