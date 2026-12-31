@@ -461,8 +461,11 @@ fn vcr_tape(@builtin(global_invocation_id) gid: vec3<u32>) {
         let p = TPos(L.originBase, L.originOffset + (along * U.cosA - across * U.sinA) * 10.0,
                      U.trackStart + along * U.sinA + across * U.cosA);
         let t = tape_at(p);
-        s.spacing[k] = t.lift + L.spacing + max(t.film, L.grease);
-        s.coating[k] = t.outp;
+        // Append one strip at a time. After four shifts, x..w hold strips 0..3.
+        // Indexed writes here make FXC expand tape_at and can crash the
+        // Windows ARM software renderer during the startup test.
+        s.spacing = vec4<f32>(s.spacing.yzw, t.lift + L.spacing + max(t.film, L.grease));
+        s.coating = vec4<f32>(s.coating.yzw, t.outp);
         outp += t.outp;
     }
     var g = 0.25 * outp * L.gain;
