@@ -6,29 +6,53 @@ struct Dims { sw: u32, sh: u32, dw: u32, dh: u32 };
 @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> d: Dims;
 
-@compute @workgroup_size(8, 8)
-fn downscale_area(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= d.dw || gid.y >= d.dh) { return; }
-    let sx0 = f32(gid.x)      * f32(d.sw) / f32(d.dw);
-    let sx1 = f32(gid.x + 1u) * f32(d.sw) / f32(d.dw);
-    let sy0 = f32(gid.y)      * f32(d.sh) / f32(d.dh);
-    let sy1 = f32(gid.y + 1u) * f32(d.sh) / f32(d.dh);
+// The preview and export must integrate the same part of the render.
+fn area_sample(pixel: vec2<u32>, dims: Dims) -> vec4<f32> {
+    let sx0 = f32(pixel.x)      * f32(dims.sw) / f32(dims.dw);
+    let sx1 = f32(pixel.x + 1u) * f32(dims.sw) / f32(dims.dw);
+    let sy0 = f32(pixel.y)      * f32(dims.sh) / f32(dims.dh);
+    let sy1 = f32(pixel.y + 1u) * f32(dims.sh) / f32(dims.dh);
     let x0 = i32(floor(sx0)); let x1 = i32(ceil(sx1));
     let y0 = i32(floor(sy0)); let y1 = i32(ceil(sy1));
     var acc = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var y = y0; y < y1; y++) {
         let fy = clamp(min(f32(y) + 1.0, sy1) - max(f32(y), sy0), 0.0, 1.0);
-        let cy = clamp(y, 0, i32(d.sh) - 1);
+        let cy = clamp(y, 0, i32(dims.sh) - 1);
         for (var x = x0; x < x1; x++) {
             let fx = clamp(min(f32(x) + 1.0, sx1) - max(f32(x), sx0), 0.0, 1.0);
-            let cx = clamp(x, 0, i32(d.sw) - 1);
+            let cx = clamp(x, 0, i32(dims.sw) - 1);
             let w = fx * fy;
             acc += textureLoad(src, vec2<i32>(cx, cy), 0) * w;
             wsum += w;
         }
     }
-    textureStore(dst, vec2<i32>(gid.xy), acc / max(wsum, 1e-6));
+    return acc / max(wsum, 1e-6);
+}
+
+@compute @workgroup_size(8, 8)
+fn downscale_area(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= d.dw || gid.y >= d.dh) { return; }
+    textureStore(dst, gid.xy, area_sample(gid.xy, d));
+}
+
+// "dims" covers the virtual picture. The output texture holds only the
+// visible rectangle, whose origin stays on a whole screen pixel under pan.
+struct Viewport { dims: Dims, origin: vec2<u32>, size: vec2<u32> };
+@group(0) @binding(2) var<uniform> view: Viewport;
+
+@compute @workgroup_size(8, 8)
+fn preview_area(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (any(gid.xy >= view.size)) { return; }
+    let pixel = gid.xy + view.origin;
+    let render = vec2<u32>(view.dims.sw, view.dims.sh);
+    let picture = vec2<u32>(view.dims.dw, view.dims.dh);
+    // A single read is exact only for whole repeats of render texels.
+    if (all(picture % render == vec2<u32>(0u))) {
+        textureStore(dst, gid.xy, textureLoad(src, pixel / (picture / render), 0));
+    } else {
+        textureStore(dst, gid.xy, area_sample(pixel, view.dims));
+    }
 }
 
 // Metal's nearest sampler at the destination pixel's center: the source

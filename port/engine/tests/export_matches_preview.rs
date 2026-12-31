@@ -87,6 +87,76 @@ fn an_export_is_the_previews_picture() {
     }
 }
 
+fn crop(export: &Image, (x, y): (u32, u32), (w, h): (u32, u32)) -> Image {
+    assert!(x + w <= export.width && y + h <= export.height);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = ((row * export.width + x) * 4) as usize;
+        rgba.extend_from_slice(&export.rgba[start..start + (w * 4) as usize]);
+    }
+    Image::new(w, h, rgba)
+}
+
+/// At 2× fit and 245.37% zoom, picking individual rows of a 6× render
+/// produced a band every 53 rows. Also check a pan (+36, -36) at 3×
+/// and an odd-sized view magnified beyond the shader render at 7×.
+#[test]
+fn integer_zoom_matches_the_visible_export_pixels() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let mut engine = match Engine::new() {
+        Ok(engine) => engine,
+        Err(error) if !cfg!(windows) => {
+            eprintln!("zoom comparison skipped: {error:#}");
+            return;
+        }
+        Err(error) => panic!("zoom comparison requires a working Windows adapter: {error:#}"),
+    };
+    // View size, requested zoom, expected export edge, first visible pixel.
+    let cases = [
+        ((1884, 1492), 2.4537266, 1920, (18, 214)),
+        ((1024, 902), 1.5, 1152, (28, 161)),
+        ((1023, 901), 3.56, 2688, (979, 13)),
+    ];
+    for shader in ["crtglow_gauss", "crt-aperture"] {
+        let Some(s) = settings(shader, None) else {
+            assert!(!cfg!(windows), "missing shader: {shader}");
+            eprintln!("no shaders: skipped");
+            return;
+        };
+        for (size, zoom, edge, origin) in cases {
+            let plan = preview::plan((384, 384), size, true);
+            assert_eq!(plan.display_multiple, 2);
+            let (full, _) = plan.zoomed(true, zoom);
+            assert_eq!(full, (edge, edge));
+            let target = preview::PreviewTarget::Viewport { picture: full, origin, size };
+            engine.set_source(picture(384, 384));
+            let shown = engine.render_preview(&s, plan, target, None).expect("zoomed preview");
+            engine.set_source(picture(384, 384));
+            let exported = engine.render_export(&s, full, None).expect("export");
+            let expected = crop(&exported, origin, size);
+            assert!(mean_luma(&expected) > 20.0);
+            let difference = largest_difference(&shown, &expected);
+            assert!(difference <= 1, "{shader}, zoom {zoom}, {edge}px export: {difference}");
+        }
+    }
+
+    // With the CRT off the visible region can match the source dimensions.
+    // Neither video cache path should pass through the unzoomed frame.
+    let size = (321, 239);
+    let s = Settings { ntsc: None, downscale: None, digital: None, glitch: None, shader: None, frame: 0 };
+    let plan = preview::plan(size, size, true);
+    let (full, _) = plan.zoomed(true, 7.0);
+    let origin = (195, 277);
+    let target = preview::PreviewTarget::Viewport { picture: full, origin, size };
+    engine.set_source(picture(size.0, size.1));
+    let exported = engine.render_export(&s, full, None).expect("export without CRT");
+    let expected = crop(&exported, origin, size);
+    let (baked, fresh) = engine.bake_and_preview(&s, plan, target, None).expect("bake and preview");
+    let cached = engine.render_preview_baked(&s, plan, target, &baked).expect("cached preview");
+    assert!(largest_difference(&fresh, &expected) <= 1);
+    assert!(largest_difference(&cached, &expected) <= 1);
+}
+
 /// A large still with the Downscale off: the shader is given at least two
 /// rows a line, so there is a picture — in the preview and in an export
 /// smaller than the still. (The aperture shader divides by the whole number

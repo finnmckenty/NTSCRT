@@ -15,6 +15,29 @@
 //! 2. Integer scale must snap: every line gets the same whole number of
 //!    screen rows, so the picture steps between sizes and is letterboxed.
 
+pub const MAX_ZOOM: f32 = 12.0;
+
+/// Which pixels are needed from the CRT render. `Viewport` describes
+/// a crop of the final scaled picture, in physical pixels. Only this
+/// region needs GPU storage or a trip back to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewTarget {
+    Fit,
+    Full,
+    Viewport {
+        picture: (u32, u32),
+        origin: (u32, u32),
+        size: (u32, u32),
+    },
+}
+
+// Keep the fit/full switch for callers requesting an uncropped frame.
+impl From<bool> for PreviewTarget {
+    fn from(full_render: bool) -> Self {
+        if full_render { Self::Full } else { Self::Fit }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewPlan {
     /// What the chain renders.
@@ -31,6 +54,25 @@ pub struct PreviewPlan {
 }
 
 impl PreviewPlan {
+    /// The Mac's PreviewGeometry.picture. Snap the *zoomed* picture to
+    /// the shader input grid, independently of the even render multiple.
+    /// A fit smaller than one copy zooms smoothly up to native size.
+    pub fn zoomed(self, integer_scale: bool, zoom: f32) -> ((u32, u32), f32) {
+        let z = zoom.clamp(1.0, MAX_ZOOM);
+        if integer_scale && self.render_multiple > 0 {
+            let w = self.render_width / self.render_multiple;
+            let h = self.render_height / self.render_multiple;
+            let fit = self.display_width.max(self.display_height) as f64 / w.max(h) as f64;
+            let requested = fit * z as f64;
+            if requested >= 1.0 {
+                let k = (requested.round() as u32).min((fit * MAX_ZOOM as f64) as u32);
+                return ((w * k, h * k), (k as f64 / fit) as f32);
+            }
+        }
+        let scale = |n: u32| (n as f64 * z as f64).round() as u32;
+        ((scale(self.display_width), scale(self.display_height)), z)
+    }
+
     /// Both grids must preserve every actual input texel, including the
     /// shorter raster of a single field and any render-size cap.
     pub(crate) fn whole_pixel_grids(&self, width: u32, height: u32) -> bool {
@@ -134,8 +176,8 @@ pub fn plan_with(input: (u32, u32), drawable: (u32, u32), integer_scale: bool, m
             render_multiple: rk,
         };
     }
-    // Largest whole multiple that fits, preferring even ones (at odd ones the
-    // glow shaders' half-texel scanline offset jitters line spacing).
+    // Keep the existing even fit steps. The render itself stays even
+    // when zoom lands on an odd display multiple.
     let mut k = (dw / iw).min(dh / ih).max(1);
     if k > 1 && k % 2 == 1 {
         k -= 1;
@@ -179,6 +221,32 @@ pub fn pan_limit(zoom: f32, view: f32, picture: f32) -> f32 {
 mod tests {
     //! The Mac's PreviewScalingTests, ported.
     use super::*;
+
+    #[test]
+    fn zoom_snaps_to_the_picture_grid_at_odd_and_even_multiples() {
+        let p = plan((384, 384), (1884, 1492), true);
+        assert_eq!((p.display_multiple, p.render_multiple), (2, 6));
+        assert_eq!(p.zoomed(true, 2.4537266), ((1920, 1920), 2.5));
+        assert_eq!(p.zoomed(true, 3.0), ((2304, 2304), 3.0));
+        assert_eq!(p.zoomed(true, 3.56), ((2688, 2688), 3.5));
+        assert_eq!(p.zoomed(true, 13.0), ((9216, 9216), MAX_ZOOM));
+        assert_eq!(p.zoomed(true, 0.5), ((768, 768), 1.0));
+
+        let fill = plan((320, 240), (1056, 792), false);
+        assert_eq!(fill.zoomed(false, 1.487), ((1570, 1178), 1.487));
+    }
+
+    #[test]
+    fn small_windows_keep_a_continuous_fit_until_native_size() {
+        let p = plan((320, 240), (200, 150), true);
+        assert_eq!(p.display_multiple, 0);
+        assert_eq!(p.zoomed(true, 1.2), ((240, 180), 1.2));
+        assert_eq!(p.zoomed(true, 1.8), ((320, 240), 1.6));
+        let tiny = plan((320, 240), (48, 36), true);
+        let (picture, zoom) = tiny.zoomed(true, MAX_ZOOM);
+        assert_eq!(picture, (320, 240));
+        assert!(zoom <= MAX_ZOOM);
+    }
 
     const INPUTS: [(u32, u32); 3] = [(320, 320), (320, 240), (256, 224)];
     const DRAWABLES: [(u32, u32); 8] =
