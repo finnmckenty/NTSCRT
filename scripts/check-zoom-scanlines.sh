@@ -4,9 +4,8 @@
 # The integer-scale path renders at a whole-multiple floor (so the shader has
 # room to draw scanlines) and box-averages down to the display size. That
 # average can flatten scanlines almost completely (a 6x -> 2x fit leaves ~4%
-# of the modulation), so the zoomed composite must sample the FULL render,
-# not the fit texture — while keeping letterbox geometry at the display size
-# so toggling integer scale never appears to change the zoom level.
+# of the modulation). Request a fractional zoom close to 6x. The picture
+# must snap to 6x the fit and retain the detail of the full render.
 #
 # Measures the drawable's own pixels via CRT_COMPOSITE_DUMP — never
 # `screencapture`, which returns a 1x image of a 2x window and halves the
@@ -30,10 +29,23 @@ BIN=".build/release/crt-app"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"; kill $APP_PID 2>/dev/null || true' EXIT
 
-# 1200pt wide keeps the preview drawable under 6x the default 320px downscale
+# Pin the configuration used to calibrate the threshold. The app now
+# starts at 640 with the CRT off, which would measure the photo itself.
+cat > "$TMP/look.json" <<'JSON'
+{
+  "version": 4,
+  "downscale": {"enabled": true, "width": 320, "method": "nearest"},
+  "glitch": {"enabled": false},
+  "ntsc": {"enabled": false},
+  "shader": {"enabled": true, "preset": "glow_gauss"},
+  "view": {"integerScale": true, "compare": false, "animate": true}
+}
+JSON
+
+# 1200pt wide keeps the preview drawable under 6x the 320px downscale
 # on both 1x and 2x displays, so the render/display split (the code path
 # under test) is actually active — verified against the app's own scale log.
-CRT_SOURCE="$SRC" CRT_NTSC_OFF=1 CRT_COMPARE_OFF=1 CRT_ZOOM=6 \
+CRT_SOURCE="$SRC" CRT_LOOK="$TMP/look.json" CRT_ZOOM=5.96 \
   CRT_WINDOW_SIZE=1200x1100 CRT_SCALE_LOG=1 \
   CRT_COMPOSITE_DUMP="$TMP/dump.png" "$BIN" > "$TMP/app.log" 2>&1 &
 APP_PID=$!
@@ -46,23 +58,20 @@ done
 kill $APP_PID 2>/dev/null || true
 [ -f "$TMP/dump.png" ] || { echo "FAIL: no composite dump appeared"; exit 1; }
 
-if grep -m1 "\[scale\] drawable" "$TMP/app.log" | grep -vq "needs-fit\|(x"; then
-    : # log format changed; fall through, the metric still decides
-fi
-if ! grep -m1 "render" "$TMP/app.log" >/dev/null; then
-    echo "FAIL: scale log missing — CRT_SCALE_LOG path changed?"; exit 1
-fi
-RENDER=$(grep -m1 "\[scale\] drawable" "$TMP/app.log" | sed -E 's/.*render ([0-9]+x[0-9]+).*/\1/')
-DISPLAY_SZ=$(grep -m1 "\[scale\] drawable" "$TMP/app.log" | sed -E 's/.*display ([0-9]+x[0-9]+).*/\1/')
-if [ "$RENDER" = "$DISPLAY_SZ" ]; then
-    echo "SKIP: render==display ($RENDER) at this window/display combo; shrink CRT_WINDOW_SIZE"
-    exit 1
-fi
-
 sips -s format bmp "$TMP/dump.png" --out "$TMP/dump.bmp" >/dev/null
 
-python3 - "$TMP/dump.bmp" <<'EOF'
-import struct, sys
+python3 - "$TMP/dump.bmp" "$TMP/app.log" <<'EOF'
+import re, struct, sys
+lines = [line.strip() for line in open(sys.argv[2]) if '[scale] drawable' in line]
+match = re.search(r'render (\d+)x(\d+) .*display (\d+)x(\d+) \(x(\d+)\).*picture (\d+)x(\d+)', lines[-1]) if lines else None
+if not match:
+    sys.exit("FAIL: missing render, fit or zoomed picture in the scale log")
+print(lines[-1])
+rw, rh, fw, fh, multiple, pw, ph = map(int, match.groups())
+if (rw, rh) == (fw, fh) or not multiple or fw != 320 * multiple:
+    sys.exit("FAIL: expected a 320-wide integer fit smaller than the render")
+if (pw, ph) != (6 * fw, 6 * fh):
+    sys.exit("FAIL: integer zoom did not snap to six times the fit")
 d = open(sys.argv[1], 'rb').read()
 off = struct.unpack('<I', d[10:14])[0]
 w, h = struct.unpack('<ii', d[18:26])
@@ -78,8 +87,7 @@ for x in range(w//2-80, w//2+80, 4):
         total += abs(lum(x, y) - lum(x, y+1)); n += 1
 m = total/n
 print(f"row modulation: {m:.2f} (threshold 4.5)")
-sys.exit(0 if m > 4.5 else 1)
+if m <= 4.5:
+    sys.exit("FAIL: zoomed preview has no scanline modulation")
+print("PASS: integer zoom snapped and retained scanlines")
 EOF
-STATUS=$?
-[ $STATUS -eq 0 ] && echo "PASS: scanlines present under zoom" || echo "FAIL: zoomed preview has no scanline modulation"
-exit $STATUS

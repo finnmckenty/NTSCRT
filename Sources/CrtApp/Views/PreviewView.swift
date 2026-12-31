@@ -70,15 +70,7 @@ struct PreviewView: NSViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
 
-        /// Safety cap on the offscreen render target's long edge (the target
-        /// normally matches the drawable size).
-        private static let maxTargetLongEdge = 4096
-        /// Fewest output rows per source line the chain may render at with
-        /// integer scale on. 6 is where the glow shaders stop clipping (see
-        /// renderTargetSize); anything the window can't show 1:1 is
-        /// area-downsampled for display instead.
-        private static let minScanlineMultiple = 6
-        /// CRT_SCALE_LOG=1: report drawable/target sizes and letterbox parity.
+        /// CRT_SCALE_LOG=1 reports the fit, effective zoom and pixel alignment.
         private static let scaleLog = ProcessInfo.processInfo.environment["CRT_SCALE_LOG"] == "1"
         private static var lastScaleLogKey = ""
 
@@ -215,7 +207,8 @@ struct PreviewView: NSViewRepresentable {
             // Sized as the picture, so one field (lines twice as tall as
             // wide) shows at its true shape.
             let inputH = state.downscaleSpec?.pictureHeight ?? source.height
-            let (tw, th) = renderTargetSize(inputW: inputW, inputH: inputH)
+            let plan = scalingPlan(inputW: inputW, inputH: inputH, drawable: drawable.texture)
+            let (tw, th) = (plan.renderWidth, plan.renderHeight)
             if tw != lastTargetWidth || th != lastTargetHeight {
                 primaryTarget = makeTarget(width: tw, height: th)
                 secondaryTarget = makeTarget(width: tw, height: th)
@@ -330,10 +323,8 @@ struct PreviewView: NSViewRepresentable {
             // Final composite into the drawable (compare line + zoom + pan).
             let geometry = composite(primaryIn: primary,
                                      secondaryIn: state.compareEnabled ? (secondaryTarget ?? primary) : primary,
-                                     into: drawable.texture, cb: cb)
-            if let geometry {
-                captureViewport(from: drawable.texture, geometry: geometry, cb: cb)
-            }
+                                     into: drawable.texture, plan: plan, cb: cb)
+            captureViewport(from: drawable.texture, geometry: geometry, cb: cb)
 
             cb.present(drawable)
             // An incomplete render (lastRenderedChainTick nil) must try again.
@@ -396,42 +387,28 @@ struct PreviewView: NSViewRepresentable {
 
         // MARK: - target sizing
 
-        /// Sizing decided by PreviewScaler (pure, unit-tested in
-        /// PreviewScalingTests) — kept here so composite() can letterbox the
-        /// displayed size rather than stretching the render to fill.
-        private var scaling: PreviewScaling?
-
         /// Room kept between the picture and the view's edges at zoom 1, in
         /// points. The view spans the whole preview area so a zoomed-in
         /// picture can fill it.
         private static let pictureMargin: CGFloat = 8
 
-        private func renderTargetSize(inputW: Int, inputH: Int) -> (Int, Int) {
-            let size = view?.drawableSize ?? .zero
+        private func scalingPlan(inputW: Int, inputH: Int, drawable: MTLTexture) -> PreviewScaling {
+            // During a resize or a move between screens the view may already
+            // report the next drawable's size. Plan for the one we acquired.
+            let size = CGSize(width: drawable.width, height: drawable.height)
             let pixelsPerPoint = view.map { $0.bounds.width > 0 ? size.width / $0.bounds.width : 1 } ?? 1
             let plan = PreviewScaler.plan(
                 inputWidth: inputW, inputHeight: inputH,
-                drawableWidth: Int(size.width), drawableHeight: Int(size.height),
+                drawableWidth: drawable.width, drawableHeight: drawable.height,
                 integerScale: state.integerScale,
-                margin: Int((Self.pictureMargin * pixelsPerPoint).rounded()),
-                maxLongEdge: Self.maxTargetLongEdge)
-            scaling = plan
-            // The picture's size on screen in points (and the view's), for
-            // dragging the crop and panning.
-            if let v = view, v.bounds.width > 0, size.width > 0 {
-                let k = size.width / v.bounds.width
-                state.previewDisplaySize = CGSize(width: CGFloat(plan.displayWidth) / k,
-                                                  height: CGFloat(plan.displayHeight) / k)
+                margin: Int((Self.pictureMargin * pixelsPerPoint).rounded()))
+            if let v = view, v.bounds.width > 0, v.bounds.height > 0 {
+                state.previewDisplaySize = CGSize(width: CGFloat(plan.displayWidth) * v.bounds.width / size.width,
+                                                  height: CGFloat(plan.displayHeight) * v.bounds.height / size.height)
                 state.previewViewSize = v.bounds.size
             }
-            if Self.scaleLog {
-                let key = "\(Int(size.width))x\(Int(size.height))/\(plan.renderWidth)/\(plan.displayWidth)"
-                if key != Self.lastScaleLogKey {
-                    Self.lastScaleLogKey = key
-                    fputs("[scale] drawable \(Int(size.width))x\(Int(size.height)) render \(plan.renderWidth)x\(plan.renderHeight) (x\(plan.renderMultiple)) display \(plan.displayWidth)x\(plan.displayHeight) (x\(plan.displayMultiple))\n", stderr)
-                }
-            }
-            return (plan.renderWidth, plan.renderHeight)
+            if state.previewScaling != plan { state.previewScaling = plan }
+            return plan
         }
 
         /// Fit + letterbox + compare/zoom/pan live in CrtCore so the offscreen
@@ -491,14 +468,10 @@ struct PreviewView: NSViewRepresentable {
 
         // MARK: - composite (fit + letterbox + compare + zoom/pan)
 
-        @discardableResult
         private func composite(primaryIn: MTLTexture,
                                secondaryIn: MTLTexture,
-                               into dst: MTLTexture,
-                               cb: MTLCommandBuffer) -> PreviewGeometry? {
-            // The plan comes from renderTargetSize() on the chain render;
-            // composite-only draws (zoom, pan, compare) reuse it.
-            guard let plan = scaling else { return nil }
+                               into dst: MTLTexture, plan: PreviewScaling,
+                               cb: MTLCommandBuffer) -> PreviewGeometry {
             let geometry = PreviewGeometry.make(
                 plan: plan, drawableWidth: dst.width, drawableHeight: dst.height,
                 integerScale: state.integerScale,
@@ -520,12 +493,14 @@ struct PreviewView: NSViewRepresentable {
                                                 compareLineX: lineX),
                                  background: backgroundColor, commandBuffer: cb)
             if Self.scaleLog {
-                let sampled = compositor.lastSampledSize
-                let dx = dst.width - geometry.targetWidth, dy = dst.height - geometry.targetHeight
-                let key = "\(dst.width)x\(dst.height)/\(primaryIn.width)/\(geometry.targetWidth)/\(sampled.width)"
+                let key = "drawable \(dst.width)x\(dst.height)"
+                    + " render \(plan.renderWidth)x\(plan.renderHeight) (x\(plan.renderMultiple))"
+                    + " display \(plan.displayWidth)x\(plan.displayHeight) (x\(plan.displayMultiple))"
+                    + " zoom \(geometry.zoom) picture \(geometry.targetWidth)x\(geometry.targetHeight)"
+                    + " origin \(geometry.offsetX),\(geometry.offsetY)"
                 if key != Self.lastScaleLogKey {
                     Self.lastScaleLogKey = key
-                    fputs("[scale] drawable \(dst.width)x\(dst.height) chain-render \(primaryIn.width)x\(primaryIn.height) displayed \(geometry.targetWidth)x\(geometry.targetHeight) sampled \(sampled.width)x\(sampled.height) delta \(dx),\(dy) \(dx % 2 == 0 && dy % 2 == 0 ? "even" : "ODD")\n", stderr)
+                    fputs("[scale] \(key)\n", stderr)
                 }
             }
             return geometry
@@ -544,7 +519,7 @@ struct PreviewView: NSViewRepresentable {
                 state.viewportPixelSize = size
             }
             if let v = view, v.bounds.width > 0 {
-                state.viewportScale = v.drawableSize.width / v.bounds.width
+                state.viewportScale = CGFloat(drawable.width) / v.bounds.width
             }
             guard let request = state.viewportCaptureRequest else { return }
             state.viewportCaptureRequest = nil
@@ -856,7 +831,8 @@ final class PreviewMTKView: MTKView {
             dragCrop(to: p)
             return
         }
-        if spaceDown && state.zoom > 1.0, let pic = pictureRect {
+        if spaceDown && state.previewZoom > 1.0, let pic = pictureRect {
+            let zoom = state.previewZoom
             state.spacePanned = true     // a pan, not a play/pause tap
             // Pan in image-uv space, so the picture follows the pointer: a
             // point of motion is 1 / (picture size · zoom) of the picture.
@@ -865,13 +841,13 @@ final class PreviewMTKView: MTKView {
             let dx = Float(p.x - dragStartMouse.x) / Float(pic.width)
             let dy = Float(p.y - dragStartMouse.y) / Float(pic.height)
             // Clamp so no letterbox shows while there's picture to show.
-            let limitX = PreviewGeometry.panLimit(zoom: state.zoom, viewExtent: Double(bounds.width),
+            let limitX = PreviewGeometry.panLimit(zoom: zoom, viewExtent: Double(bounds.width),
                                                   pictureExtent: Double(pic.width))
-            let limitY = PreviewGeometry.panLimit(zoom: state.zoom, viewExtent: Double(bounds.height),
+            let limitY = PreviewGeometry.panLimit(zoom: zoom, viewExtent: Double(bounds.height),
                                                   pictureExtent: Double(pic.height))
-            state.panX = max(-limitX, min(limitX, dragStartPanX + dx / state.zoom))
+            state.panX = max(-limitX, min(limitX, dragStartPanX + dx / zoom))
             // y in NSView is bottom-up; the shader's y is top-down, so flip.
-            state.panY = max(-limitY, min(limitY, dragStartPanY - dy / state.zoom))
+            state.panY = max(-limitY, min(limitY, dragStartPanY - dy / zoom))
         }
     }
 
@@ -893,6 +869,6 @@ final class PreviewMTKView: MTKView {
             super.scrollWheel(with: event); return
         }
         let dy = Float(event.scrollingDeltaY)
-        state.zoom = max(1.0, min(12.0, state.zoom * (1 + dy * 0.005)))
+        state.zoom = max(1.0, min(PreviewGeometry.maximumZoom, state.zoom * (1 + dy * 0.005)))
     }
 }

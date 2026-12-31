@@ -122,6 +122,33 @@ public final class Downscaler {
 
     // MARK: - MSL source
 
+    /// Shared with the preview fragment shader. Its destination can be
+    /// a cropped portion of a much larger, virtual zoomed picture.
+    static let areaSampleSource = """
+    inline float4 areaSample(texture2d<float> src, uint2 gid, uint2 srcSize, uint2 dstSize) {
+        float sx0 = float(gid.x)     * float(srcSize.x) / float(dstSize.x);
+        float sx1 = float(gid.x + 1) * float(srcSize.x) / float(dstSize.x);
+        float sy0 = float(gid.y)     * float(srcSize.y) / float(dstSize.y);
+        float sy1 = float(gid.y + 1) * float(srcSize.y) / float(dstSize.y);
+        int x0 = int(floor(sx0)), x1 = int(ceil(sx1));
+        int y0 = int(floor(sy0)), y1 = int(ceil(sy1));
+        float4 acc = float4(0.0);
+        float wsum = 0.0;
+        for (int y = y0; y < y1; y++) {
+            float fy = clamp(min(float(y) + 1.0, sy1) - max(float(y), sy0), 0.0, 1.0);
+            int cy = clamp(y, 0, int(srcSize.y) - 1);
+            for (int x = x0; x < x1; x++) {
+                float fx = clamp(min(float(x) + 1.0, sx1) - max(float(x), sx0), 0.0, 1.0);
+                int cx = clamp(x, 0, int(srcSize.x) - 1);
+                float w = fx * fy;
+                acc += src.read(uint2(cx, cy)) * w;
+                wsum += w;
+            }
+        }
+        return acc / max(wsum, 1e-6);
+    }
+    """
+
     private static let metalSource: String = """
     #include <metal_stdlib>
     using namespace metal;
@@ -238,6 +265,8 @@ public final class Downscaler {
     // Averages all source pixels covered by each destination pixel. The right
     // choice when the downscale ratio is large; produces smooth, anti-aliased
     // results without ringing.
+    \(areaSampleSource)
+
     kernel void downscale_area(
         texture2d<float, access::sample> src [[texture(0)]],
         texture2d<float, access::write>  dst [[texture(1)]],
@@ -245,26 +274,7 @@ public final class Downscaler {
         uint2 gid [[thread_position_in_grid]])
     {
         if (gid.x >= d.dw || gid.y >= d.dh) return;
-        float sx0 = float(gid.x)     * float(d.sw) / float(d.dw);
-        float sx1 = float(gid.x + 1) * float(d.sw) / float(d.dw);
-        float sy0 = float(gid.y)     * float(d.sh) / float(d.dh);
-        float sy1 = float(gid.y + 1) * float(d.sh) / float(d.dh);
-        int x0 = int(floor(sx0)), x1 = int(ceil(sx1));
-        int y0 = int(floor(sy0)), y1 = int(ceil(sy1));
-        float4 acc = float4(0.0);
-        float wsum = 0.0;
-        for (int y = y0; y < y1; y++) {
-            float fy = clamp(min(float(y) + 1.0, sy1) - max(float(y), sy0), 0.0, 1.0);
-            int cy = clamp(y, 0, int(d.sh) - 1);
-            for (int x = x0; x < x1; x++) {
-                float fx = clamp(min(float(x) + 1.0, sx1) - max(float(x), sx0), 0.0, 1.0);
-                int cx = clamp(x, 0, int(d.sw) - 1);
-                float w = fx * fy;
-                acc += src.read(uint2(cx, cy)) * w;
-                wsum += w;
-            }
-        }
-        dst.write(acc / max(wsum, 1e-6), gid);
+        dst.write(areaSample(src, gid, uint2(d.sw, d.sh), uint2(d.dw, d.dh)), gid);
     }
     """
 }

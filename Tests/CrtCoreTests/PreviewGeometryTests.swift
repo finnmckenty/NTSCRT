@@ -19,10 +19,10 @@ final class PreviewGeometryTests: XCTestCase {
         return (plan, g)
     }
 
-    /// Horizontal uv span across the displayed rect (its first to last pixel).
-    private func span(_ g: PreviewGeometry) -> Float {
-        let left = g.uv(px: g.offsetX, py: g.drawableHeight / 2)!.x
-        let right = g.uv(px: g.offsetX + g.targetWidth - 1, py: g.drawableHeight / 2)!.x
+    /// Horizontal uv span of the fit frame at the current zoom.
+    private func span(_ g: PreviewGeometry, within fit: PreviewGeometry) -> Float {
+        let left = g.uv(px: fit.offsetX, py: g.drawableHeight / 2)!.x
+        let right = g.uv(px: fit.offsetX + fit.targetWidth - 1, py: g.drawableHeight / 2)!.x
         return right - left
     }
 
@@ -54,37 +54,61 @@ final class PreviewGeometryTests: XCTestCase {
         }
     }
 
-    /// The zoom regressions: crossing into "sample the full render" must not
-    /// move the framing, and zoom must scale the base framing of *each*
-    /// mode by exactly 1/zoom — so toggling integer scale while zoomed
-    /// changes nothing but the mode's own base size.
-    func testZoomIsContinuousAndModeIndependent() {
+    /// Zoom always uses each mode's own fit frame. Fill keeps the
+    /// requested zoom, integer mode steps by one input pixel per axis.
+    func testZoomUsesTheFitFrameAndSnapsOnlyInIntegerMode() {
         for (dw, dh) in drawables {
             for integer in [true, false] {
-                let (_, base) = geometry(dw, dh, integer: integer, zoom: 1)
-                let (_, justOver) = geometry(dw, dh, integer: integer, zoom: 1.002)
-                XCTAssertFalse(base.samplesFullRender)
-                XCTAssertTrue(justOver.samplesFullRender)
-                let c0 = base.uv(px: dw / 2, py: dh / 2)!
-                let c1 = justOver.uv(px: dw / 2, py: dh / 2)!
-                XCTAssertEqual(c0.x, c1.x, accuracy: 2e-3)
-                XCTAssertEqual(c0.y, c1.y, accuracy: 2e-3)
-                for z: Float in [1.002, 2, 6, 9.72, 16] {
+                let (plan, base) = geometry(dw, dh, integer: integer)
+                for z: Float in [1.002, 1.25, 1.5, 2, 2.4537266, 6, 9.72, 12] {
                     let (_, g) = geometry(dw, dh, integer: integer, zoom: z)
-                    XCTAssertEqual(span(g) * z, span(base), accuracy: 1e-3,
+                    let center = g.uv(px: dw / 2, py: dh / 2)!
+                    XCTAssertEqual(center.x, 0.5, accuracy: 0.002)
+                    XCTAssertEqual(center.y, 0.5, accuracy: 0.002)
+                    if integer {
+                        let k = Int((z * Float(plan.displayMultiple)).rounded())
+                        XCTAssertEqual(g.targetWidth, input.w * k)
+                        XCTAssertEqual(g.targetHeight, input.h * k)
+                        XCTAssertEqual(g.zoom, Float(k) / Float(plan.displayMultiple))
+                    } else {
+                        XCTAssertEqual(g.zoom, z)
+                        XCTAssertEqual(Float(g.targetWidth), Float(plan.displayWidth) * z, accuracy: 0.51)
+                        XCTAssertEqual(Float(g.targetHeight), Float(plan.displayHeight) * z, accuracy: 0.51)
+                    }
+                    XCTAssertEqual(span(g, within: base) * g.zoom, span(base, within: base), accuracy: 1e-3,
                                    "integer=\(integer) zoom \(z) at \(dw)x\(dh)")
                 }
             }
         }
     }
 
-    func testSamplingModeFollowsZoomAndIntegerScale() {
-        let (_, fitInt) = geometry(1056, 1056, integer: true)
-        let (_, fitFill) = geometry(1056, 1056, integer: false)
-        let (_, zoomed) = geometry(1056, 1056, integer: false, zoom: 6)
-        XCTAssertTrue(fitInt.nearest, "integer scale is exact multiples: nearest")
-        XCTAssertFalse(fitFill.nearest, "filling is a fractional resample: linear")
-        XCTAssertTrue(zoomed.nearest && zoomed.samplesFullRender, "pixel inspection")
+    func testSmallWindowRecoversIntegerGridOnceOneCopyFitsUnderZoom() {
+        let (plan, fit) = geometry(200, 150, integer: true)
+        XCTAssertEqual(plan.displayMultiple, 0)
+        XCTAssertEqual(fit.targetWidth, 200)
+        let (_, small) = geometry(200, 150, integer: true, zoom: 1.2)
+        XCTAssertEqual(small.targetWidth, 240)
+        let (_, native) = geometry(200, 150, integer: true, zoom: 1.8)
+        XCTAssertEqual(native.targetWidth, 320)
+        XCTAssertEqual(native.targetHeight, 240)
+        XCTAssertEqual(native.zoom, 1.6)
+        let (_, limit) = geometry(48, 36, integer: true, zoom: PreviewGeometry.maximumZoom)
+        XCTAssertEqual(limit.targetWidth, 320)
+        XCTAssertLessThanOrEqual(limit.zoom, PreviewGeometry.maximumZoom)
+    }
+
+    func testZoomedOddDrawableKeepsTheGridOnWholePixelsWhenPanning() {
+        let (_, g) = geometry(1057, 779, integer: true, zoom: 2.4537266, pan: (0.0234, -0.0004))
+        XCTAssertEqual(g.targetWidth, 1600)
+        XCTAssertEqual(g.targetHeight, 1200)
+        for y in 0..<779 {
+            XCTAssertEqual(g.texelRow(py: y, textureHeight: 1200), y - g.offsetY)
+        }
+        for direction: Float in [-1, 1] {
+            let (_, edge) = geometry(1057, 779, integer: true, zoom: 2.45, pan: (direction, direction))
+            XCTAssertEqual(edge.offsetX, direction < 0 ? 1057 - 1600 : 0)
+            XCTAssertEqual(edge.offsetY, direction < 0 ? 779 - 1200 : 0)
+        }
     }
 
     func testPanShiftsTheSampledRegion() {
@@ -152,7 +176,8 @@ final class PreviewGeometryTests: XCTestCase {
             // Halfway: wider than its frame, centered, not yet the view.
             let z = Float(dw) / Float(plan.displayWidth) / 2 + 0.5
             let mid = shown(z)!
-            XCTAssertEqual(Float(mid.width), Float(plan.displayWidth) * z, accuracy: 2, label)
+            let expected = integer ? 240 * (Float(plan.displayMultiple) * z).rounded() : Float(fit.width) * z
+            XCTAssertEqual(Float(mid.width), expected, accuracy: 0.5, label)
             XCTAssertEqual(mid.x + mid.width / 2, dw / 2, accuracy: 1, label)
             // Zoomed far enough: every pixel of the view shows picture.
             let full = shown(Float(dw) / Float(plan.displayWidth) + 0.01)!

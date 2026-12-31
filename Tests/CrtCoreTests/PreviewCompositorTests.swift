@@ -87,7 +87,6 @@ final class PreviewCompositorTests: XCTestCase {
     func testFitAtOddLetterboxAlternatesEveryRow() {
         let render = scanlineRender(multiple: 6, bright: 3)
         let (g, column) = composite(render: render, drawable: (1057, 1057), integer: true, zoom: 1)
-        XCTAssertFalse(g.samplesFullRender)
         XCTAssertEqual(g.targetHeight, 480, "1057 px shows a 320x240 input at 2x")
         var violations = 0
         for py in g.offsetY ..< g.offsetY + g.targetHeight - 1 {
@@ -106,7 +105,7 @@ final class PreviewCompositorTests: XCTestCase {
     func testZoomedCompositeShowsTheRenderScanlines() {
         let render = scanlineRender(multiple: 6, bright: 3)
         let (g, column) = composite(render: render, drawable: (1056, 1056), integer: true, zoom: 6)
-        XCTAssertTrue(g.samplesFullRender)
+        XCTAssertEqual(g.targetHeight, 240 * 12)
         let mid = column[(1056 / 2 - 60) ..< (1056 / 2 + 60)]
         XCTAssertGreaterThan(mid.max()! - mid.min()!, 0.95, "full contrast scanlines")
         // Run lengths of equal luminance: bright 3 texels, dark 3 texels,
@@ -119,6 +118,45 @@ final class PreviewCompositorTests: XCTestCase {
         let interior = runs.dropFirst()
         XCTAssertFalse(interior.isEmpty)
         for r in interior { XCTAssertTrue((5...7).contains(r), "run \(r) px, expected 6") }
+    }
+
+    /// A full scanline of six render rows has exactly half its energy
+    /// in the bright half. At 5× or 7× the middle pixel must be half
+    /// bright in *every* scanline. Single-sample zoom skips or repeats
+    /// the beam, even when the fit already landed on a whole multiple.
+    func testIntegerZoomIntegratesEachBeamOnBothSidesOfNativeRenderSize() {
+        let render = scanlineRender(multiple: 6, bright: 3)
+        for (z, k): (Float, Int) in [(2.4537266, 5), (3.56, 7)] {
+            let (g, column) = composite(render: render, drawable: (1057, 779), integer: true, zoom: z)
+            XCTAssertEqual(g.targetHeight, input.h * k)
+            var worst: Float = 0
+            for (y, value) in column.enumerated() {
+                let row = (y - g.offsetY) % k
+                let expected: Float = row < k / 2 ? 1 : (row == k / 2 ? 0.5 : 0)
+                worst = max(worst, abs(value - expected))
+            }
+            XCTAssertLessThan(worst, 0.005, "\(k)× beam drift")
+        }
+    }
+
+    /// In Fill the image still moves through fractional scale factors.
+    /// Check the area covered by each pixel across a repeating beam.
+    func testFractionalZoomFiltersTheFullRender() {
+        let render = scanlineRender(multiple: 6, bright: 3)
+        let (g, column) = composite(render: render, drawable: (1056, 792), integer: false, zoom: 1.487)
+        XCTAssertEqual(g.targetHeight, 1178)
+        var worst: Double = 0
+        for (y, value) in column.enumerated() {
+            let footprint = Double(input.h) / Double(g.targetHeight)
+            let start = Double(y - g.offsetY) * footprint
+            let end = start + footprint
+            func brightThrough(_ t: Double) -> Double {
+                floor(t) * 0.5 + min(t - floor(t), 0.5)
+            }
+            let expected = (brightThrough(end) - brightThrough(start)) / footprint
+            worst = max(worst, abs(Double(value) - expected))
+        }
+        XCTAssertLessThan(worst, 0.005)
     }
 
     /// Fill mode (integer scale off) is still rendered at the scanline floor
