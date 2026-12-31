@@ -562,7 +562,7 @@ public struct HowlaroundFeedback {
     let bypass: ShaderBypass
     let texture: MTLTexture
 
-    func render(into cb: MTLCommandBuffer, pipeline: Pipeline, input: MTLTexture,
+    public func render(into cb: MTLCommandBuffer, pipeline: Pipeline, input: MTLTexture,
                 downscale: DownscaleSpec?, frameCount: Int) throws {
         if let chain {
             try pipeline.encode(into: cb, chain: chain, inputTexture: input, outputTexture: texture,

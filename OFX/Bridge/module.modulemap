@@ -1,0 +1,4 @@
+module OFXBridge {
+    header "Bridge.h"
+    export *
+}

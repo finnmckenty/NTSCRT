@@ -287,9 +287,12 @@ public final class ReceiverSimulator {
         reset()
     }
 
-    /// Back to a freshly started set, `warmup` seconds before time zero.
-    public func reset() {
-        r = 0
+    /// Back to a freshly started set. Field zero is `warmup` seconds
+    /// before time zero. A random-access host can start the same warm-up
+    /// further along the tape, preserving the signal clock and positions of
+    /// defects without having to play the entire tape to get there.
+    public func reset(atField field: Int64 = 0) {
+        r = field * Int64(L)
         theta = 0
         integ = 0
         vPhase = 0
@@ -298,7 +301,7 @@ public final class ReceiverSimulator {
         gateErr = 0
         triggers.removeAll()
         for i in thetaLog.indices { thetaLog[i] = 0; gateLog[i] = 0 }
-        deck.reset(atField: 0)
+        deck.reset(atField: field)
         transport.reset()
         foldCache = []
         recordingStart = nil

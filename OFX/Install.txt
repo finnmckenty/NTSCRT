@@ -1,0 +1,19 @@
+NTSCRT OpenFX for DaVinci Resolve
+macOS 14 or later, Apple Silicon and Intel
+
+1. Quit Resolve and any other OpenFX hosts.
+2. In Finder, press Shift-Command-G and enter /Library/OFX/Plugins/
+   If the folder is missing, open /Library/ and create an OFX folder
+   with a Plugins folder inside it.
+3. Copy the entire NTSCRT.ofx.bundle from this disk into Plugins.
+   Approve the copy if macOS asks. Keep only one copy in the plug-in folder.
+4. Eject the disk, open Resolve and search Effects for NTSCRT.
+
+All seven effects work independently. Try VCR on a clip, pick a tape
+condition, then use Mix to blend the original picture back in.
+The NTSCRT app is optional. Install ntsc-rs separately for NTSC.
+
+To uninstall, quit Resolve and remove only NTSCRT.ofx.bundle from Plugins.
+
+Guide and beta limitations
+https://github.com/finnmckenty/NTSCRT/tree/main/OFX

@@ -7,6 +7,7 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
+        .library(name: "NTSCRTOFX", type: .static, targets: ["NTSCRTOFX"]),
         .executable(name: "crt-smoke",       targets: ["CrtSmoke"]),
         .executable(name: "crt-sweep",       targets: ["CrtSweep"]),
         .executable(name: "crt-video-smoke", targets: ["CrtVideoSmoke"]),
@@ -14,6 +15,9 @@ let package = Package(
         .executable(name: "crt-vcr-probe",   targets: ["CrtVcrProbe"]),
     ],
     targets: [
+        // The host ABI and SDK headers are only linked by build-ofx.sh.
+        .systemLibrary(name: "OFXBridge", path: "OFX/Bridge"),
+        .target(name: "NTSCRTOFX", dependencies: ["CrtCore", "CrtAppBridge", "CrtCodec", "OFXBridge"]),
         .target(
             name: "CrtAppBridge",
             path: "Sources/CrtAppBridge",

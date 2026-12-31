@@ -31,6 +31,10 @@ Grab the DMG from [**Releases**](../../releases/latest), open it, and drag **NTS
 
 > **Intel note:** I build and test NTSCRT on Apple Silicon and haven't personally tested the Intel build. Intel support exists thanks to a contributed fix ([#1](../../pull/1)) verified by its author on an Intel iMac Pro — if something misbehaves on your Intel Mac, please open an issue.
 
+## DaVinci Resolve (Mac beta)
+
+[Download NTSCRT OpenFX for Mac](https://github.com/finnmckenty/NTSCRT/releases/tag/openfx-v1.0.0-beta.1) to use Crop, Digital Video, Downscale, VCR, TV Glitch, CRT and Screen Loop as separate effects. Use the existing ntsc-rs plug-in for the NTSC stage. See the [installation guide and beta limitations](OFX/README.md).
+
 ## Using the app
 
 Open an image or video (⌘O, or drop it on the Source panel), shape the look in the sidebar, and export (⌘E).

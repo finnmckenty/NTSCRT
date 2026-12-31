@@ -164,6 +164,34 @@ final class DigitalVideoTests: XCTestCase {
         XCTAssertTrue(out[2] == out[3])
     }
 
+    func testBoundedHistoryKeepsTheCaptureClock() {
+        // An OFX host can supply just a handful of frames late in a
+        // clip. Even with every key lost, stay inside that range.
+        let n = 1_000_001
+        let s = settings("datamosh", ["frame_rate": 15, "fields": 2, "exposure_lag": 1])
+        let renderer = DigitalVideoRenderer(earliestFrame: n - 8)
+        var px = frame(n)
+        var reads = [Int]()
+        px.withUnsafeMutableBytes {
+            renderer.process(frame: n, pixels: $0.baseAddress!, width: size.width, height: size.height,
+                             rowBytes: size.width * 4, captureSize: capture, sourceFPS: 30,
+                             settings: s, earlier: { [self] index, visit in
+                reads.append(index)
+                return visitor()(index, visit)
+            })
+        }
+        XCTAssertEqual(renderer.lastRunLength, 4) // captures at n-7, n-5, n-3 and n-1
+        XCTAssertEqual(reads.min(), n - 8)
+        XCTAssertTrue(reads.allSatisfy { $0 < n })
+        XCTAssertTrue(px == render(DigitalVideoRenderer(earliestFrame: n - 8), n - 1, s))
+
+        // The normal intra-only path with no lost data needs no history.
+        let single = DigitalVideoRenderer(earliestFrame: 26)
+        let webcam = settings("webcam")
+        XCTAssertTrue(render(single, 26, webcam) == render(DigitalVideoRenderer(), 26, webcam))
+        XCTAssertEqual(single.lastRunLength, 1)
+    }
+
     // MARK: - the same frame however it's reached
 
     func checkJumpsMatchPlaying(_ s: DigitalSettings, frames: Int = 40, cut: Int? = nil,

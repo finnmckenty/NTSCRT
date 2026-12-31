@@ -34,6 +34,29 @@ final class ReceiverSimulatorTests: XCTestCase {
 
     // MARK: - healthy
 
+    func testWarmupAtAnAbsoluteTapePosition() {
+        let sim = ReceiverSimulator(raster: raster)
+        let field: Int64 = 216_000 // about an hour into a timeline
+        let t = Double(field) / NTSCTiming.fieldRate
+        let tape = settings(["vcr": 1, "tape_creases": 0.3, "dirt_buildup": 0.6])
+        sim.reset(atField: field)
+        XCTAssertEqual(sim.time, t - ReceiverSimulator.warmup, accuracy: 1e-9)
+        sim.advance(to: t, settings: tape)
+        let first = sim.plan()
+        XCTAssertEqual(first.signalField, field + Int64(ReceiverSimulator.warmup * NTSCTiming.fieldRate) - 1)
+
+        // Seeking back must have the same result, even after changing the
+        // tape and losing lock. Include both fields of an interlaced frame.
+        let other = sim.plan(back: 1)
+        sim.advance(to: t + 0.1, settings: settings(["signal_strength": 0]))
+        sim.reset(atField: field)
+        sim.advance(to: t, settings: tape)
+        XCTAssertEqual(first.rows, sim.plan().rows)
+        XCTAssertEqual(other.rows, sim.plan(back: 1).rows)
+        sim.reset()
+        XCTAssertEqual(sim.time, -ReceiverSimulator.warmup)
+    }
+
     func testHealthySetShowsThePictureExactly() {
         let sim = ReceiverSimulator(raster: raster)
         for t in [0.0, 0.5, 1.0, 2.37, 7.9] {
