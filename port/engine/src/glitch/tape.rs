@@ -169,11 +169,10 @@ impl TapeSystem {
     pub fn luma_mhz(self) -> f64 {
         [2.7, 4.5, 2.8, 4.6][self as usize]
     }
-    /// What the deck lets through to its FM modulator, MHz (a fourth-order
-    /// low-pass a tenth above the band it plays back). None for VHS, whose
-    /// model has no such filter and keeps the picture it has always given.
-    pub fn record_mhz(self) -> Option<f64> {
-        if self == TapeSystem::Vhs { None } else { Some(1.1 * self.luma_mhz()) }
+    /// MHz ahead of the FM modulator. VHS uses a symmetric input filter,
+    /// other formats use two cascaded biquads.
+    pub fn record_mhz(self) -> f64 {
+        if self == TapeSystem::Vhs { 2.9 } else { 1.1 * self.luma_mhz() }
     }
     /// How fine the format's tape and heads are, against VHS's: its shortest
     /// recorded wavelength over VHS's 1.32 µm. Everything that holds a head
@@ -292,6 +291,13 @@ impl TapeFormat {
     /// track's carrier being 1.
     pub fn head_noise(&self) -> f32 {
         self.system.noise() * self.noise_scale() as f32
+    }
+    /// The Mac's optional test of modulation noise from coating grain.
+    /// Narrower tracks average out less of the variation in head output.
+    pub fn modulation_noise(&self) -> f64 {
+        static SP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        let sp = SP.get_or_init(|| std::env::var("CRT_VCR_MODNOISE").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0));
+        sp * (self.system.reference_width_um() / 1000.0 / self.track_width()).sqrt()
     }
 
     /// What a head `delta` track pitches off its own track's center reads

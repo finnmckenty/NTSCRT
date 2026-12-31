@@ -46,13 +46,19 @@ fn field_plans_match_the_mac() {
         assert_eq!(rows.len(), plan.rows.len(), "{name}");
         for (y, (m, r)) in rows.iter().zip(&plan.rows).enumerate() {
             let ours = [r.u0 as f64, r.field_line as f64, r.len_prev as f64, r.len_cur as f64, r.len_next as f64, r.noise_ire as f64,
-                        r.hum_ire as f64, r.burst_scale as f64, r.gate_shift as f64];
+                        r.hum_ire as f64, r.burst_scale as f64, r.gate_shift as f64, r.porch_noise_ire as f64];
+            assert_eq!(m.as_array().unwrap().len(), ours.len(), "{name}: row {y} fields");
             for (i, (a, b)) in m.as_array().unwrap().iter().zip(ours).enumerate() {
-                assert!(close(a.as_f64().unwrap(), b), "{name}: row {y} field {i}: Mac {a}, ours {b}");
+                // The FM threshold amplifies f32 head-spacing differences.
+                // Compare porch noise to one ppm of full scale (100 IRE).
+                let mac = a.as_f64().unwrap();
+                let ok = if i == 9 { (mac - b).abs() <= 1e-4 } else { close(mac, b) };
+                assert!(ok, "{name}: row {y} field {i}: Mac {a}, ours {b}");
             }
         }
         let c = mac["chroma"].as_array().unwrap();
-        let ours = [plan.chroma_phase as f64, plan.chroma_gain as f64, plan.killer as f64, if plan.color_on { 1.0 } else { 0.0 }];
+        let ours = [plan.chroma_phase as f64, plan.chroma_gain as f64, plan.killer as f64, if plan.color_on { 1.0 } else { 0.0 }, plan.color_envelope as f64];
+        assert_eq!(c.len(), ours.len(), "{name}: chroma fields");
         for (a, b) in c.iter().zip(ours) {
             assert!(close(a.as_f64().unwrap(), b), "{name}: chroma Mac {a}, ours {b}");
         }

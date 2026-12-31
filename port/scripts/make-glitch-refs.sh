@@ -45,6 +45,10 @@ while read -r name time knobs; do
   "$tmp/glitch-ref-render" "$renders/in.png" "$time" "$renders/$name.png" $knobs
   echo "$time $knobs" > "$renders/$name.args"
 done <<'CASES'
+receiver-snow 1.3 signal_strength=0.21
+receiver-porch 1.3 ghost_level=0.22 ghost_delay=6
+vcr-doc 1.3 vcr=1 tape_dropouts=0.95 tape_scratches=0.55 dropout_compensation=1
+vcr-doc-off 1.3 vcr=1 tape_dropouts=0.95 tape_scratches=0.55 dropout_compensation=0
 roll 1.3 vertical_hold=0.5 brightness=0.7
 ghost 1.3 ghost_level=-0.5 ghost_delay=3 signal_strength=0.3
 tape 1.3 vcr=1 head_switch=4 tape_creases=0.9 search_speed=5 tape_dropouts=0.8 dropout_compensation=0

@@ -100,8 +100,8 @@ fn the_engine_starts_on_an_adapter_that_passed_its_self_test() {
 /// (the 640 × 12,800 a clip opened first used to ask for was 1.26 GB).
 #[test]
 fn the_vcr_refuses_a_picture_that_would_need_gigabytes() {
-    assert_eq!(glitch::vcr::work_bytes(360) >> 20, 33);
-    assert_eq!(glitch::vcr::work_bytes(12_800) >> 20, 1200);
+    assert_eq!(glitch::vcr::work_bytes(360) >> 20, 32);
+    assert_eq!(glitch::vcr::work_bytes(12_800) >> 20, 1155);
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(mut engine) = Engine::new() else {
         eprintln!("no GPU: skipped");

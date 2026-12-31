@@ -6,7 +6,7 @@
 //! be reproduced by playing from the start.
 
 use super::receiver::{posmod, timing as T};
-use super::tape::{noise1, noise2, tape_at, uni, TapeFormat, TapeGeometry, TapeParams};
+use super::tape::{noise1, noise2, tape_at, uni, TapeFormat, TapeGeometry, TapeParams, TapeSystem};
 use super::GlitchSettings;
 
 /// The heads, from the Deck knobs. Head 0 plays even fields, head 1 odd.
@@ -24,17 +24,23 @@ pub struct DeckParams {
 impl DeckParams {
     pub fn new(s: &GlitchSettings) -> Self {
         let u = |k: &str| s.get(k).clamp(0.0, 1.0) as f32;
+        let format = TapeFormat::new(s);
+        let w = u("head_wear");
+        let mut wear = w.powf(0.85);
+        // VHS EP recording emphasis delays visible breakup. Preserve sync
+        // and color calibration through half wear, add up to 0.025 at ¾.
+        if format.system == TapeSystem::Vhs && format.speed == 2 && w > 0.5 {
+            wear += 0.4 * (w - 0.5) * (1.0 - w);
+        }
         Self {
-            // (The slider's taper: wear's effects grow faster than the wear,
-            // so the lower half of the travel gets a little more of it.)
-            wear: u("head_wear").powf(0.85),
+            wear,
             // (Tapered a little, so three quarters of the knob gives a third
             // of its full effect: the picture breaks up late, where the dirt
             // reaches the FM threshold.)
             dirt: u("head_dirt").powf(0.88),
             buildup: u("dirt_buildup"),
             mismatch: u("head_mismatch"),
-            format: TapeFormat::new(s),
+            format,
         }
     }
 
@@ -278,5 +284,21 @@ impl DeckSimulator {
         s.debris = s.debris.clamp(0.0, 6.0);
         s.grease += (film - s.grease) * if film > s.grease { 0.2 } else { 0.003 };
         heads[h] = s;
+    }
+}
+
+#[test]
+fn only_vhs_ep_adjusts_the_upper_half_of_head_wear() {
+    let mut s = GlitchSettings::default();
+    for system in TapeSystem::ALL {
+        s.values.insert("tape_format".into(), system as u32 as f64);
+        for speed in 0..system.head_widths().len() {
+            s.values.insert("tape_speed".into(), speed as f64);
+            for w in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                s.values.insert("head_wear".into(), w);
+                let extra = if system == TapeSystem::Vhs && speed == 2 && w == 0.75 { 0.025 } else { 0.0 };
+                assert!((DeckParams::new(&s).wear - (w as f32).powf(0.85) - extra).abs() < 1e-6);
+            }
+        }
     }
 }

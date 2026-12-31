@@ -19,7 +19,7 @@ while t < time { t = min(time, t + 1.0 / 30.0); sim.advance(to: t, settings: set
 let plan = sim.plan()
 let rows = plan.rows.map { r in
     [Double(r.u0), Double(r.fieldLine), Double(r.lenPrev), Double(r.lenCur), Double(r.lenNext),
-     Double(r.noiseIRE), Double(r.humIRE), Double(r.burstScale), Double(r.gateShift)]
+     Double(r.noiseIRE), Double(r.humIRE), Double(r.burstScale), Double(r.gateShift), Double(r.porchNoiseIRE)]
 }
 func lines(_ p: VcrFieldPlan?) -> [[Double]] {
     (p?.lines ?? []).map {
@@ -40,8 +40,8 @@ let vcrInfo: [String: Any] = plan.vcr.map {
 let out: [String: Any] = [
     "time": sim.time, "nominalTrigger": sim.nominalTrigger, "rows": rows, "vcr": vcr,
     "earlier": earlier, "vcrInfo": vcrInfo,
-    "chroma": [Double(plan.chromaPhase), Double(plan.chromaGain), Double(plan.killer), plan.colorOn ? 1.0 : 0.0],
+    "chroma": [Double(plan.chromaPhase), Double(plan.chromaGain), Double(plan.killer), plan.colorOn ? 1.0 : 0.0, Double(plan.colorEnvelope)],
     "pictureGain": Double(plan.pictureGain), "ccBits": Int(plan.ccBits), "fieldIndex": Int(plan.fieldIndex),
     "signalField": plan.signalField, "before": lines(sim.plan(back: 1).vcr),
 ]
-print(String(data: try! JSONSerialization.data(withJSONObject: out), encoding: .utf8)!)
+print(String(data: try! JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]), encoding: .utf8)!)
