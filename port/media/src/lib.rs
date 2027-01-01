@@ -93,6 +93,8 @@ pub fn rotate(w: u32, h: u32, rgba: &[u8], degrees: u32) -> (u32, u32, Vec<u8>) 
 pub mod audio;
 #[cfg(windows)]
 mod audio_win;
+#[cfg(not(windows))]
+mod ff;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
@@ -166,6 +168,8 @@ pub fn hardware_encoders(codec: Codec) -> Option<Vec<String>> {
 pub struct VideoWriter {
     #[cfg(windows)]
     inner: mf_writer::Writer,
+    #[cfg(not(windows))]
+    inner: ff::Writer,
 }
 
 impl VideoWriter {
@@ -188,8 +192,8 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            let _ = (path, size, fps, codec, encoder, bitrate, audio_from, loops);
-            anyhow::bail!("MP4 export needs the Windows build (Media Foundation)")
+            let _ = encoder;
+            Ok(Self { inner: ff::Writer::create(path, size, fps, codec, bitrate, audio_from, loops)? })
         }
     }
 
@@ -201,8 +205,7 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            let _ = rgba;
-            anyhow::bail!("MP4 export needs the Windows build")
+            self.inner.write(rgba)
         }
     }
 
@@ -213,7 +216,7 @@ impl VideoWriter {
         }
         #[cfg(not(windows))]
         {
-            anyhow::bail!("MP4 export needs the Windows build")
+            self.inner.finish()
         }
     }
 }
@@ -271,6 +274,8 @@ mod wic {
 pub struct VideoReader {
     #[cfg(windows)]
     inner: mf::Reader,
+    #[cfg(not(windows))]
+    inner: ff::Reader,
     info: VideoInfo,
 }
 
@@ -284,8 +289,9 @@ impl VideoReader {
         }
         #[cfg(not(windows))]
         {
-            let _ = path;
-            anyhow::bail!("video needs the Windows build (Media Foundation)")
+            let inner = ff::Reader::open(path)?;
+            let info = inner.info();
+            Ok(Self { inner, info })
         }
     }
 
@@ -303,8 +309,7 @@ impl VideoReader {
         }
         #[cfg(not(windows))]
         {
-            let _ = index;
-            anyhow::bail!("video needs the Windows build")
+            self.inner.frame(index)
         }
     }
 }
