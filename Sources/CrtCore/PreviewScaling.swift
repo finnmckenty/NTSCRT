@@ -16,7 +16,7 @@ public struct PreviewScaling: Equatable {
     /// render / chain input.
     public let renderMultiple: Int
 
-    /// True when the render has to be shrunk before it is shown.
+    /// True when fitting the render at zoom 1 changes its size.
     public var needsDownsample: Bool {
         renderWidth != displayWidth || renderHeight != displayHeight
     }
@@ -148,10 +148,9 @@ public enum PreviewScaler {
 
         // Largest whole multiple of the chain input that fits the drawable.
         var kDisplay = max(1, min(dw / inputWidth, dh / inputHeight))
-        // Prefer EVEN multiples: at odd ones the glow shaders' half-texel
-        // scanline offset lands beam boundaries exactly on pixel edges and
-        // float rounding jitters line spacing by a row (measured stddev 0.7
-        // at k=9/11 vs 0.35 at k=10/12).
+        // Keep the established even fit steps so resizing and restoring
+        // looks preserve their framing. Zoom can also land on odd steps
+        // because the actual shader render stays at an even multiple.
         if kDisplay > 1 && kDisplay % 2 == 1 { kDisplay -= 1 }
 
         // A window too small for even one full copy can't be integer-scaled;

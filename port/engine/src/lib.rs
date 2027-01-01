@@ -2,9 +2,8 @@
 //! source → NTSC (ntsc-rs, CPU, full resolution) → downscale (WGSL ports of
 //! the Mac's Metal kernels) → CRT shader (librashader on wgpu) → pixels.
 //!
-//! The engine owns its own wgpu device: librashader's wgpu runtime at the
-//! pinned commit is on wgpu 28, newer than nothing egui ships with, so the
-//! app's window can't share a device with it. Frames come back as RGBA8.
+//! The engine and the window use the same wgpu version, with independent
+//! devices and recovery. Frames come back as RGBA8.
 
 pub mod crop;
 pub mod export;
@@ -33,6 +32,7 @@ use ntsc_rs::settings::standard::NtscEffectFullSettings;
 use ntsc_rs::settings::SettingsList;
 use ntsc_rs::yiq_fielding::{BlitInfo, DeinterlaceMode, Rgbx, YiqView};
 use ntsc_rs::NtscEffect;
+use preview::PreviewTarget;
 
 /// RGBA8 pixels, rows packed.
 #[derive(Clone, PartialEq)]
@@ -282,6 +282,9 @@ fn apply_ntsc_into(image: &mut Image, settings: &NtscSettings, frame: usize, yiq
 struct Chain {
     preset: PathBuf,
     chain: FilterChain,
+    // One CRT output per chain. Preview and movie frames wait for readback
+    // before the next frame. Drop this along with the preset on bypass/Clear.
+    output: Option<wgpu::Texture>,
     /// The preset's own values, to put back when an override is dropped.
     initial: Vec<(String, f32)>,
 }
@@ -514,6 +517,7 @@ pub struct Engine {
     stage_srgb_readback: bool,
     nearest: wgpu::ComputePipeline,
     area: wgpu::ComputePipeline,
+    preview_area: wgpu::ComputePipeline,
     separable: wgpu::ComputePipeline,
     glitch_gpu: glitch::stage::Gpu,
     glitch: glitch::stage::Renderer,
@@ -700,7 +704,10 @@ impl Engine {
     }
 
     fn new_with(stage_srgb_readback: bool) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: backends(), ..Default::default() });
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: backends(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let adapters = pollster::block_on(instance.enumerate_adapters(backends()));
         let traits: Vec<AdapterTraits> = adapters.iter().map(AdapterTraits::of).collect();
         let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(|a| a.get_info()).collect();
@@ -781,6 +788,7 @@ impl Engine {
         };
         let (nearest, area, separable) =
             (pipeline("downscale_nearest"), pipeline("downscale_area"), pipeline("downscale_separable"));
+        let preview_area = pipeline("preview_area");
         let glitch_gpu = glitch::stage::Gpu::new(&device);
         if let Some(e) = watch.take_error() {
             return Err(anyhow!("its driver wouldn't build the effects: {e}"));
@@ -797,6 +805,7 @@ impl Engine {
             stage_srgb_readback: false,
             nearest,
             area,
+            preview_area,
             separable,
             glitch_gpu,
             glitch: glitch::stage::Renderer::default(),
@@ -1218,33 +1227,14 @@ impl Engine {
         if settings.shader.is_none() {
             return self.read_back(enc, &chain_input);
         }
-        let chain = &mut self.chain.as_mut().expect("loaded").chain;
-        let out = texture(
-            &self.device,
-            output,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
-            "output",
-        );
-        let view = out.create_view(&Default::default());
-        let size = Size::new(output.0, output.1);
-        chain
-            .frame(
-                &chain_input,
-                &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, size, out.format()), size },
-                &mut enc,
-                settings.frame,
-                None,
-            )
-            .map_err(|e| anyhow!("shader: {e}"))?;
+        let out = self.draw_crt(&mut enc, &chain_input, output, settings.frame)?;
         self.read_back(enc, &out)
     }
 
-    /// The preview: the chain at the plan's render size (the CRT shader, or
-    /// without it the chain input enlarged with hard edges, as the Mac's
-    /// ShaderBypass does), then box-filtered to the display size — unless
-    /// `full_render` (zoomed in: the Mac samples the full render, since the
-    /// box filter averages scanlines flat at small display multiples).
-    pub fn render_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
+    /// Run the CRT at the plan's fixed render size. The fit and any
+    /// zoomed viewport both use the export area filter on that render.
+    pub fn render_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, target: impl Into<PreviewTarget>, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Image> {
+        let target = target.into();
         self.begin(settings, None)?;
         let t = std::time::Instant::now();
         let input = self.prepare(settings, earlier)?;
@@ -1252,13 +1242,13 @@ impl Engine {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let cached = self.prepared.as_mut().and_then(|p| p.downscaled.take());
         let Some(spec) = settings.downscale else {
-            return self.preview_from(enc, input, settings, plan, full_render);
+            return self.preview_from(enc, input, settings, plan, target);
         };
         let chain_input = match cached {
             Some((old, tex)) if old == spec => tex,
             _ => self.downscale(&mut enc, &input, spec),
         };
-        let out = self.preview_from(enc, chain_input.clone(), settings, plan, full_render)?;
+        let out = self.preview_from(enc, chain_input.clone(), settings, plan, target)?;
         // Only after successful submission. An interim Digital picture
         // has no prepared entry and must never stand in for the final one.
         if let Some(p) = self.prepared.as_mut() {
@@ -1274,7 +1264,23 @@ impl Engine {
         // Baking ends before the CRT. It doesn't need the shader.
         self.begin_with_size(settings, None, self.source_size())?;
         let t = std::time::Instant::now();
-        let input = self.prepare(settings, earlier)?;
+        // A fresh, unfiltered source is already retained for Compare.
+        let keep_processed = self.prepared.is_some() || settings.digital.is_some() || settings.ntsc.is_some();
+        let prepared = self.prepare_frame(settings, earlier)?;
+        // A paused video fills its cache even with every effect off (#41).
+        // Digital and NTSC also finish in RAM. Only Downscale or a driver
+        // requiring a colour conversion needs a round trip for these pixels.
+        if settings.downscale.is_none() && self.raw_readback() {
+            if let PreparedFrame::Pixels(baked) = prepared.frame {
+                if keep_processed && !self.last_interim {
+                    self.prepared = Some(Prepared { frame: PreparedFrame::Pixels(baked.clone()), ..prepared });
+                }
+                self.pending_frame = false; // No queue writes to drain next time.
+                self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
+                return Ok(baked);
+            }
+        }
+        let input = self.upload_prepared(prepared).0;
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let chain_input = match settings.downscale {
@@ -1284,20 +1290,32 @@ impl Engine {
         self.read_back(enc, &chain_input)
     }
 
-    /// `bake` and the preview from it in one go: one trip to the GPU and
-    /// back instead of two, and no re-upload.
-    pub fn bake_and_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, earlier: Option<&mut FrameVisitor<'_>>) -> Result<(Image, Image)> {
+    /// Bake and preview together, with at most one trip to the GPU.
+    pub fn bake_and_preview(&mut self, settings: &Settings, plan: preview::PreviewPlan, target: impl Into<PreviewTarget>, earlier: Option<&mut FrameVisitor<'_>>) -> Result<(Image, Image)> {
+        let target = target.into();
+        let raster = settings.downscale.map(|s| (s.width, s.height)).or_else(|| self.source_size());
+        if raster.is_some_and(|size| self.show_as_is(settings, plan, target, size)) {
+            let baked = self.bake(settings, earlier)?;
+            return Ok((baked.clone(), baked));
+        }
         self.begin(settings, None)?;
         let t = std::time::Instant::now();
-        let input = self.prepare(settings, earlier)?;
+        let prepared = self.prepare_frame(settings, earlier)?;
+        let (input, pixels) = self.upload_prepared(prepared);
         self.last_prepare_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // The preview may need the GPU even when the cache already has
+        // its exact input on the CPU. Read back only the displayed image.
+        if let Some(baked) = pixels.filter(|_| settings.downscale.is_none() && self.raw_readback()) {
+            let shown = self.preview_from(enc, input, settings, plan, target)?;
+            return Ok((baked, shown));
+        }
         let chain_input = match settings.downscale {
             Some(spec) => self.downscale(&mut enc, &input, spec),
             None => input,
         };
         let baked = self.encode_read(&mut enc, &chain_input);
-        let shown = self.encode_preview(&mut enc, chain_input, settings, plan, full_render)?;
+        let shown = self.encode_preview(&mut enc, chain_input, settings, plan, target)?;
         let shown = self.encode_read(&mut enc, &shown);
         let mut images = self.finish_reads(enc, vec![baked, shown])?.into_iter();
         let (baked, shown) = (images.next().expect("baked"), images.next().expect("shown"));
@@ -1323,59 +1341,112 @@ impl Engine {
     }
 
     /// The preview from a baked chain input (see `bake`).
-    pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, full_render: bool, baked: &Image) -> Result<Image> {
+    pub fn render_preview_baked(&mut self, settings: &Settings, plan: preview::PreviewPlan, target: impl Into<PreviewTarget>, baked: &Image) -> Result<Image> {
+        let target = target.into();
         self.begin(settings, Some((baked.width, baked.height)))?;
         self.last_interim = false;
+        if self.show_as_is(settings, plan, target, (baked.width, baked.height)) {
+            self.pending_frame = false;
+            return Ok(baked.clone());
+        }
         let tex = self.upload(baked);
         let enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        self.preview_from(enc, tex, settings, plan, full_render)
+        self.preview_from(enc, tex, settings, plan, target)
     }
 
-    fn preview_from(&mut self, mut enc: wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, full_render: bool) -> Result<Image> {
-        let shown = self.encode_preview(&mut enc, chain_input, settings, plan, full_render)?;
+    // At 1:1 the cached frame itself can go straight to the window.
+    fn show_as_is(&self, settings: &Settings, plan: preview::PreviewPlan, target: PreviewTarget, (w, h): (u32, u32)) -> bool {
+        self.raw_readback() && settings.shader.is_none() && settings.glitch.is_none() && target == PreviewTarget::Fit
+            && (w, h) == (plan.display_width, plan.display_height) && plan.whole_pixel_grids(w, h)
+    }
+
+    fn preview_from(&mut self, mut enc: wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, target: PreviewTarget) -> Result<Image> {
+        let shown = self.encode_preview(&mut enc, chain_input, settings, plan, target)?;
         self.read_back(enc, &shown)
     }
 
-    /// The preview's GPU work from the chain input: the texture to show.
-    fn encode_preview(&mut self, enc: &mut wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, full_render: bool) -> Result<wgpu::Texture> {
-        let chain_input = self.apply_glitch(enc, chain_input, settings);
-        let size = (plan.render_width.max(1), plan.render_height.max(1));
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, size, usage, "preview render");
-        match &settings.shader {
-            Some(_) => {
-                let chain_input = self.shader_input(enc, &chain_input);
-                let chain = &mut self.chain.as_mut().expect("loaded").chain;
-                let view = rendered.create_view(&Default::default());
-                let sz = Size::new(size.0, size.1);
-                chain
-                    .frame(
-                        &chain_input,
-                        &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, sz, rendered.format()), size: sz },
-                        enc,
-                        settings.frame,
-                        None,
-                    )
-                    .map_err(|e| anyhow!("shader: {e}"))?;
-            }
-            None => {
-                let (iw, ih) = (chain_input.width(), chain_input.height());
-                self.dispatch(enc, &self.nearest, &chain_input, &rendered, &[iw, ih, size.0, size.1], size);
-            }
+    fn draw_crt(&mut self, enc: &mut wgpu::CommandEncoder, input: &wgpu::Texture, size: (u32, u32), frame: usize) -> Result<wgpu::Texture> {
+        let crt = self.chain.as_mut().expect("loaded");
+        if crt.output.as_ref().is_some_and(|t| (t.width(), t.height()) != size) {
+            crt.output = None;
         }
-        if full_render || !plan.needs_downsample() {
+        let out = crt.output.get_or_insert_with(|| texture(
+            &self.device, size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            "CRT render",
+        ));
+        let view = out.create_view(&Default::default());
+        let size = Size::new(size.0, size.1);
+        crt.chain.frame(
+            input,
+            &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, size, out.format()), size },
+            enc, frame, None,
+        ).map_err(|e| anyhow!("shader: {e}"))?;
+        Ok(out.clone())
+    }
+
+    /// The preview's GPU work from the chain input: the texture to show.
+    fn encode_preview(&mut self, enc: &mut wgpu::CommandEncoder, chain_input: wgpu::Texture, settings: &Settings, plan: preview::PreviewPlan, target: PreviewTarget) -> Result<wgpu::Texture> {
+        let chain_input = self.apply_glitch(enc, chain_input, settings);
+        let mut size = (plan.render_width.max(1), plan.render_height.max(1));
+        let display = (plan.display_width.max(1), plan.display_height.max(1));
+        let rendered = if settings.shader.is_some() {
+            let input = self.shader_input(enc, &chain_input);
+            self.draw_crt(enc, &input, size, settings.frame)?
+        } else {
+            // Without CRT, a whole-pixel enlargement followed by an area
+            // filter onto another whole-pixel grid never mixes source pixels.
+            // Skip the 6x intermediate. Check actual rows (including One
+            // field) and both grids, since the planner may cap a large input.
+            let (iw, ih) = (chain_input.width(), chain_input.height());
+            if let PreviewTarget::Viewport { picture, origin, size: visible } = target {
+                // A whole-pixel nearest expansion has the same covered
+                // areas as the input itself, even after a fractional zoom.
+                if size.0 % iw == 0 && size.1 % ih == 0 {
+                    return self.preview_viewport(enc, &chain_input, picture, origin, visible);
+                }
+            }
+            if target == PreviewTarget::Fit && plan.whole_pixel_grids(iw, ih) {
+                size = display;
+                if size == (iw, ih) {
+                    return Ok(chain_input);
+                }
+            }
+            let out = texture(&self.device, size, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, "preview render");
+            self.dispatch(enc, &self.nearest, &chain_input, &out, &[iw, ih, size.0, size.1], size);
+            out
+        };
+        if let PreviewTarget::Viewport { picture, origin, size: visible } = target {
+            return self.preview_viewport(enc, &rendered, picture, origin, visible);
+        }
+        if target == PreviewTarget::Full || size == display {
             return Ok(rendered);
         }
         let shown = texture(
             &self.device,
-            (plan.display_width.max(1), plan.display_height.max(1)),
+            display,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             "preview display",
         );
         self.dispatch(enc, &self.area, &rendered, &shown, &[size.0, size.1, shown.width(), shown.height()], (shown.width(), shown.height()));
+        Ok(shown)
+    }
+
+    /// Scale and crop in one pass. At 1200% the virtual picture can far
+    /// exceed the device's texture limit. Only the visible part is real.
+    fn preview_viewport(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture,
+                        picture: (u32, u32), origin: (u32, u32), size: (u32, u32)) -> Result<wgpu::Texture> {
+        if size.0 == 0 || size.1 == 0 || size.0.max(size.1) > self.max_side
+            || size.0 > picture.0.saturating_sub(origin.0) || size.1 > picture.1.saturating_sub(origin.1)
+        {
+            return Err(anyhow!("invalid preview viewport {size:?} at {origin:?} in {picture:?}"));
+        }
+        if size == picture && size == (src.width(), src.height()) {
+            return Ok(src.clone());
+        }
+        let shown = texture(&self.device, size, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC, "preview viewport");
+        let dims = [src.width(), src.height(), picture.0, picture.1, origin.0, origin.1, size.0, size.1];
+        self.dispatch(enc, &self.preview_area, src, &shown, &dims, size);
         Ok(shown)
     }
 
@@ -1416,10 +1487,10 @@ impl Engine {
         // A tight, ordinary readback can go straight into Media Foundation.
         // Padded rows and old drivers use exactly the preview's conversion.
         let result = if read.stride == tex.width() * 4 && self.raw_readback() {
-            let data = read.buffer.slice(..).get_mapped_range();
+            let data = read.buffer.slice(..).get_mapped_range().context("read movie frame from the graphics device")?;
             write(&data)
         } else {
-            write(&self.read_image(&read).rgba)
+            write(&self.read_image(&read)?.rgba)
         };
         read.buffer.unmap();
         self.movie_buffer = Some(read.buffer);
@@ -1466,29 +1537,15 @@ impl Engine {
                 render_size.1
             ));
         }
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING;
-        let rendered = texture(&self.device, render_size, usage, "export render");
-        match &settings.shader {
-            Some(_) => {
-                let chain_input = self.shader_input(&mut enc, chain_input);
-                let chain = &mut self.chain.as_mut().expect("loaded").chain;
-                let view = rendered.create_view(&Default::default());
-                let sz = Size::new(render_size.0, render_size.1);
-                chain
-                    .frame(
-                        &chain_input,
-                        &Viewport { x: 0.0, y: 0.0, mvp: None, output: WgpuOutputView::new_from_raw(&view, sz, rendered.format()), size: sz },
-                        &mut enc,
-                        settings.frame,
-                        None,
-                    )
-                    .map_err(|e| anyhow!("shader: {e}"))?;
-            }
-            None => self.dispatch(&mut enc, &self.nearest, chain_input, &rendered, &[iw, ih, render_size.0, render_size.1], render_size),
-        }
+        let rendered = if settings.shader.is_some() {
+            let input = self.shader_input(&mut enc, chain_input);
+            self.draw_crt(&mut enc, &input, render_size, settings.frame)?
+        } else {
+            let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+            let tex = texture(&self.device, render_size, usage, "export render");
+            self.dispatch(&mut enc, &self.nearest, chain_input, &tex, &[iw, ih, render_size.0, render_size.1], render_size);
+            tex
+        };
         if render_size == out {
             return Ok((enc, rendered));
         }
@@ -1500,26 +1557,20 @@ impl Engine {
     /// The source after the NTSC stage, on the GPU (cached until the source,
     /// NTSC settings or frame change).
     fn prepare(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<wgpu::Texture> {
+        let frame = self.prepare_frame(settings, earlier)?;
+        Ok(self.upload_prepared(frame).0)
+    }
+
+    fn prepare_frame(&mut self, settings: &Settings, earlier: Option<&mut FrameVisitor<'_>>) -> Result<Prepared> {
         let (id, source) = self.source.as_ref().context("no picture loaded")?;
         let key = prepared_key(*id, settings);
         if let Some(p) = self.prepared.take().filter(|p| p.key == key) {
             self.last_interim = false;
-            return match p.frame {
-                PreparedFrame::Pixels(pixels) => Ok(self.upload_prepared(key, &pixels)),
-                PreparedFrame::Uploaded(texture) => {
-                    self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(texture.clone()), downscaled: p.downscaled });
-                    Ok(texture)
-                }
-            };
+            return Ok(p);
         }
         let mut pixels = source.clone();
         self.preview_cpu_stages(settings, &mut pixels, earlier)?;
-        let tex = self.upload_prepared(key, &pixels);
-        if self.last_interim {
-            // Not the frame: the exact one replaces it once it lands.
-            self.prepared = None;
-        }
-        Ok(tex)
+        Ok(Prepared { key, frame: PreparedFrame::Pixels(pixels), downscaled: None })
     }
 
     /// A frame whose CPU stages (`cpu_stages` with these settings) already
@@ -1531,10 +1582,16 @@ impl Engine {
         self.prepared = Some(Prepared { key, frame: PreparedFrame::Pixels(processed), downscaled: None });
     }
 
-    fn upload_prepared(&mut self, key: PreparedKey, pixels: &Image) -> wgpu::Texture {
-        let tex = self.upload(pixels);
-        self.prepared = Some(Prepared { key, frame: PreparedFrame::Uploaded(tex.clone()), downscaled: None });
-        tex
+    /// Return ownership of any CPU pixels to the caller for the clip cache.
+    fn upload_prepared(&mut self, prepared: Prepared) -> (wgpu::Texture, Option<Image>) {
+        let (tex, pixels) = match prepared.frame {
+            PreparedFrame::Pixels(img) => (self.upload(&img), Some(img)),
+            PreparedFrame::Uploaded(tex) => (tex, None),
+        };
+        if !self.last_interim {
+            self.prepared = Some(Prepared { frame: PreparedFrame::Uploaded(tex.clone()), ..prepared });
+        }
+        (tex, pixels)
     }
 
     fn upload(&mut self, pixels: &Image) -> wgpu::Texture {
@@ -1687,7 +1744,7 @@ impl Engine {
     /// device made of it: an error it reported, or that it is gone.
     fn finish_reads(&mut self, enc: wgpu::CommandEncoder, reads: Vec<PendingRead>) -> Result<Vec<Image>> {
         self.submit_and_wait(enc, &reads, || ())?;
-        let images = reads.iter().map(|r| self.read_image(r)).collect();
+        let images = reads.iter().map(|r| self.read_image(r)).collect::<Result<Vec<_>>>()?;
         // Next time the baked frame is requested first, then the display.
         self.readbacks.clear();
         for r in reads.into_iter().rev() {
@@ -1748,13 +1805,13 @@ impl Engine {
         Ok(())
     }
 
-    fn read_image(&self, r: &PendingRead) -> Image {
+    fn read_image(&self, r: &PendingRead) -> Result<Image> {
         self.read_image_into(r, Vec::new())
     }
 
-    fn read_image_into(&self, r: &PendingRead, mut rgba: Vec<u8>) -> Image {
+    fn read_image_into(&self, r: &PendingRead, mut rgba: Vec<u8>) -> Result<Image> {
         let (w, h) = r.size;
-        let data = r.buffer.slice(..).get_mapped_range();
+        let data = r.buffer.slice(..).get_mapped_range().context("read picture from the graphics device")?;
         let row = (w * 4) as usize;
         rgba.clear();
         rgba.reserve(row * h as usize);
@@ -1776,7 +1833,7 @@ impl Engine {
                 }
             }
         }
-        Image::new(w, h, rgba)
+        Ok(Image::new(w, h, rgba))
     }
 }
 
@@ -1908,12 +1965,20 @@ fn load_chain_into(slot: &mut Option<Chain>, device: &Arc<wgpu::Device>, queue: 
     if slot.as_ref().map(|c| &c.preset) != Some(&shader.preset) {
         *slot = None;
         let initial = preset_parameters(&shader.preset)?.into_iter().map(|p| (p.name, p.initial)).collect();
-        let preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
+        let mut preset = ShaderPreset::try_parse(&shader.preset, ShaderFeatures::NONE).map_err(|e| anyhow!("preset: {e}"))?;
+        // The pinned librashader 0.12.1 wgpu runtime creates single-level
+        // pass textures. A request for mipmaps makes OwnedImage::scale
+        // recreate its output every frame, still with one level. Its
+        // force_no_mipmaps option skips generation only, not resizing.
+        // Match the levels actually sampled. Leave LUTs and files alone.
+        for pass in &mut preset.passes {
+            pass.meta.mipmap_input = false;
+        }
         // The adapter, so the chain builds its passes one at a time on
         // OpenGL; the pipeline cache stays off, as it was.
         let options = FilterChainOptions { force_no_mipmaps: false, enable_cache: false, adapter_info: Some(adapter.clone()) };
         let chain = FilterChain::load_from_preset(preset, device, queue, Some(&options)).map_err(|e| anyhow!("shader {}: {e}", shader.preset.display()))?;
-        *slot = Some(Chain { preset: shader.preset.clone(), chain, initial });
+        *slot = Some(Chain { preset: shader.preset.clone(), chain, output: None, initial });
     }
     let c = slot.as_mut().expect("loaded");
     let params = c.chain.parameters();
@@ -2033,7 +2098,7 @@ mod resource_tests {
             let now = resources(&engine);
             let base = *first.get_or_insert(now);
             assert_eq!(now.1, base.1);
-            // wgpu-hal 28 GLES create_buffer skips the increment for
+            // wgpu-hal 30 GLES create_buffer skips the increment for
             // emulated MAP_WRITE, but destroy_buffer still decrements it.
             // On that driver only the upper bound is meaningful.
             if engine.info.backend == wgpu::Backend::Gl {
@@ -2160,3 +2225,6 @@ mod adapter_tests {
         assert_eq!(most as u32, AdapterTraits::STORAGE_BUFFERS, "vcr.rs KERNELS: the most storage buffers one kernel binds");
     }
 }
+
+#[cfg(test)]
+mod crt_profile;

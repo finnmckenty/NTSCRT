@@ -1,4 +1,5 @@
 import SwiftUI
+import CrtCore
 
 /// Floating palette over the preview: display-only controls that affect how
 /// the preview renders, not the exported pixels — compare split, integer
@@ -13,7 +14,7 @@ struct ViewPalette: View {
             toggle($state.compareEnabled, icon: "square.split.2x1",
                    help: "Compare: full pipeline on the left of the line, untouched original on the right. Drag the line in the preview to move the split.")
             toggle($state.integerScale, icon: "square.grid.3x3",
-                   help: "Integer scale: render at a whole-number multiple of the chain input (letterboxed), like RetroArch. Scanline and beam-shape parameters read much more clearly.")
+                   help: "Integer scale keeps each scanline a whole number of screen pixels tall, even when zooming. Turn it off for smooth zoom.")
             toggle($state.animatePreview, icon: "sparkles",
                    help: "Animate: advance the shader frame counter continuously (60 fps) so interlacing, tape noise, and animated artifacts actually move.")
                 .disabled(state.exportInProgress)
@@ -23,11 +24,11 @@ struct ViewPalette: View {
             Image(systemName: "plus.magnifyingglass")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-            Slider(value: $state.zoom, in: 1.0...12.0)
+            Slider(value: $state.zoom, in: 1.0...PreviewGeometry.maximumZoom)
                 .controlSize(.small)
                 .frame(width: 100)
                 .tooltip("Zoom the preview (also ⌥-scroll). Hold Space to pan when zoomed.")
-            Text("\(Int((state.zoom * 100).rounded()))%")
+            Text("\(Int((state.previewZoom * 100).rounded()))%")
                 .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(width: 40, alignment: .trailing)

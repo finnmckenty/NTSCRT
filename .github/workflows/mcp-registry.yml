@@ -16,6 +16,8 @@ on:
 
 jobs:
   publish:
+    # Standalone OpenFX releases have no Claude Desktop extension.
+    if: startsWith(github.event.release.tag_name || inputs.tag, 'v')
     runs-on: ubuntu-latest
     permissions:
       id-token: write

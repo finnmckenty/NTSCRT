@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use ntscrt_engine::crop::Crop;
-use ntscrt_engine::preview::PreviewPlan;
+use ntscrt_engine::preview::{PreviewPlan, PreviewTarget};
 use ntscrt_engine::{Engine, Image, Settings};
 use ntscrt_media::VideoInfo;
 
@@ -35,7 +35,7 @@ pub enum Request {
         seq: u64,
         settings: Settings,
         plan: PreviewPlan,
-        full: bool,
+        target: PreviewTarget,
         /// The clip's frame (ignored for a still).
         frame: usize,
         crop: Option<Crop>,
@@ -58,7 +58,7 @@ pub enum Event {
     Failed { message: String, fatal: bool },
     Opened(Result<(VideoInfo, Option<Arc<crate::frame_cache::ExportFrames>>), String>),
     /// `frame`: while a clip plays, the clip frame this picture is.
-    Rendered { seq: u64, result: Result<Image, String>, millis: u128, source: Option<Image>, frame: Option<usize> },
+    Rendered { seq: u64, target: PreviewTarget, result: Result<Image, String>, millis: u128, source: Option<Image>, frame: Option<usize> },
     /// Frames of the clip baked under the current settings.
     Cached(usize),
 }
@@ -256,9 +256,9 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
     let mut cached_digital: Option<u64> = None;
     let mut last_request = Instant::now();
     // The last render asked for, to render again when a background re-run
-    // lands: (seq, settings, plan, full, frame, crop, want_source, playing).
+    // lands: (seq, settings, plan, target, frame, crop, want_source, playing).
     #[allow(clippy::type_complexity)]
-    let mut last_render: Option<(u64, Settings, PreviewPlan, bool, usize, Option<Crop>, bool, bool)> = None;
+    let mut last_render: Option<(u64, Settings, PreviewPlan, PreviewTarget, usize, Option<Crop>, bool, bool)> = None;
     loop {
         // A background re-run on its way: look for it between requests, and
         // bake nothing ahead until it's in (its frame isn't the exact one).
@@ -271,8 +271,8 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
             let replay = match first {
                 Some(r) => r,
                 None if engine.take_landed() => match last_render.clone() {
-                    Some((seq, settings, plan, full, frame, crop, want_source, playing)) => {
-                        Request::Render { seq, settings, plan, full, frame, crop, want_source, playing }
+                    Some((seq, settings, plan, target, frame, crop, want_source, playing)) => {
+                        Request::Render { seq, settings, plan, target, frame, crop, want_source, playing }
                     }
                     None => continue,
                 },
@@ -426,14 +426,24 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 r @ Request::Render { .. } => render = Some(r),
             }
         }
-        let Some(Request::Render { seq, mut settings, plan, full, frame, crop, want_source, playing }) = render else { continue };
+        let Some(Request::Render { seq, mut settings, plan, target, frame, crop, want_source, playing }) = render else { continue };
         if test_panic {
             panic!("NTSCRT_TEST_PANIC: the render thread failing on purpose");
         }
         if test_lost {
             engine.lose_device_for_testing();
         }
-        last_render = Some((seq, settings.clone(), plan, full, frame, crop, want_source, playing));
+        // A hard freeze can precede the next crash callback. Record the
+        // actual raster (One field halves its rows) and display mode before
+        // submitting. Don't write on every video frame or resize step.
+        let changed = last_render.as_ref().is_none_or(|(_, old, prev, old_target, _, _, compare, play)| {
+            prev.display_multiple != plan.display_multiple || (*old_target == PreviewTarget::Fit) != (target == PreviewTarget::Fit)
+                || *compare != want_source || *play != playing
+                || old.digital.is_some() != settings.digital.is_some()
+                || old.downscale.map(|d| d.line_height) != settings.downscale.map(|d| d.line_height)
+                || old.shader.as_ref().map(|s| &s.preset) != settings.shader.as_ref().map(|s| &s.preset)
+        });
+        last_render = Some((seq, settings.clone(), plan, target, frame, crop, want_source, playing));
         if !playing {
             if let Some(p) = producer.take() {
                 engine.put_digital(p.finish());
@@ -441,7 +451,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         }
         last_request = Instant::now();
         let t = Instant::now();
-        crate::crash::note("preview work", format!("frame {frame}, render {} × {}, display {} × {}, playing {playing}", plan.render_width, plan.render_height, plan.display_width, plan.display_height));
+        let raster = settings.downscale.map_or_else(|| "source".to_string(), |d| format!("{} × {}", d.width, d.height));
+        crate::crash::note("preview work", format!(
+            "frame {frame}, raster {raster}, planned {} × {}, display {} × {}, multiple {}, target {target:?}, compare {want_source}, playing {playing}",
+            plan.render_width, plan.render_height, plan.display_width, plan.display_height, plan.display_multiple,
+        ));
+        if changed {
+            crate::crash::graphics_checkpoint("preview requested");
+        }
         let mut shown_frame = frame;
         let result = (|| -> anyhow::Result<Image> {
             let decode_start = Instant::now();
@@ -474,7 +491,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     // Compare may just have turned off.
                     producer = None;
                 }
-                let out = engine.render_preview_baked(&settings, plan, full, &baked);
+                let out = engine.render_preview_baked(&settings, plan, target, &baked);
                 if profile {
                     eprintln!("profile frame {frame}: cached, total {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -499,8 +516,8 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                 let decoded = decode_start.elapsed().as_secs_f64() * 1000.0;
                 // Compare's original, at the size it's shown (a clip's
                 // full-size frame to the window every frame is a lot).
-                let fit_source = want_source && !full;
-                if want_source && full {
+                let fit_source = want_source && target == PreviewTarget::Fit;
+                if want_source && target != PreviewTarget::Fit {
                     picture = Some(made.clean.clone());
                 }
                 picture_fit = fit_source;
@@ -508,7 +525,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     (Some(processed), _) => {
                         engine.set_prepared(made.clean, processed, &settings);
                         let gpu = Instant::now();
-                        let (baked, out) = engine.bake_and_preview(&settings, plan, full, None)?;
+                        let (baked, out) = engine.bake_and_preview(&settings, plan, target, None)?;
                         if profile {
                             let up = engine.last_prepare_ms;
                             eprintln!("profile frame {got}: upload {up:.1} ms, GPU + read back {:.1} ms", gpu.elapsed().as_secs_f64() * 1000.0 - up);
@@ -518,14 +535,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
                     }
                     (None, Some(baked)) => {
                         engine.set_source(made.clean);
-                        engine.render_preview_baked(&settings, plan, full, &baked)?
+                        engine.render_preview_baked(&settings, plan, target, &baked)?
                     }
                     // Not cached after all (it filled up): the CPU stages here.
                     (None, None) => {
                         engine.set_source(made.clean);
                         let mut none = None;
                         let visitor = if settings.digital.is_some() { &mut clip } else { &mut none };
-                        let (baked, out) = crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, full, v))?;
+                        let (baked, out) = crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, target, v))?;
                         cache.insert_bake(got, stamp, baked, crop, &settings, &engine);
                         out
                     }
@@ -582,14 +599,14 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
             engine.digital_in_background = true;
             let rendered = if is_video {
                 // Bake it for next time (not a stand-in for it).
-                crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, full, v)).map(|(baked, out)| {
+                crate::clip_frames::with_visitor(visitor, |v| engine.bake_and_preview(&settings, plan, target, v)).map(|(baked, out)| {
                     if !engine.last_interim() {
                         cache.insert_bake(frame, stamp, baked, crop, &settings, &engine);
                     }
                     out
                 })
             } else {
-                crate::clip_frames::with_visitor(visitor, |v| engine.render_preview(&settings, plan, full, v))
+                crate::clip_frames::with_visitor(visitor, |v| engine.render_preview(&settings, plan, target, v))
             };
             engine.digital_in_background = false;
             if profile {
@@ -629,7 +646,7 @@ fn serve(requests: &Receiver<Request>, send: &dyn Fn(Event), running_on: &std::s
         if source.is_some() {
             sent_key = key;
         }
-        send(Event::Rendered { seq, result, millis: t.elapsed().as_millis(), source, frame: playing.then_some(shown_frame) });
+        send(Event::Rendered { seq, target, result, millis: t.elapsed().as_millis(), source, frame: playing.then_some(shown_frame) });
     }
     Outcome::Done
 }

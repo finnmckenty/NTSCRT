@@ -1,7 +1,7 @@
 // The Glitch stage's GPU passes: a WGSL port of the Mac's GlitchStage Metal
 // kernels, same arithmetic.
-//  1. glitch_gate (a thread per row): what the TV's burst gate sees.
-//  2. glitch_chroma (one thread): the color reference loop down the rows.
+//  1. glitch_gate (a thread per row): sample burst and black level.
+//  2. glitch_chroma (one thread): track color reference and DC clamp.
 //  3. glitch_compose (a thread per pixel): the signal each screen pixel was
 //     scanned from, plus ghost, hum, snow, decoded against the row's color
 //     reference. With the VCR playing, the picture is its output (vcr.wgsl).
@@ -11,23 +11,26 @@ struct GlitchU {
     width: u32, activeLines: u32, vbiLines: u32, totalLines: u32,
     preEqEnd: u32, vsyncEnd: u32, postEqEnd: u32, ccEnabled: u32,
     ccBits: u32, fieldIndex: u32, seed: u32, tvInput: u32,
-    fieldNumber: u32, tapsI: u32, tapsQ: u32, colorOnInit: u32,
+    fieldNumber: u32, pad0: u32, pad1: u32, colorOnInit: u32,
     usPerPixel: f32, lineUS: f32, ghostLevel: f32, ghostDelay: f32,
     ghostCos: f32, ghostSin: f32, brightness: f32, pictureGain: f32,
     burstAmp: f32, chromaAlpha: f32, accGamma: f32, killerKappa: f32,
     phaseInit: f32, gainInit: f32, killerInit: f32, gateNoise: f32,
     sampleUS: f32, sigNoise: f32, sigColor: f32, sigBurst: f32,
-    sigBefore: f32, sigPad0: f32, sigPad1: f32, sigPad2: f32,
+    sigBefore: f32, envelopeInit: f32, clampAlpha: f32, colorAlpha: f32,
 };
 struct Row {
     u0: f32, fieldLine: i32, lenPrev: f32, lenCur: f32, lenNext: f32,
     noiseIRE: f32, humIRE: f32, burstScale: f32,
-    pad0: f32, gateShift: f32, pad1: f32, pad2: f32,
+    porchNoiseIRE: f32, gateShift: f32, pad1: f32, pad2: f32,
 };
 
 const SYNC_END: f32 = 4.7;
+const SYNC_HALF: f32 = 0.140 / (2 * 0.6084);
+const BLANK_EDGE: f32 = 0.140 / 0.6084;
 const BURST_S: f32 = 5.3;
 const BURST_E: f32 = 7.8;
+const BURST_HALF: f32 = 0.300 / (2 * 0.6084);
 const GATE_S: f32 = 4.55;
 const GATE_E: f32 = 8.55;
 const ACT_S: f32 = 9.4;
@@ -38,11 +41,12 @@ const BURST_DIR: vec2<f32> = vec2<f32>(0.5446390350, -0.8386705679);
 
 @group(0) @binding(0) var<uniform> U: GlitchU;
 @group(0) @binding(1) var<storage, read> rows: array<Row>;
-@group(0) @binding(2) var<storage, read_write> gate: array<vec2<f32>>;
+@group(0) @binding(2) var<storage, read_write> gate: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> color: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> sigTaps: array<f32>;
 @group(0) @binding(5) var src: texture_2d<f32>;
 @group(0) @binding(6) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(8) var<storage, read> snowTaps: array<vec2<f32>>;
 
 // ---- color space (NTSC Y'IQ on the gamma-encoded picture) ----
 fn rgb2yiq(c: vec3<f32>) -> vec3<f32> {
@@ -72,15 +76,36 @@ fn gauss(a: u32, b: u32, c: u32, d: u32) -> f32 {
     return sqrt(-2.0 * log(u1)) * cos(6.2831853 * u2);
 }
 
+// Each decoded band draws from a random waveform in signal time, so the
+// bandwidth stays fixed as the picture width changes. The windowed-sinc
+// table combines both outputs of each Box-Muller draw (see stage.rs).
+fn snowBand(seed: u32, field: u32, row: u32, us: f32, cutoffMHz: f32) -> f32 {
+    const pairs = 6u;
+    const phases = 256u;
+    let pos = us * (cutoffMHz * 2.5 * 0.5);
+    let base = u32(pos);
+    let offset = u32(fract(pos) * f32(phases)) * pairs;
+    var sum = 0.0;
+    for (var k = 0u; k < pairs; k++) {
+        let u1 = uni(seed, field, base + k, row);
+        let u2 = uni(seed ^ 0x5bd1e995u, field, base + k, row + 7u);
+        let a = 6.2831853 * u2;
+        sum += sqrt(-2.0 * log(u1)) * dot(snowTaps[offset + k], vec2<f32>(cos(a), sin(a)));
+    }
+    return sum;
+}
+
 // ---- where in the signal a moment of a TV line falls ----
 struct Loc { line: i32, u: f32, };
 fn locate(rw: Row, u_in: f32, L: u32) -> Loc {
     var line = rw.fieldLine;
     var u = u_in;
-    if (u < 0.0) { u += rw.lenPrev; line -= 1; }
-    else if (u >= rw.lenCur) {
+    // Keep the entire leading edge with its sync pulse, even when tape
+    // motion changes the length of the previous line.
+    if (u < -SYNC_HALF) { u += rw.lenPrev; line -= 1; }
+    else if (u >= rw.lenCur - SYNC_HALF) {
         u -= rw.lenCur; line += 1;
-        if (u >= rw.lenNext) { u -= rw.lenNext; line += 1; }
+        if (u >= rw.lenNext - SYNC_HALF) { u -= rw.lenNext; line += 1; }
     }
     let iL = i32(L);
     line = ((line % iL) + iL) % iL;
@@ -103,6 +128,10 @@ fn captionIRE(u: f32, bits: u32) -> f32 {
     return 50.0 * mix(prev, on, edge);
 }
 
+fn syncIRE(u: f32, duration: f32) -> f32 {
+    return -40.0 * smoothstep(-SYNC_HALF, SYNC_HALF, min(u, duration - u));
+}
+
 // What the signal carries at (line, u): Y'IQ on the decoder's scale, and the
 // raw texel + exactness flag when it's a picture pixel.
 struct Sig { yiq: vec3<f32>, rgb: vec3<f32>, picture: bool, exact: bool, };
@@ -110,23 +139,27 @@ fn signalAt(line: i32, u: f32) -> Sig {
     var s = Sig(vec3<f32>(0.0), vec3<f32>(0.0), false, false);
     let vbi = i32(U.vbiLines);
     let halfLine = U.lineUS * 0.5;
-    var ire = 0.0;
     if (line < vbi) {
-        if (line < i32(U.preEqEnd) || (line >= i32(U.vsyncEnd) && line < i32(U.postEqEnd))) {
-            if (u < EQ_PULSE || (u >= halfLine && u < halfLine + EQ_PULSE)) { ire = -40.0; }
-        } else if (line < i32(U.vsyncEnd)) {
-            if (u < BROAD || (u >= halfLine && u < halfLine + BROAD)) { ire = -40.0; }
+        var ire: f32;
+        if (line < i32(U.postEqEnd)) {
+            let broad = line >= i32(U.preEqEnd) && line < i32(U.vsyncEnd);
+            let t = select(u, u - halfLine, u >= halfLine - SYNC_HALF);
+            ire = syncIRE(t, select(EQ_PULSE, BROAD, broad));
         } else {
-            if (u < SYNC_END) { ire = -40.0; }
-            else if (line == vbi - 1 && U.ccEnabled != 0u && u >= ACT_S && u < ACT_S + ACT_L) {
+            ire = syncIRE(u, SYNC_END);
+            if (line == vbi - 1 && U.ccEnabled != 0u && u >= ACT_S && u < ACT_S + ACT_L) {
                 ire = captionIRE(u, U.ccBits);
             }
         }
         s.yiq = vec3<f32>(ire2y(ire), 0.0, 0.0);
         return s;
     }
-    if (u < SYNC_END) { s.yiq = vec3<f32>(ire2y(-40.0), 0.0, 0.0); return s; }
-    if (u < ACT_S || u >= ACT_S + ACT_L) { s.yiq = vec3<f32>(ire2y(0.0), 0.0, 0.0); return s; }
+    // The ramps to blanking lie outside the active raster.
+    let margin = min(u - ACT_S, ACT_S + ACT_L - u);
+    if (margin <= -BLANK_EDGE) {
+        s.yiq = vec3<f32>(ire2y(syncIRE(u, SYNC_END)), 0.0, 0.0);
+        return s;
+    }
     let row = line - vbi;
     let xs = (u - ACT_S) / U.usPerPixel - 0.5;
     let x0 = floor(xs);
@@ -146,6 +179,11 @@ fn signalAt(line: i32, u: f32) -> Sig {
     }
     s.picture = true;
     s.yiq = rgb2yiq(s.rgb);
+    if (margin < 0.0) {
+        let envelope = smoothstep(-BLANK_EDGE, 0.0, margin);
+        s.yiq = mix(vec3<f32>(ire2y(0.0), 0.0, 0.0), s.yiq, envelope);
+        s.exact = false;
+    }
     return s;
 }
 
@@ -196,7 +234,7 @@ fn decodeComposite(noise: f32, line: i32, u: f32) -> vec3<f32> {
         if (U.ghostLevel != 0.0) {
             var tg = t - U.ghostDelay;
             var ghostLine = line;
-            if (tg < 0.0) { tg += U.lineUS; ghostLine = (ghostLine - 1 + L) % L; }
+            if (tg < -SYNC_HALF) { tg += U.lineUS; ghostLine = (ghostLine - 1 + L) % L; }
             let gcs = vec2<f32>(cs.x * U.ghostCos - cs.y * U.ghostSin,
                                 cs.y * U.ghostCos + cs.x * U.ghostSin);
             // The ghost adds the signal's variation about blanking.
@@ -217,7 +255,42 @@ fn decodeComposite(noise: f32, line: i32, u: f32) -> vec3<f32> {
     return sum;
 }
 
-// ---- pass 1: the burst gate ----
+// ---- pass 1: the burst and black-level gates ----
+// The clamp keys off horizontal sync, sampling luma just after burst.
+// Hold its charge through the vertical sync train (no back porch) and
+// release toward nominal bias when a timing jump loses sync completely.
+fn backPorch(rw: Row, y: u32) -> vec2<f32> {
+    const width: f32 = 3.0 / (315.0 / 88.0);
+    const key: f32 = 8.6;
+    let t = rw.u0 + rw.gateShift + key;
+    let center = locate(rw, t, U.totalLines);
+    if (center.line < i32(U.postEqEnd)) { return vec2<f32>(0.0); }
+    let overlap = clamp(1.0 - abs(center.u - key) / SYNC_END, 0.0, 1.0);
+    if (overlap == 0.0) { return vec2<f32>(0.0, U.clampAlpha); }
+    var ire = 0.0;
+    if (U.ghostLevel != 0.0 || center.u < SYNC_END + SYNC_HALF + 0.5 * width ||
+        center.u > ACT_S - BLANK_EDGE - 0.5 * width) {
+        let N = 12;
+        var sum = 0.0;
+        for (var i = 0; i < N; i++) {
+            let u = t + ((f32(i) + 0.5) / f32(N) - 0.5) * width;
+            let l = locate(rw, u, U.totalLines);
+            sum += signalAt(l.line, l.u).yiq.x - ire2y(0.0);
+            if (U.ghostLevel != 0.0) {
+                let g = locate(rw, u - U.ghostDelay, U.totalLines);
+                sum += U.ghostLevel * (signalAt(g.line, g.u).yiq.x - ire2y(0.0));
+            }
+        }
+        ire = sum * (92.5 / f32(N)) * U.pictureGain;
+    }
+    // Average roughly 2BT independent samples. Limit the correction to
+    // half the sync excursion so a lost reference can't black out a line.
+    if (rw.porchNoiseIRE > 0.0) {
+        ire += rw.porchNoiseIRE * inverseSqrt(2.0 * 4.2 * width) * gauss(U.seed, U.fieldIndex, y, 103u);
+    }
+    return vec2<f32>(overlap * clamp(ire, -20.0, 20.0), U.clampAlpha);
+}
+
 @compute @workgroup_size(64)
 fn glitch_gate(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.x;
@@ -228,21 +301,30 @@ fn glitch_gate(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var i = 0; i < N; i++) {
         let u = rw.u0 + rw.gateShift + GATE_S + (f32(i) + 0.5) / f32(N) * (GATE_E - GATE_S);
         let l = locate(rw, u, U.totalLines);
-        if (l.line >= i32(U.postEqEnd) && l.u >= BURST_S && l.u < BURST_E) {
-            g += BURST_DIR * U.burstAmp * rw.burstScale;
-        } else if (l.line >= i32(U.vbiLines) && l.u >= ACT_S && l.u < ACT_S + ACT_L) {
+        let d = min(l.u - BURST_S, BURST_E - l.u);
+        if (l.line >= i32(U.postEqEnd) && d > -BURST_HALF) {
+            g += BURST_DIR * U.burstAmp * rw.burstScale * smoothstep(-BURST_HALF, BURST_HALF, d);
+        } else if (l.line >= i32(U.vbiLines) && l.u > ACT_S - BLANK_EDGE && l.u < ACT_S + ACT_L + BLANK_EDGE) {
             let s = signalAt(l.line, l.u);
             g += s.yiq.yz * U.pictureGain;
         }
     }
-    // Normalized so a centered gate (10 of its 16 samples on the burst)
-    // reads the burst at full amplitude.
+    // A centered gate integrates the full burst, including both ramps.
     g *= (GATE_E - GATE_S) / ((BURST_E - BURST_S) * f32(N));
     let n = rw.noiseIRE / 92.5 * U.gateNoise;
     if (n > 0.0) {
         g += vec2<f32>(gauss(U.seed, U.fieldIndex, y, 101u), gauss(U.seed, U.fieldIndex, y, 102u)) * n;
     }
-    gate[y] = g;
+    gate[y] = vec4<f32>(g, backPorch(rw, y));
+    if (y == 0u && U.ghostLevel != 0.0) {
+        // Any steady echo of sync already biased the clamp in blanking.
+        var blank: Row;
+        blank.fieldLine = i32(U.vbiLines) - 1;
+        blank.lenPrev = U.lineUS;
+        blank.lenCur = U.lineUS;
+        blank.lenNext = U.lineUS;
+        gate[U.activeLines] = vec4<f32>(0.0, 0.0, backPorch(blank, y));
+    }
 }
 
 // ---- pass 2: the color reference loop, top to bottom ----
@@ -252,10 +334,14 @@ fn glitch_chroma(@builtin(global_invocation_id) id: vec3<u32>) {
     var phase = U.phaseInit;
     var gain = U.gainInit;
     var killer = U.killerInit;
+    var envelope = U.envelopeInit;
     var on = U.colorOnInit != 0u;
     let b0 = 0.2162162162;
+    var referenceIRE = 0.0;
+    if (U.ghostLevel != 0.0) { referenceIRE = gate[U.activeLines].z; }
     for (var y = 0u; y < U.activeLines; y++) {
-        let g = gate[y];
+        referenceIRE += gate[y].w * (gate[y].z - referenceIRE);
+        let g = gate[y].xy;
         let mag = length(g);
         let c = cos(-phase);
         let s = sin(-phase);
@@ -266,18 +352,24 @@ fn glitch_chroma(@builtin(global_invocation_id) id: vec3<u32>) {
         let c2 = cos(-phase);
         let s2 = sin(-phase);
         let inPhase = dot(vec2<f32>(g.x * c2 - g.y * s2, g.x * s2 + g.y * c2), BURST_DIR);
-        gain += U.accGamma * (b0 / max(inPhase, 0.25 * b0) - gain);
-        gain = clamp(gain, 0.3, 3.0);
-        killer += U.killerKappa * (clamp(inPhase / b0, -1.0, 1.0) - killer);
+        // Track coherent amplitude separately from the slower killer.
+        let level = inPhase / b0;
+        if (level > 0.3) {
+            let stored = 1.0 / gain;
+            let alpha = select(U.accGamma, U.colorAlpha, level > stored);
+            gain = clamp(1.0 / (stored + alpha * (level - stored)), 0.3, 3.0);
+        } else if (!on) {
+            gain += U.accGamma * (1.0 - gain);
+        }
+        killer += U.killerKappa * (clamp(level, -1.0, 1.0) - killer);
         if (on && killer < 0.3) { on = false; }
         else if (!on && killer > 0.5) { on = true; }
+        envelope += U.colorAlpha * (select(0.0, 1.0, on) - envelope);
         var ph = phase;
         if (abs(phase) < 1e-4) { ph = 0.0; }
-        var gn = gain;
-        if (abs(gain - 1.0) < 1e-4) { gn = 1.0; }
-        var amp = 0.0;
-        if (on) { amp = gn; }
-        color[y] = vec4<f32>(cos(-ph), sin(-ph), amp, 0.0);
+        var gn = gain * envelope;
+        if (abs(gn - 1.0) < 1e-4) { gn = 1.0; }
+        color[y] = vec4<f32>(cos(-ph), sin(-ph), select(gn, 0.0, gn < 1e-4), referenceIRE);
     }
 }
 
@@ -294,7 +386,7 @@ fn glitch_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let plain = s.picture && s.exact && U.tvInput == 0u
         && U.ghostLevel == 0.0 && rw.noiseIRE == 0.0 && rw.humIRE == 0.0
         && U.pictureGain == 1.0 && U.brightness == 0.0
-        && rc.x == 1.0 && rc.y == 0.0 && rc.z == 1.0;
+        && rc.x == 1.0 && rc.y == 0.0 && rc.z == 1.0 && rc.w == 0.0;
     if (plain) { textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(s.rgb, 1.0)); return; }
 
     var yiq = s.yiq;
@@ -307,10 +399,8 @@ fn glitch_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Multipath: the same signal again, later, possibly inverted.
     if (U.ghostLevel != 0.0 && !composite) {
-        var ug = l.u - U.ghostDelay;
-        var ghostLine = l.line;
-        if (ug < 0.0) { ug += U.lineUS; ghostLine = (ghostLine - 1 + i32(U.totalLines)) % i32(U.totalLines); }
-        let g = signalAt(ghostLine, ug);
+        let echo = locate(rw, u - U.ghostDelay, U.totalLines);
+        let g = signalAt(echo.line, echo.u);
         let iq = vec2<f32>(g.yiq.y * U.ghostCos - g.yiq.z * U.ghostSin,
                            g.yiq.y * U.ghostSin + g.yiq.z * U.ghostCos);
         yiq.x += U.ghostLevel * (g.yiq.x - ire2y(0.0));
@@ -324,18 +414,16 @@ fn glitch_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
         yiq = vec3<f32>(yiq.x, yiq.yz * U.pictureGain);
     }
 
-    yiq.x += rw.humIRE / 92.5;
+    yiq.x += (rw.humIRE - rc.w) / 92.5;
 
-    // Snow with the decoder's spectrum.
+    // The tuner already filtered composite noise. On a direct input
+    // give each decoded band its own bandwidth and share of noise power.
     if (rw.noiseIRE > 0.0 && !composite) {
         let n = rw.noiseIRE / 92.5;
-        yiq.x += gauss(U.seed, U.fieldIndex, gid.x, gid.y * 3u) * n;
-        var ni = 0.0;
-        var nq = 0.0;
-        for (var k = 0u; k < U.tapsI; k++) { ni += gauss(U.seed ^ 0x1234u, U.fieldIndex, gid.x + k, gid.y * 3u + 1u); }
-        for (var k = 0u; k < U.tapsQ; k++) { nq += gauss(U.seed ^ 0x4321u, U.fieldIndex, gid.x + k, gid.y * 3u + 2u); }
-        yiq.y += ni / sqrt(f32(U.tapsI)) * n * 0.35;
-        yiq.z += nq / sqrt(f32(U.tapsQ)) * n * 0.25;
+        let us = (f32(gid.x) + 0.5) * U.usPerPixel;
+        yiq.x += snowBand(U.seed, U.fieldIndex, gid.y, us, 4.2) * n;
+        yiq.y += snowBand(U.seed ^ 0x1234u, U.fieldIndex, gid.y, us, 1.3) * n * 0.35;
+        yiq.z += snowBand(U.seed ^ 0x4321u, U.fieldIndex, gid.y, us, 0.6) * n * 0.25;
     }
 
     // Decode chroma against the row's reference.

@@ -1,11 +1,8 @@
 import Foundation
 import Metal
 
-/// The preview's last stage: fit the chain render to the display size (or
-/// sample it directly when zoomed), then draw it letterboxed or filled with
-/// the compare split, zoom and pan. Lives here rather than in the view so
-/// tests can drive it offscreen (PreviewCompositorTests) — every preview
-/// sampling bug so far has lived in exactly this stage.
+/// Maps each visible drawable pixel directly to its area of the full
+/// render. Uses the export filter, including when zooming or panning.
 public final class PreviewCompositor {
 
     public struct Overlay {
@@ -22,10 +19,6 @@ public final class PreviewCompositor {
     private var blitPipeline: MTLRenderPipelineState?
     private var blitLinearPipeline: MTLRenderPipelineState?
     private var compositePipeline: MTLRenderPipelineState?
-    private var fitTextures: [MTLTexture?] = [nil, nil]
-    /// Size of the texture the last composite sampled — the display fit, or
-    /// the full render when zoomed. For the scale log.
-    public private(set) var lastSampledSize: (width: Int, height: Int) = (0, 0)
 
     public init(context: MetalContext) {
         self.context = context
@@ -33,42 +26,17 @@ public final class PreviewCompositor {
 
     // MARK: - composite
 
-    /// The chain renders at a whole multiple that may exceed what's shown
-    /// (the render floor gives the shader room for scanlines). At fit, step
-    /// it down to the DISPLAY size with a box filter — an exact integer
-    /// factor with integer scale, a fractional one when filling — and draw
-    /// that. Zoomed in, sample the FULL render instead: the box filter
-    /// averages scanlines nearly flat at small display multiples (a 6×→2×
-    /// fit leaves almost none), which read as "the CRT shader stopped
-    /// working" under magnification. The geometry always references the
-    /// display size, so which texture backs the sample never moves the
-    /// framing.
-    public func composite(primary primaryIn: MTLTexture,
-                          secondary secondaryIn: MTLTexture,
+    /// Drawing only the visible area avoids allocating a full-size zoom
+    /// texture. Even at a fractional render-to-screen ratio the shader sees
+    /// every covered texel, including the partial ones at the edges.
+    public func composite(primary: MTLTexture,
+                          secondary: MTLTexture,
                           into dst: MTLTexture,
                           plan: PreviewScaling,
                           geometry: PreviewGeometry,
                           overlay: Overlay,
                           background: MTLClearColor,
                           commandBuffer cb: MTLCommandBuffer) {
-        var primary = primaryIn
-        var secondary = secondaryIn
-        if plan.needsDownsample && !geometry.samplesFullRender {
-            let fw = plan.displayWidth, fh = plan.displayHeight
-            if let fitP = fitTexture(slot: 0, width: fw, height: fh, format: primary.pixelFormat) {
-                context.downscaler.encode(into: cb, source: primary, destination: fitP, method: .area)
-                primary = fitP
-            }
-            if overlay.compareEnabled, secondaryIn !== primaryIn,
-               let fitS = fitTexture(slot: 1, width: fw, height: fh, format: secondaryIn.pixelFormat) {
-                context.downscaler.encode(into: cb, source: secondaryIn, destination: fitS, method: .area)
-                secondary = fitS
-            } else if secondaryIn === primaryIn {
-                secondary = primary
-            }
-        }
-        lastSampledSize = (primary.width, primary.height)
-
         guard let pipe = compositePipelineState(for: dst.pixelFormat) else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = dst
@@ -79,19 +47,19 @@ public final class PreviewCompositor {
         enc.setRenderPipelineState(pipe)
         enc.setFragmentTexture(primary, index: 0)
         enc.setFragmentTexture(secondary, index: 1)
+        // A whole number of display pixels per *render texel* is
+        // the only case where a single unfiltered read is exact.
+        let repeatX = geometry.targetWidth / plan.renderWidth
+        let repeatY = geometry.targetHeight / plan.renderHeight
+        let exact = repeatX > 0 && repeatY > 0
+            && geometry.targetWidth % plan.renderWidth == 0
+            && geometry.targetHeight % plan.renderHeight == 0
         var u = CompositeU(
             compareLineX: overlay.compareLineX,
             compareEnabled: overlay.compareEnabled ? 1 : 0,
-            zoom: geometry.zoom,
-            panX: geometry.panX,
-            panY: geometry.panY,
-            useNearest: geometry.nearest ? 1 : 0,
-            dstW: Float(dst.width),
-            dstH: Float(dst.height),
-            tgtW: Float(geometry.targetWidth),
-            tgtH: Float(geometry.targetHeight),
-            offX: Float(geometry.offsetX),
-            offY: Float(geometry.offsetY))
+            size: SIMD2(UInt32(geometry.targetWidth), UInt32(geometry.targetHeight)),
+            origin: SIMD2(Int32(geometry.offsetX), Int32(geometry.offsetY)),
+            repeats: exact ? SIMD2(UInt32(repeatX), UInt32(repeatY)) : .zero)
         enc.setFragmentBytes(&u, length: MemoryLayout<CompositeU>.size, index: 0)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
@@ -120,21 +88,6 @@ public final class PreviewCompositor {
     }
 
     // MARK: - resources
-
-    private func fitTexture(slot: Int, width: Int, height: Int,
-                            format: MTLPixelFormat) -> MTLTexture? {
-        if let t = fitTextures[slot], t.width == width, t.height == height,
-           t.pixelFormat == format {
-            return t
-        }
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false)
-        d.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        d.storageMode = .private
-        let t = context.device.makeTexture(descriptor: d)
-        fitTextures[slot] = t
-        return t
-    }
 
     private func shaderLibrary() -> MTLLibrary? {
         if let l = library { return l }
@@ -169,16 +122,9 @@ public final class PreviewCompositor {
     private struct CompositeU {
         var compareLineX: Float
         var compareEnabled: Int32
-        var zoom: Float
-        var panX: Float
-        var panY: Float
-        var useNearest: Int32
-        var dstW: Float
-        var dstH: Float
-        var tgtW: Float
-        var tgtH: Float
-        var offX: Float
-        var offY: Float
+        var size: SIMD2<UInt32>
+        var origin: SIMD2<Int32>
+        var repeats: SIMD2<UInt32>
     }
 
     private static let shaderSource: String = """
@@ -210,41 +156,26 @@ public final class PreviewCompositor {
         return src.sample(s, in.uv);
     }
 
-    // Composite with compare line + zoom + pan. The arithmetic here is
-    // mirrored by PreviewGeometry.uv(px:py:) — keep them in step.
+    \(Downscaler.areaSampleSource)
+
     struct CompositeU {
-        float compareLineX;     // 0..1
-        int   compareEnabled;   // 0 or 1
-        float zoom;             // >= 1.0
-        float panX;
-        float panY;
-        int   useNearest;       // 1 when zoomed in (pixel inspection)
-        // Letterbox in PIXELS, not fractions: the offset must be a whole
-        // number of pixels or nearest sampling lands on texel boundaries.
-        float dstW;
-        float dstH;
-        float tgtW;
-        float tgtH;
-        float offX;
-        float offY;
+        float compareLineX;
+        int compareEnabled;
+        uint2 size;
+        int2 origin;
+        uint2 repeats;
     };
+
+    inline float4 showPixel(texture2d<float> src, uint2 pixel, constant CompositeU& u) {
+        if (u.repeats.x != 0u) return src.read(pixel / u.repeats);
+        return areaSample(src, pixel, uint2(src.get_width(), src.get_height()), u.size);
+    }
 
     fragment float4 bv_composite_fs(VOut in [[stage_in]],
                                     texture2d<float> primary [[texture(0)]],
                                     texture2d<float> secondary [[texture(1)]],
                                     constant CompositeU& u [[buffer(0)]])
     {
-        constexpr sampler sampL(filter::linear, address::clamp_to_edge);
-        constexpr sampler sampN(filter::nearest, address::clamp_to_edge);
-
-        // Map the fragment to a target pixel, then normalize. Doing the
-        // letterbox in pixel space with a whole-pixel offset keeps the
-        // sample on texel centers for any drawable size.
-        float2 px = float2(in.uv.x * u.dstW - u.offX,
-                           in.uv.y * u.dstH - u.offY);
-        float2 uv = float2(px.x / u.tgtW, px.y / u.tgtH);
-        uv = (uv - 0.5) / u.zoom + 0.5 - float2(u.panX, u.panY);
-
         // The compare line is drawn BEFORE the bounds check so it stays
         // visible over the letterbox bars — otherwise dragging it to
         // either edge culls it and the divider appears to vanish.
@@ -255,23 +186,14 @@ public final class PreviewCompositor {
             }
         }
 
-        // Out-of-bounds → background.
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        // position.xy is already in drawable pixels, at pixel centers.
+        // Stay on that grid through odd letterboxes and fractional pans.
+        int2 pixel = int2(in.pos.xy) - u.origin;
+        if (any(pixel < 0) || any(uint2(pixel) >= u.size))
             return float4(0.05, 0.05, 0.06, 1.0);
-        }
-
-        float4 a = u.useNearest != 0 ? primary.sample(sampN, uv)
-                                     : primary.sample(sampL, uv);
-        float4 b = u.useNearest != 0 ? secondary.sample(sampN, uv)
-                                     : secondary.sample(sampL, uv);
-
-        float4 color;
-        if (u.compareEnabled != 0) {
-            color = (in.uv.x < u.compareLineX) ? a : b;
-        } else {
-            color = a;
-        }
-        return color;
+        if (u.compareEnabled && in.uv.x >= u.compareLineX)
+            return showPixel(secondary, uint2(pixel), u);
+        return showPixel(primary, uint2(pixel), u);
     }
     """
 }

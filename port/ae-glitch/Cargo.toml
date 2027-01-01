@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ntscrt-engine = { path = "../engine" }
-wgpu = "28"
+wgpu.workspace = true
 pollster = "0.4"
 
 [dev-dependencies]

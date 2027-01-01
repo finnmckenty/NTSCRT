@@ -53,7 +53,7 @@ use ntscrt_engine::{
     DownscaleSpec, Image, NtscSetting, NtscSettings, Settings, ShaderParam, ShaderSpec, CRT_SHADERS,
 };
 use ntscrt_engine::crop::{Crop, Ratio};
-use ntscrt_engine::preview::{self, PreviewPlan};
+use ntscrt_engine::preview::{self, PreviewPlan, PreviewTarget};
 
 const SIDEBAR_WIDTH: f32 = 330.0;
 
@@ -98,6 +98,7 @@ fn twirl(ui: &mut egui::Ui, open: &mut bool) {
 const PLAYBACK_LAG: usize = 3;
 
 struct Rendered {
+    target: PreviewTarget,
     seq: u64,
     result: Result<Image, String>,
     millis: u128,
@@ -152,9 +153,9 @@ struct App {
     zoom: f32,
     /// Pan in normalized picture space.
     pan: egui::Vec2,
-    /// The preview area's size and the picture's at 100%, in points (for
-    /// the pan limit).
-    preview_extents: (egui::Vec2, egui::Vec2),
+    /// Where the frame actually received from the worker came from.
+    /// A different zoom or pan can already be in flight.
+    texture_target: PreviewTarget,
     compare: bool,
     compare_x: f32,
     dragging_compare: bool,
@@ -179,7 +180,7 @@ struct App {
     crop_drag: Option<(Crop, egui::Pos2)>,
 
     seq: u64,
-    sent: Option<(Settings, PreviewPlan, bool, usize, Option<Crop>, bool)>,
+    sent: Option<(Settings, PreviewPlan, PreviewTarget, usize, Option<Crop>, bool)>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
     /// NTSCRT_PROFILE=1: frames shown, and where their time went, each second.
@@ -272,6 +273,7 @@ struct App {
     /// No graphics adapter can run the effects: what each one did.
     no_device: Option<Vec<String>>,
     launched: Instant,
+    video_memory: recover::VideoMemory,
     memory_noted_at: Option<Instant>,
     /// The clip's frame to come back to when the render thread opens it
     /// again after starting over (it was the playhead; it isn't a new clip).
@@ -292,7 +294,7 @@ impl App {
             let looked_at_all = startup::mode().is_none() && std::env::var_os("WGPU_BACKEND").is_none();
             app.graphics = graphics_ui::GraphicsWindow::new(looked_at_all.then(|| recover::hardware_backends(state)));
         }
-        if let Some(memory) = recover::video_memory() {
+        if let Some(memory) = app.video_memory.query() {
             crash::note("video memory", memory);
         }
         app.apply_launch_hooks();
@@ -305,6 +307,8 @@ impl App {
             if let Ok(look) = Look::parse(&snapshot.look) {
                 app.apply_look(look, snapshot.look_name);
             }
+            // Older snapshots could contain an unedited preset's view.
+            app.integer_scale = snapshot.integer_scale;
             app.notice = notice;
         }
         // What a restart would open, from the first moment.
@@ -333,6 +337,7 @@ impl App {
             remembered_at: Instant::now(),
             no_device: None,
             launched: Instant::now(),
+            video_memory: recover::VideoMemory::default(),
             memory_noted_at: None,
             resume_frame: None,
             shaders: find_shaders(),
@@ -363,7 +368,7 @@ impl App {
             integer_scale: true,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
-            preview_extents: (egui::Vec2::splat(1.0), egui::Vec2::splat(1.0)),
+            texture_target: PreviewTarget::Fit,
             compare: false,
             compare_x: 0.5,
             dragging_compare: false,
@@ -457,6 +462,9 @@ impl App {
         if std::env::var("NTSCRT_ANIMATE").as_deref() == Ok("0") {
             app.animate = false;
         }
+        if std::env::var("NTSCRT_INTEGER_SCALE").as_deref() == Ok("0") {
+            app.integer_scale = false;
+        }
         if let Some(p) = &app.auto_export {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             app.export_format = match ext.as_str() {
@@ -478,7 +486,7 @@ impl App {
         if let Ok(z) = std::env::var("NTSCRT_ZOOM") {
             let v: Vec<f32> = z.split(',').filter_map(|p| p.trim().parse().ok()).collect();
             if let Some(&zoom) = v.first() {
-                app.zoom = zoom.clamp(1.0, 12.0);
+                app.zoom = zoom.clamp(1.0, preview::MAX_ZOOM);
                 app.pan = egui::vec2(v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(0.0));
             }
         }
@@ -511,6 +519,7 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) {
+        crash::note("preview work", "opening");
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         self.sent = None;
@@ -584,6 +593,7 @@ impl App {
         // frames, its cache).
         let _ = self.requests.send(Request::Clear);
         crash::note("picture", "none");
+        crash::note("preview work", "none");
         self.remember_now();
     }
 
@@ -655,6 +665,13 @@ impl App {
     }
 
     fn apply_look(&mut self, look: Look, name: Option<String>) {
+        // Restore the same preview switches as the Mac. Presets without
+        // a view leave the current controls alone.
+        if let Some(view) = look.raw.get("view") {
+            if let Some(on) = view["integerScale"].as_bool() { self.integer_scale = on }
+            if let Some(on) = view["compare"].as_bool() { self.compare = on }
+            if let Some(on) = view["animate"].as_bool() { self.animate = on }
+        }
         if let Some(c) = look.crop {
             self.crop = c;
             self.crop_enabled = true;
@@ -729,9 +746,16 @@ impl App {
     /// The look as Save writes it.
     fn look_json(&mut self) -> String {
         self.ensure_shader();
+        let base = self.look_raw.get_or_insert_with(Map::new);
+        let view = base.entry("view").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(view) = view.as_object_mut() {
+            view.insert("integerScale".into(), self.integer_scale.into());
+            view.insert("compare".into(), self.compare.into());
+            view.insert("animate".into(), self.animate.into());
+        }
         let empty = HashMap::new();
         write_look(
-            self.look_raw.as_ref(),
+            Some(base),
             &LookState {
                 downscale_enabled: self.downscale,
                 downscale_width: self.downscale_width,
@@ -761,10 +785,10 @@ impl App {
     fn remember(&mut self) {
         // (For any later entry in the crash log: the graphics memory in
         // use, now and then. Not with the snapshot: asking Windows is not
-        // free, and the adapters are looked up once: recover::video_memory.)
+        // free, and the adapters are looked up once by recover::VideoMemory.)
         if self.memory_noted_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(15)) {
             self.memory_noted_at = Some(Instant::now());
-            if let Some(memory) = recover::video_memory() {
+            if let Some(memory) = self.video_memory.query() {
                 crash::note("video memory", memory);
             }
         }
@@ -779,10 +803,14 @@ impl App {
     /// seconds before (through 0.30.2 it could come back with nothing).
     fn remember_now(&mut self) {
         self.remembered_at = Instant::now();
-        let snapshot = recover::Snapshot { source: self.source_path.clone().filter(|_| self.source.is_some()), look: self.look_json(), look_name: self.look_name.clone() };
+        let snapshot = recover::Snapshot {
+            source: self.source_path.clone().filter(|_| self.source.is_some()),
+            look: self.look_json(), look_name: self.look_name.clone(), integer_scale: self.integer_scale,
+        };
         if self.remembered.as_ref() != Some(&snapshot) {
             recover::remember(snapshot.clone());
             self.remembered = Some(snapshot);
+            crash::note("integer scale", if self.integer_scale { "on" } else { "off" });
             // The stages in use, for any later entry in the crash log.
             let mut on: Vec<String> = Vec::new();
             if self.crop_enabled { on.push("crop".into()) }
@@ -1327,7 +1355,7 @@ impl App {
         });
     }
 
-    fn palette(&mut self, ui: &mut egui::Ui) {
+    fn palette(&mut self, ui: &mut egui::Ui, input: (u32, u32), drawable: (u32, u32)) {
         // Its own backing: the preview behind it is near-black in either theme.
         let frame = egui::Frame::new().fill(ui.visuals().panel_fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 3));
         if let Some(v) = self.video {
@@ -1354,14 +1382,27 @@ impl App {
         frame.show(ui, |ui| ui.horizontal(|ui| {
             ui.toggle_value(&mut self.compare, "Compare")
                 .on_hover_text("Split the view: the full pipeline on the left, the original on the right. Drag the line to move the split.");
-            ui.toggle_value(&mut self.integer_scale, "Integer scale")
-                .on_hover_text("Snap the picture to whole-pixel multiples, for perfectly even scanlines.");
+            if ui.toggle_value(&mut self.integer_scale, "Integer scale")
+                .on_hover_text("Keep each scanline a whole number of screen pixels tall, even when zooming. Turn off for smooth zoom.").changed() {
+                self.remember_now();
+                crash::graphics_checkpoint("integer scale changed");
+            }
             ui.toggle_value(&mut self.animate, "Live noise")
                 .on_hover_text("Keep tape noise and jitter moving.");
             ui.separator();
             ui.label("Zoom");
+            // Keep a continuous request for small wheel and keyboard steps,
+            // but report the magnification actually drawn on this display.
             let mut pct = self.zoom * 100.0;
-            if ui.add(egui::Slider::new(&mut pct, 100.0..=1200.0).suffix("%").max_decimals(0)).changed() {
+            let integer = self.integer_scale;
+            let plan = preview::plan(input, drawable, integer);
+            let slider = egui::Slider::new(&mut pct, 100.0..=100.0 * preview::MAX_ZOOM)
+                .suffix("%").max_decimals(0)
+                .custom_formatter(move |value, _| {
+                    let (_, zoom) = plan.zoomed(integer, value as f32 / 100.0);
+                    format!("{:.0}", zoom * 100.0)
+                });
+            if ui.add(slider).changed() {
                 self.set_zoom(pct / 100.0);
             }
             if ui.button("Fit").on_hover_text("Back to 100% (or double-click the picture)").clicked() {
@@ -1616,20 +1657,10 @@ impl App {
     }
 
     fn set_zoom(&mut self, z: f32) {
-        self.zoom = z.clamp(1.0, 12.0);
+        self.zoom = z.clamp(1.0, preview::MAX_ZOOM);
         if self.zoom <= 1.0 {
             self.pan = egui::Vec2::ZERO;
         }
-        self.clamp_pan();
-    }
-
-    /// Panning can't bring the picture's edge inside the view's at the
-    /// current zoom (zoomed in, the picture fills the whole preview area).
-    fn clamp_pan(&mut self) {
-        let (view, picture) = self.preview_extents;
-        let x = preview::pan_limit(self.zoom, view.x, picture.x);
-        let y = preview::pan_limit(self.zoom, view.y, picture.y);
-        self.pan = egui::vec2(self.pan.x.clamp(-x, x), self.pan.y.clamp(-y, y));
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
@@ -1690,7 +1721,6 @@ impl App {
         let mut palette_ui = ui.new_child(
             egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(full.min.x + 8.0, avail.max.y + 4.0), full.max)),
         );
-        self.palette(&mut palette_ui);
 
         // The chain input's size: the Downscale's, else the picture's. Sized
         // as the picture, so one field (lines twice as tall as wide) shows at
@@ -1700,25 +1730,31 @@ impl App {
             None => (w, h),
         };
         let ppp = ctx.pixels_per_point();
-        let aspect = input.0 as f32 / input.1 as f32;
-        let mut fit = avail.size();
-        if fit.x / fit.y > aspect { fit.x = fit.y * aspect } else { fit.y = fit.x / aspect }
-        // (No wider or taller than the window's device can hold as a texture.)
-        let drawable = (((fit.x * ppp).floor() as u32).clamp(16, 8192), ((fit.y * ppp).floor() as u32).clamp(16, 8192));
+        // Compute both edges on the actual pixel grid. At 125% or 150%
+        // DPI the available rectangle often begins between pixels.
+        let pixels = |p: egui::Pos2| (p.to_vec2() * ppp).round();
+        let view = pixels(avail.max) - pixels(avail.min);
+        if view.x < 1.0 || view.y < 1.0 {
+            return;
+        }
+        let fit = (view.x / input.0 as f32).min(view.y / input.1 as f32);
+        let fit_pixels = |n| ((n as f32 * fit).round() as u32).clamp(1, 8192);
+        let drawable = (fit_pixels(input.0), fit_pixels(input.1));
+        self.palette(&mut palette_ui, input, drawable);
         let plan = preview::plan(input, drawable, self.integer_scale);
-        // The picture's rect: the display size in pixels, centered, on whole pixels.
-        let center_px = avail.center().to_vec2() * ppp;
-        let min_px = egui::vec2(
-            (center_px.x - plan.display_width as f32 / 2.0).round(),
-            (center_px.y - plan.display_height as f32 / 2.0).round(),
-        );
-        let target = egui::Rect::from_min_size(
-            (min_px / ppp).to_pos2(),
-            egui::vec2(plan.display_width as f32, plan.display_height as f32) / ppp,
-        );
-        let zoomed = self.zoom > 1.001;
-        self.preview_extents = (avail.size(), target.size());
-        self.clamp_pan();
+        let base = (plan.display_width, plan.display_height);
+        let (picture, _) = plan.zoomed(self.integer_scale, self.zoom);
+        let viewport = preview_target(base, picture, view, &mut self.pan);
+        let zoomed = viewport != PreviewTarget::Fit;
+
+        // Every preview texel occupies exactly one screen pixel. Use the
+        // completed frame's dimensions even during a slow resize or seek.
+        let dimensions = |(w, h): (u32, u32)| egui::vec2(w as f32, h as f32);
+        let centered = |size| {
+            let origin = pixels(avail.min) + ((view - dimensions(size)) / 2.0).floor();
+            egui::Rect::from_min_size((origin / ppp).to_pos2(), dimensions(size) / ppp)
+        };
+        let target = centered(base);
 
         // Animate: the frame advances at 30 frames a second with NTSC on and
         // 60 without (the Mac's draw rates), as fast as rendering keeps up.
@@ -1729,6 +1765,13 @@ impl App {
             if self.seq <= self.shown_seq + 1 && self.last_tick.elapsed() >= interval && !self.snapshot_due() {
                 self.frame = self.frame.wrapping_add(1);
                 self.last_tick = Instant::now();
+                // A new receiver time changes the render settings. Advance
+                // it only with the frame, never on every UI repaint.
+                if !self.timeline_open {
+                    if let Some(last) = self.animate_last.replace(self.last_tick) {
+                        self.animate_clock += self.last_tick.duration_since(last).as_secs_f64().min(0.1);
+                    }
+                }
             }
             ctx.request_repaint_after(interval);
         }
@@ -1744,18 +1787,25 @@ impl App {
 
         let settings = self.settings((w, h));
         let crop = self.crop_enabled.then_some(self.crop);
-        let want = (settings, plan, zoomed, self.video_frame, crop, self.compare);
+        let want = (settings, plan, viewport, self.video_frame, crop, self.compare);
         // While playing, ask for the next frame while the last is still on
         // its way (one waiting behind the one being rendered), so the
         // render thread never sits idle waiting for the window.
         let ready = self.playing.is_none() || self.seq <= self.shown_seq + 1;
         if self.sent.as_ref() != Some(&want) && ready {
+            // #41 showed two different CRTs a second apart. Keep the
+            // selected pass in the snapshot before the worker can fail.
+            if self.sent.as_ref().is_some_and(|prev| {
+                prev.0.shader.as_ref().map(|s| &s.preset) != want.0.shader.as_ref().map(|s| &s.preset)
+            }) {
+                self.remember_now();
+            }
             self.seq += 1;
             let _ = self.requests.send(Request::Render {
                 seq: self.seq,
                 settings: want.0.clone(),
                 plan,
-                full: zoomed,
+                target: viewport,
                 frame: self.video_frame,
                 crop,
                 want_source: self.compare,
@@ -1771,23 +1821,22 @@ impl App {
             }
         }
 
-        // Where the picture is drawn: its fit rectangle, or zoomed in, that
-        // rectangle grown about the panned point — past its own shape into
-        // the rest of the preview area, so more of the picture shows without
-        // panning (the Mac's 0.27.5). The painter clips it to the area.
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let shown = if zoomed {
-            let size = target.size() * self.zoom;
-            egui::Rect::from_min_size(target.center() - egui::vec2((0.5 - self.pan.x) * size.x, (0.5 - self.pan.y) * size.y), size)
-        } else {
-            target
-        };
-        // What of it is on screen.
-        let visible = shown.intersect(avail);
         let painter = ui.painter_at(avail);
+        let mut shown = target;
         if let Some(tex) = &self.texture {
-            painter.image(tex.id(), shown, uv, egui::Color32::WHITE);
+            let [w, h] = tex.size();
+            let frame = centered((w as u32, h as u32));
+            painter.image(tex.id(), frame, uv, egui::Color32::WHITE);
+            // Compare still has the complete original. Align it with the
+            // exact crop delivered by the worker, including pan and DPI.
+            shown = match self.texture_target {
+                PreviewTarget::Viewport { picture, origin, .. } =>
+                    egui::Rect::from_min_size(frame.min - dimensions(origin) / ppp, dimensions(picture) / ppp),
+                _ => frame,
+            };
         }
+        let visible = shown.intersect(avail);
         if self.compare {
             if self.source_texture.is_none() {
                 if let Some(img) = &self.source_pixels {
@@ -1864,8 +1913,7 @@ impl App {
                 }
             } else if zoomed {
                 let d = response.drag_delta();
-                self.pan += egui::vec2(d.x / target.width(), d.y / target.height()) / self.zoom;
-                self.clamp_pan();
+                self.pan += (d * ppp) / dimensions(picture);
             }
         }
         if response.drag_stopped() {
@@ -1889,6 +1937,61 @@ impl App {
     }
 }
 
+/// Only ask the GPU for pixels that will be displayed. The sampling
+/// origin is relative to the whole picture, including any clipped rows.
+fn preview_target(base: (u32, u32), picture: (u32, u32), view: egui::Vec2, pan: &mut egui::Vec2) -> PreviewTarget {
+    if picture == base {
+        *pan = egui::Vec2::ZERO;
+        return PreviewTarget::Fit;
+    }
+    fn axis(n: u32, extent: f32, pan: &mut f32) -> (u32, u32) {
+        let visible = n.min(extent as u32).min(8192);
+        let limit = preview::pan_limit(1.0, visible as f32, n as f32);
+        *pan = pan.clamp(-limit, limit);
+        let center = (n - visible) as f32 * 0.5;
+        let start = (center - *pan * n as f32).round() as u32;
+        (start.min(n - visible), visible)
+    }
+    let (x, w) = axis(picture.0, view.x, &mut pan.x);
+    let (y, h) = axis(picture.1, view.y, &mut pan.y);
+    PreviewTarget::Viewport { picture, origin: (x, y), size: (w, h) }
+}
+
+#[test]
+fn ultimate_crt_restores_the_saved_preview_and_signal_path() {
+    let mut app = App::headless();
+    app.integer_scale = false;
+    let look = Look::parse(include_str!("../../../presets/Ultimate CRT.json")).unwrap();
+    app.apply_look(look, None);
+    assert!(app.integer_scale && app.compare && !app.animate);
+    assert!(app.crt && app.ntsc && app.glitch_enabled);
+    assert_eq!(CRT_SHADERS[app.shader].0, "royale");
+    assert_eq!(app.glitch_values.get("rf"), 1.0);
+    assert!(!app.glitch_values.vcr());
+    app.compare = false;
+    let saved = Look::parse(&app.look_json()).unwrap();
+    assert_eq!(saved.raw["view"]["compare"], false);
+    assert_eq!(saved.raw["view"]["integerScale"], true);
+}
+
+#[test]
+fn zoom_crops_on_device_pixels_and_stops_at_the_picture_edges() {
+    let plan = preview::plan((384, 384), (1492, 1492), true);
+    let fit = (plan.display_width, plan.display_height);
+    let view = egui::vec2(1884.0, 1492.0);
+    let (picture, _) = plan.zoomed(true, 2.4537266);
+    let mut pan = egui::Vec2::ZERO;
+    assert_eq!(preview_target(fit, picture, view, &mut pan), PreviewTarget::Viewport {
+        picture: (1920, 1920), origin: (18, 214), size: (1884, 1492),
+    });
+    pan = egui::vec2(1.0, -1.0);
+    assert_eq!(preview_target(fit, picture, view, &mut pan), PreviewTarget::Viewport {
+        picture, origin: (0, 428), size: (1884, 1492),
+    });
+    assert_eq!(preview_target(fit, fit, view, &mut pan), PreviewTarget::Fit);
+    assert_eq!(pan, egui::Vec2::ZERO);
+}
+
 /// egui-wgpu replaces the GPU texture on every full set(), even when the
 /// dimensions didn't change. An update at the origin reuses that allocation.
 fn update_picture(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, image: egui::ColorImage, options: egui::TextureOptions) {
@@ -1900,6 +2003,38 @@ fn update_picture(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, n
 }
 
 #[test]
+fn live_noise_repaints_do_not_rerender_the_same_still_frame() {
+    let ctx = egui::Context::default();
+    let (requests, rx) = channel();
+    let mut app = App::base(requests, channel().1, &ctx, true);
+    app.source = Some(("test".into(), 640, 480));
+    app.original_size = Some((640, 480));
+    app.digital_enabled = true;
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut paint = |app: &mut App| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 780.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
+        rx.try_iter().filter(|r| matches!(r, Request::Render { .. })).count()
+    };
+    for integer in [true, false] {
+        app.integer_scale = integer;
+        app.last_tick = Instant::now() - Duration::from_secs(1);
+        assert!(paint(&mut app) > 0);
+        app.shown_seq = app.seq;
+        app.last_tick = Instant::now() + Duration::from_secs(10);
+        for _ in 0..5 {
+            assert_eq!(paint(&mut app), 0);
+        }
+        app.compare = !app.compare;
+        assert_eq!(paint(&mut app), 1, "an actual change still renders immediately");
+        app.shown_seq = app.seq;
+    }
+}
+
+#[test]
 fn playback_updates_in_place_and_resizes_only_when_needed() {
     let ctx = egui::Context::default();
     let mut slot = None;
@@ -1907,8 +2042,9 @@ fn playback_updates_in_place_and_resizes_only_when_needed() {
         let image = egui::ColorImage::filled([width, 32], egui::Color32::BLACK);
         update_picture(&ctx, &mut slot, "preview", image, egui::TextureOptions::NEAREST);
         let id = slot.as_ref().unwrap().id();
-        let delta = ctx.tex_manager().write().take_delta();
+        let mut delta = ctx.tex_manager().write().take_delta();
         assert_eq!(delta.set[&id][0].pos, pos);
+        delta.clear();
     }
 }
 
@@ -1981,7 +2117,7 @@ impl eframe::App for App {
         }
         let events: Vec<Event> = self.events.try_iter().collect();
         for e in events {
-            let (seq, result, millis) = match e {
+            let (seq, target, result, millis) = match e {
                 Event::Adapter(a) => {
                     self.adapter = a;
                     crash::graphics_checkpoint("preview device ready");
@@ -2054,7 +2190,7 @@ impl eframe::App for App {
                     self.source = None;
                     continue;
                 }
-                Event::Rendered { seq, result, millis, source, frame } => {
+                Event::Rendered { seq, target, result, millis, source, frame } => {
                     // The Digital video stage needs every frame in order,
                     // so a codec slower than real time can't catch up by
                     // skipping: the clock waits for it, and playback slows
@@ -2090,10 +2226,10 @@ impl eframe::App for App {
                         update_picture(&ctx, &mut self.source_texture, "original", color, egui::TextureOptions::LINEAR);
                         self.source_pixels = Some(src);
                     }
-                    (seq, result, millis)
+                    (seq, target, result, millis)
                 }
             };
-            let r = Rendered { seq, result, millis };
+            let r = Rendered { seq, target, result, millis };
             match r.result {
                 Ok(img) => {
                     let upload = Instant::now();
@@ -2102,6 +2238,7 @@ impl eframe::App for App {
                     if let Some(p) = &mut self.profile {
                         p.shown(r.millis as f64, upload.elapsed().as_secs_f64() * 1000.0, self.sent_at.elapsed().as_secs_f64() * 1000.0);
                     }
+                    self.texture_target = r.target;
                     self.graphics.preview_worked();
                     self.shown_seq = r.seq;
                     self.status = format!("{} × {}, rendered in {} ms", img.width, img.height, r.millis);
@@ -2136,15 +2273,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(at - Instant::now());
             }
         }
-        // The receiver's wall clock while Live noise runs on a still (steps
-        // capped, so a stall doesn't read as a jump and re-simulate).
-        let running = self.animate && self.video.is_none() && !self.timeline_open && !self.snapshot_due();
-        if running {
-            if let Some(last) = self.animate_last {
-                self.animate_clock += last.elapsed().as_secs_f64().clamp(0.0, 0.1);
-            }
-            self.animate_last = Some(Instant::now());
-        } else {
+        if !self.animate || self.video.is_some() || self.timeline_open || self.snapshot_due() {
             self.animate_last = None;
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).find(|p| !p.as_os_str().is_empty()));
@@ -2383,6 +2512,19 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
+    // A stall may never reach a panic handler. Keep a bounded record of
+    // acquisition timeouts, leaving egui's surface recovery policy intact.
+    let on_status = options.wgpu_options.on_surface_status.clone();
+    let timeouts = std::sync::atomic::AtomicUsize::new(0);
+    options.wgpu_options.on_surface_status = Arc::new(move |status| {
+        if matches!(status, eframe::wgpu::CurrentSurfaceTexture::Timeout) {
+            let count = timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                crash::graphics_checkpoint(&format!("window surface acquisition timed out ({count} this run)"));
+            }
+        }
+        on_status(status)
+    });
     // Explicit choices load only that backend. In Automatic the window
     // and engine both prefer DirectX 12 on Intel UHD (issue #41).
     if std::env::var_os("WGPU_BACKEND").is_none() {

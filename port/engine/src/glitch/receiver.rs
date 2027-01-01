@@ -39,6 +39,23 @@ pub mod timing {
     pub const BURST_Q: f64 = -0.8386705679454240;
     /// Burst amplitude (20 IRE) on the decoder's luma scale.
     pub const BURST_AMPLITUDE: f64 = 20.0 / 92.5;
+    // Smoothstep traverses 10–90% in 0.6084 of its full width. Keep the
+    // burst ramps and sample positions in sync with glitch_gate.
+    const BURST_HALF_EDGE: f64 = 0.300 / (2.0 * 0.6084);
+    const GATE_SAMPLES: usize = 16;
+    pub const PORCH_CENTER: f64 = 8.6;
+
+    pub(super) fn burst_in_gate(offset: f64) -> f64 {
+        let step = (GATE_END - GATE_START) / GATE_SAMPLES as f64;
+        let mut sum = 0.0;
+        for i in 0..GATE_SAMPLES {
+            let u = offset + GATE_START + (i as f64 + 0.5) * step;
+            let d = (u - BURST_START).min(BURST_END - u);
+            let t = (0.5 + d / (2.0 * BURST_HALF_EDGE)).clamp(0.0, 1.0);
+            sum += t * t * (3.0 - 2.0 * t);
+        }
+        sum * step / (BURST_END - BURST_START)
+    }
 }
 use timing as T;
 
@@ -113,7 +130,8 @@ pub struct Row {
     pub hum_ire: f32,
     /// Share of the burst reaching the TV (the VCR's color killer can stop it).
     pub burst_scale: f32,
-    pub pad0: f32,
+    /// Noise at the black-level key, including FM loss at that point.
+    pub porch_noise_ire: f32,
     pub gate_shift: f32,
     pub pad1: f32,
     pub pad2: f32,
@@ -130,6 +148,7 @@ pub struct FieldPlan {
     pub chroma_gain: f32,
     pub killer: f32,
     pub color_on: bool,
+    pub color_envelope: f32,
     pub picture_gain: f32,
     pub cc_bits: u32,
     pub field_index: u32,
@@ -228,9 +247,11 @@ struct Knobs {
     dropout_compensation: bool,
     captions: bool,
     gate_alpha: f64,
+    clamp_alpha: f64,
     chroma_alpha: f64,
     acc_gamma: f64,
     killer_kappa: f64,
+    color_alpha: f64,
 }
 
 impl Knobs {
@@ -280,9 +301,11 @@ impl Knobs {
             dropout_compensation: settings.flag("dropout_compensation"),
             captions: settings.flag("closed_captions"),
             gate_alpha: 1.0 - (-1.0 / (6.0 * s)).exp(),
+            clamp_alpha: 1.0 - (-1.0 / (2.0 * s)).exp(),
             chroma_alpha: 1.0 - (-1.0 / (4.0 * s)).exp(),
             acc_gamma: 1.0 - (-1.0 / (8.0 * s)).exp(),
             killer_kappa: 1.0 - (-1.0 / (15.0 * s)).exp(),
+            color_alpha: 1.0 - (-1.0 / (2.0 * s)).exp(),
         }
     }
 }
@@ -290,14 +313,19 @@ impl Knobs {
 /// Public view of the knob constants the GPU stage needs.
 pub struct DrawConstants {
     pub agc: f64,
+    pub clamp_alpha: f64,
     pub chroma_alpha: f64,
     pub acc_gamma: f64,
     pub killer_kappa: f64,
+    pub color_alpha: f64,
 }
 
 pub fn draw_constants(settings: &GlitchSettings, raster: &Raster) -> DrawConstants {
     let k = Knobs::new(settings, raster);
-    DrawConstants { agc: k.agc, chroma_alpha: k.chroma_alpha, acc_gamma: k.acc_gamma, killer_kappa: k.killer_kappa }
+    DrawConstants {
+        agc: k.agc, clamp_alpha: k.clamp_alpha, chroma_alpha: k.chroma_alpha,
+        acc_gamma: k.acc_gamma, killer_kappa: k.killer_kappa, color_alpha: k.color_alpha,
+    }
 }
 
 /// The TV's color reference: oscillator phase, ACC gain, color killer.
@@ -307,11 +335,12 @@ struct ChromaReference {
     gain: f64,
     killer: f64,
     color_on: bool,
+    envelope: f64,
 }
 
 impl ChromaReference {
     fn new() -> Self {
-        Self { phase: 0.0, gain: 1.0, killer: 1.0, color_on: true }
+        Self { phase: 0.0, gain: 1.0, killer: 1.0, color_on: true, envelope: 1.0 }
     }
     fn step(&mut self, gi: f64, gq: f64, k: &Knobs) {
         let b0 = T::BURST_AMPLITUDE;
@@ -326,14 +355,23 @@ impl ChromaReference {
         }
         let (c2, s2) = ((-self.phase).cos(), (-self.phase).sin());
         let in_phase = (gi * c2 - gq * s2) * T::BURST_I + (gi * s2 + gq * c2) * T::BURST_Q;
-        self.gain += k.acc_gamma * (b0 / in_phase.max(0.25 * b0) - self.gain);
-        self.gain = self.gain.clamp(0.3, 3.0);
-        self.killer += k.killer_kappa * ((in_phase / b0).clamp(-1.0, 1.0) - self.killer);
+        // Hold through a missed key, then relax to unity while muted.
+        // A coherent burst charges the detector faster than it discharges.
+        let level = in_phase / b0;
+        if level > 0.3 {
+            let stored = 1.0 / self.gain;
+            let alpha = if level > stored { k.color_alpha } else { k.acc_gamma };
+            self.gain = (1.0 / (stored + alpha * (level - stored))).clamp(0.3, 3.0);
+        } else if !self.color_on {
+            self.gain += k.acc_gamma * (1.0 - self.gain);
+        }
+        self.killer += k.killer_kappa * (level.clamp(-1.0, 1.0) - self.killer);
         if self.color_on && self.killer < 0.3 {
             self.color_on = false;
         } else if !self.color_on && self.killer > 0.5 {
             self.color_on = true;
         }
+        self.envelope += k.color_alpha * ((if self.color_on { 1.0 } else { 0.0 }) - self.envelope);
     }
 }
 
@@ -744,22 +782,29 @@ impl Simulator {
         };
         let first = scan_start + offset;
 
+        let gate_center = (T::GATE_START + T::GATE_END) * 0.5;
         let rows: Vec<Row> = (0..a)
             .map(|y| {
                 let tv_line = first + y;
                 let tau = tv_line as f64 * h + self.logged_theta(tv_line);
                 let (j, u0) = self.signal_line(tau);
+                let gate = self.logged_gate(tv_line);
+                let len = h + self.timebase_error(j + 1) - self.timebase_error(j);
+                // Flyback can start on one tape line and key the burst on
+                // the next. Match the center of the GPU's gate.
+                let key = u0 + gate + gate_center;
+                let burst_line = if key >= len { j + 1 } else if key < 0.0 { j - 1 } else { j };
                 Row {
                     u0: u0 as f32,
                     field_line: posmod(j, self.l as i64) as i32,
                     len_prev: (h + self.timebase_error(j) - self.timebase_error(j - 1)) as f32,
-                    len_cur: (h + self.timebase_error(j + 1) - self.timebase_error(j)) as f32,
+                    len_cur: len as f32,
                     len_next: (h + self.timebase_error(j + 2) - self.timebase_error(j + 1)) as f32,
                     noise_ire: k.sigma as f32,
                     hum_ire: self.hum(tau) as f32,
-                    burst_scale: (self.burst_surviving(j) * k.burst_gain) as f32,
-                    pad0: 0.0,
-                    gate_shift: self.logged_gate(tv_line) as f32,
+                    burst_scale: (self.burst_surviving(burst_line) * k.burst_gain) as f32,
+                    porch_noise_ire: self.porch_noise(j, u0 + gate, len) as f32,
+                    gate_shift: gate as f32,
                     pad1: 0.0,
                     pad2: 0.0,
                 }
@@ -775,14 +820,11 @@ impl Simulator {
                 continue;
             }
             let tau = tv_line as f64 * h + self.logged_theta(tv_line);
-            let (j, u0) = self.signal_line(tau);
+            let (j, u) = self.signal_line(tau + self.logged_gate(tv_line) + gate_center);
             let jf = posmod(j, self.l as i64) as usize;
             let (mut gi, mut gq) = (0.0, 0.0);
-            let g0 = u0 + self.logged_gate(tv_line);
             if self.raster.has_burst(jf) {
-                let lo = (g0 + T::GATE_START).max(T::BURST_START);
-                let hi = (g0 + T::GATE_END).min(T::BURST_END);
-                let overlap = (hi - lo).max(0.0) / (T::BURST_END - T::BURST_START);
+                let overlap = T::burst_in_gate(u - gate_center);
                 let amp = T::BURST_AMPLITUDE * overlap * k.agc * self.burst_surviving(j) * k.burst_gain;
                 gi = amp * T::BURST_I;
                 gq = amp * T::BURST_Q;
@@ -805,6 +847,7 @@ impl Simulator {
             chroma_gain: chroma.gain as f32,
             killer: chroma.killer as f32,
             color_on: chroma.color_on,
+            color_envelope: chroma.envelope as f32,
             picture_gain: k.agc as f32,
             cc_bits: self.caption_bits(signal_field),
             field_index: scan_start as u32,
@@ -1110,8 +1153,26 @@ impl Simulator {
         if !self.knobs.vcr {
             return 0.0;
         }
+        self.fm_loss(j, 2.0, self.tape_format().system.sync_tip_mhz())
+    }
+
+    /// The clamp key may wrap onto the next line. A key that has drifted
+    /// into the picture already includes the tape noise in that picture.
+    fn porch_noise(&self, j: i64, gate: f64, line_length: f64) -> f64 {
+        let center = gate + T::PORCH_CENTER;
+        let next = center >= line_length;
+        let u = if next { center - line_length } else { center };
+        if !self.knobs.vcr || !(0.0..T::ACTIVE_START).contains(&u) {
+            return self.knobs.sigma;
+        }
         let system = self.tape_format().system;
-        let (own, cross) = self.carrier_with(j, 2.0, system.sync_tip_mhz(), !self.knobs.dropout_compensation);
+        let mhz = system.sync_tip_mhz() + if u < T::SYNC { 0.0 } else { 40.0 / 140.0 * system.deviation_mhz() };
+        self.noise_sigma(self.fm_loss(if next { j + 1 } else { j }, u, mhz))
+    }
+
+    fn fm_loss(&self, j: i64, u: f64, mhz: f64) -> f64 {
+        let system = self.tape_format().system;
+        let (own, cross) = self.carrier_with(j, u, mhz, !self.knobs.dropout_compensation);
         let noise = 10f64.powf(-carrier_to_noise_db(system) / 10.0) * self.knobs.transport.format.noise_scale().powi(2);
         let envelope = (own - cross).max(0.0);
         let cnr = 10.0 * ((envelope * envelope).max(1e-12) / noise).log10();
@@ -1356,9 +1417,51 @@ mod tests {
             assert!(row.u0.abs() < 1e-3, "row {y} slid by {} µs", row.u0);
             assert_eq!(row.field_line as usize, 20 + y, "row {y} shows signal line {}", row.field_line);
             assert_eq!((row.noise_ire, row.hum_ire, row.burst_scale), (0.0, 0.0, 1.0));
+            assert_eq!(row.porch_noise_ire, 0.0);
         }
         assert!(plan.vcr.is_none());
         assert!(plan.color_on);
+        assert_eq!(plan.color_envelope, 1.0);
+    }
+
+    #[test]
+    fn clean_playback_keys_the_burst_on_the_next_line() {
+        // A few ns of tape jitter can put flyback on the preceding line.
+        // Missing the next burst used to triple gain at the top of the field.
+        let mut s = GlitchSettings::default();
+        s.values.insert("vcr".into(), 1.0);
+        let mut sim = Simulator::new(Raster::new(720, 480));
+        sim.advance(1.0, &s);
+        let plan = sim.plan();
+        assert!(plan.rows[0].u0 > 63.0);
+        assert!((plan.chroma_gain - 1.0).abs() < 1e-5);
+        assert!((plan.killer - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn color_drops_out_and_recovers_over_several_lines() {
+        let k = Knobs::new(&GlitchSettings::default(), &Raster::new(320, 240));
+        let mut reference = ChromaReference::new();
+        let burst = |r: &mut ChromaReference, level: f64| {
+            let amp = level * T::BURST_AMPLITUDE;
+            r.step(amp * T::BURST_I, amp * T::BURST_Q, &k);
+        };
+        for _ in 0..48 { burst(&mut reference, 0.75); }
+        assert!((0.75 * reference.gain - 1.0).abs() < 0.01);
+        burst(&mut reference, 1.0);
+        assert!((1.05..1.29).contains(&reference.gain));
+        let held = reference.gain;
+        burst(&mut reference, 0.0);
+        assert_eq!(reference.gain, held);
+        for _ in 0..48 { burst(&mut reference, 0.0); }
+        assert!(!reference.color_on && reference.envelope < 0.001);
+        for _ in 0..24 {
+            burst(&mut reference, 1.0);
+            if reference.color_on { break; }
+        }
+        assert!(reference.color_on && reference.envelope > 0.0 && reference.envelope < 0.5);
+        for _ in 0..24 { burst(&mut reference, 1.0); }
+        assert!((reference.gain * reference.envelope - 1.0).abs() < 0.01);
     }
 
     #[test]

@@ -29,6 +29,27 @@ public enum NTSCTiming {
     /// Burst amplitude (20 IRE) on the decoder's luma scale (black 7.5 IRE
     /// to white 100 IRE spans 0…1).
     public static let burstAmplitude = 20.0 / 92.5
+
+    // NTSC edges, in µs. A cubic smoothstep traverses 10–90% in
+    // 0.6084 of its full width. Sync times denote halfway points.
+    static let syncHalfEdge = 0.140 / (2 * 0.6084)
+    static let blankingEdge = 0.140 / 0.6084
+    static let burstHalfEdge = 0.300 / (2 * 0.6084)
+    static let gateSamples = 16
+
+    /// Match the burst detector used on the visible lines in glitch_gate.
+    /// The two ramps have equal area losses and gains when fully in gate.
+    static func burstInGate(offset: Double) -> Double {
+        let step = (gateEnd - gateStart) / Double(gateSamples)
+        var sum = 0.0
+        for i in 0..<gateSamples {
+            let u = offset + gateStart + (Double(i) + 0.5) * step
+            let d = min(u - burstStart, burstEnd - u)
+            let t = min(1, max(0, 0.5 + d / (2 * burstHalfEdge)))
+            sum += t * t * (3 - 2 * t)
+        }
+        return sum * step / (burstEnd - burstStart)
+    }
 }
 
 /// The simulated set's raster: the chain input's rows are its active lines,
@@ -101,12 +122,14 @@ public struct GlitchRow: Equatable {
     public var lenNext: Float
     /// Reception (antenna) noise on this line, IRE RMS.
     public var noiseIRE: Float
-    /// Mains hum on this line, IRE.
+    /// Residual mains hum in the set's video amplifier, IRE.
     public var humIRE: Float
     /// Fraction of the burst reaching the TV (the VCR's color killer can
     /// stop it).
     public var burstScale: Float
-    var pad0: Float = 0
+    /// Noise at the black-level sampling gate, including any FM loss at
+    /// that point on the tape. The aperture averages this down on the GPU.
+    var porchNoiseIRE: Float = 0
     /// Where the burst gate sits relative to the scan line start (µs). The
     /// gate is keyed from a fast phase loop that follows the incoming sync,
     /// so it stays on the burst through a slow or standing phase error (a
@@ -124,11 +147,12 @@ public struct GlitchFieldPlan {
     public var vcr: VcrFieldPlan?
     /// Color reference state entering the first visible row: the phase
     /// error of the TV's 3.58 MHz oscillator (rad), the ACC gain, the
-    /// color killer's integrator and its on/off state.
+    /// color killer's integrator, switch and output level.
     public var chromaPhase: Float
     public var chromaGain: Float
     public var killer: Float
     public var colorOn: Bool
+    public var colorEnvelope: Float = 1
     /// Signal amplitude after AGC (falls only on very weak signals).
     public var pictureGain: Float
     public var ccBits: UInt32
@@ -239,6 +263,7 @@ public final class ReceiverSimulator {
     private var lumpCache: [(seed: UInt64, lumps: [(size: Double, phase: Double)])] = []
     /// When the recording with rainbow noise started (seconds): the moment
     /// Rainbow noise was switched on, so a keyframe can start it at a cut.
+    private var recordingStart: Double?
     private var rainbowStart: Double?
     private var rainbowTable: (noise: RainbowNoise, table: [Double])?
     /// Within-field line where a healthy, locked set's vertical oscillator
@@ -262,9 +287,12 @@ public final class ReceiverSimulator {
         reset()
     }
 
-    /// Back to a freshly started set, `warmup` seconds before time zero.
-    public func reset() {
-        r = 0
+    /// Back to a freshly started set. Field zero is `warmup` seconds
+    /// before time zero. A random-access host can start the same warm-up
+    /// further along the tape, preserving the signal clock and positions of
+    /// defects without having to play the entire tape to get there.
+    public func reset(atField field: Int64 = 0) {
+        r = field * Int64(L)
         theta = 0
         integ = 0
         vPhase = 0
@@ -273,9 +301,10 @@ public final class ReceiverSimulator {
         gateErr = 0
         triggers.removeAll()
         for i in thetaLog.indices { thetaLog[i] = 0; gateLog[i] = 0 }
-        deck.reset(atField: 0)
+        deck.reset(atField: field)
         transport.reset()
         foldCache = []
+        recordingStart = nil
         rainbowStart = nil
     }
 
@@ -296,6 +325,7 @@ public final class ReceiverSimulator {
         fileprivate let thetaLog: [Double]
         fileprivate let deck: DeckSimulator.Snapshot
         fileprivate let transport: TransportSimulator.Snapshot
+        fileprivate let recordingStart: Double?
         fileprivate let rainbowStart: Double?
     }
 
@@ -306,7 +336,7 @@ public final class ReceiverSimulator {
         Snapshot(time: moment ?? time, r: r, theta: theta, integ: integ, vPhase: vPhase, vInteg: vInteg,
                  vAbove: vAbove, gateErr: gateErr, gateLog: gateLog,
                  triggers: triggers, thetaLog: thetaLog, deck: deck.snapshot(),
-                 transport: transport.snapshot(), rainbowStart: rainbowStart)
+                 transport: transport.snapshot(), recordingStart: recordingStart, rainbowStart: rainbowStart)
     }
 
     public func restore(_ s: Snapshot) {
@@ -316,6 +346,7 @@ public final class ReceiverSimulator {
         deck.restore(s.deck)
         transport.restore(s.transport)
         foldCache = []
+        recordingStart = s.recordingStart
         rainbowStart = s.rainbowStart
     }
 
@@ -325,8 +356,10 @@ public final class ReceiverSimulator {
         let k = Knobs(settings, raster: raster)
         if k.tape != knobs.tape || k.transport.format != knobs.transport.format { foldCache = [] }
         knobs = k
-        // The recording starts when Rainbow noise is switched on (at time
-        // zero, if it was on from the start).
+        // An edit and sustained rainbow noise have independent triggers.
+        // Both can start at time zero, after the receiver warmup.
+        if !k.transport.recordingStart { recordingStart = nil }
+        else if recordingStart == nil { recordingStart = self.time < 0 ? 0 : time }
         if k.rainbow == nil { rainbowStart = nil }
         else if rainbowStart == nil { rainbowStart = max(0, self.time) }
         deck.update(settings)
@@ -507,22 +540,30 @@ public final class ReceiverSimulator {
             : (drawn.last ?? (lastDrawn - offset - Int64(A) + 1)) - Int64(back * L)
         let first = scanStart + offset
 
+        let gateCenter = (NTSCTiming.gateStart + NTSCTiming.gateEnd) * 0.5
         var rows: [GlitchRow] = []
         rows.reserveCapacity(A)
         for y in 0..<A {
             let tvLine = first + Int64(y)
             let tau = Double(tvLine) * H + loggedTheta(tvLine)
             let (j, u0) = signalLine(at: tau)
+            let gate = loggedGate(tvLine)
+            let len = H + timebaseError(j + 1) - timebaseError(j)
+            // Flyback can start on one tape line and key the burst on
+            // the next. Use the same line as the center of glitch_gate.
+            let key = u0 + gate + gateCenter
+            let burstLine = key >= len ? j + 1 : (key < 0 ? j - 1 : j)
             rows.append(GlitchRow(
                 u0: Float(u0),
                 fieldLine: Int32(posmod(j, Int64(L))),
                 lenPrev: Float(H + timebaseError(j) - timebaseError(j - 1)),
-                lenCur: Float(H + timebaseError(j + 1) - timebaseError(j)),
+                lenCur: Float(len),
                 lenNext: Float(H + timebaseError(j + 2) - timebaseError(j + 1)),
                 noiseIRE: Float(k.sigma),
                 humIRE: Float(hum(atSignalTime: tau)),
-                burstScale: Float(burstSurviving(j) * k.burstGain),
-                gateShift: Float(loggedGate(tvLine))))
+                burstScale: Float(burstSurviving(burstLine) * k.burstGain),
+                porchNoiseIRE: Float(porchNoise(j, gate: u0 + gate, lineLength: len)),
+                gateShift: Float(gate)))
         }
 
         // Settle the color reference over the blanking lines just above
@@ -538,14 +579,13 @@ public final class ReceiverSimulator {
             // drag the color loop off every field.
             if inRetrace(tvLine) { continue }
             let tau = Double(tvLine) * H + loggedTheta(tvLine)
-            let (j, u0) = signalLine(at: tau)
+            // Flyback may begin just before the preceding line ends.
+            // Resolve the line at the center of the key, as on the GPU.
+            let (j, u) = signalLine(at: tau + loggedGate(tvLine) + gateCenter)
             let jf = Int(posmod(j, Int64(L)))
             var gi = 0.0, gq = 0.0
-            let g0 = u0 + loggedGate(tvLine)
             if raster.hasBurst(fieldLine: jf) {
-                let lo = max(g0 + NTSCTiming.gateStart, NTSCTiming.burstStart)
-                let hi = min(g0 + NTSCTiming.gateEnd, NTSCTiming.burstEnd)
-                let overlap = max(0, hi - lo) / (NTSCTiming.burstEnd - NTSCTiming.burstStart)
+                let overlap = NTSCTiming.burstInGate(offset: u - gateCenter)
                 let amp = NTSCTiming.burstAmplitude * overlap * k.agc * burstSurviving(j) * k.burstGain
                 gi = amp * NTSCTiming.burstI
                 gq = amp * NTSCTiming.burstQ
@@ -568,6 +608,7 @@ public final class ReceiverSimulator {
             chromaGain: Float(chroma.gain),
             killer: Float(chroma.killer),
             colorOn: chroma.colorOn,
+            colorEnvelope: Float(chroma.envelope),
             pictureGain: Float(k.agc),
             ccBits: captionBits(field: signalField),
             fieldIndex: UInt32(truncatingIfNeeded: scanStart),
@@ -859,7 +900,30 @@ public final class ReceiverSimulator {
     /// a clog — outlasts it.
     func signalLoss(_ j: Int64) -> Double {
         guard knobs.vcr else { return 0 }
-        let c = carrier(j, u: 2.0, mhz: tapeFormat.system.syncTipMHz, flakes: !knobs.dropoutCompensation)
+        return fmLoss(j, u: 2.0, mhz: tapeFormat.system.syncTipMHz)
+    }
+
+    // A clamp keyed just after burst. Three whole subcarrier cycles reject
+    // residual chroma. The width and the two-line settling time describe
+    // this particular set, not a requirement of NTSC.
+    static let porchCenter = 8.6
+    static let porchWidth = 3 / NTSCTiming.subcarrierMHz
+
+    private func porchNoise(_ j: Int64, gate: Double, lineLength: Double) -> Double {
+        guard knobs.vcr else { return knobs.sigma }
+        // The key can wrap onto the next signal line. If it has drifted
+        // onto the picture, that already contains the tape's noise.
+        let center = gate + Self.porchCenter
+        let next = center >= lineLength
+        let u = next ? center - lineLength : center
+        guard u >= 0, u < NTSCTiming.activeStart else { return knobs.sigma }
+        let sys = tapeFormat.system
+        let mhz = sys.syncTipMHz + (u < NTSCTiming.sync ? 0 : 40.0 / 140 * sys.deviationMHz)
+        return noiseSigma(loss: fmLoss(next ? j + 1 : j, u: u, mhz: mhz))
+    }
+
+    private func fmLoss(_ j: Int64, u: Double, mhz: Double) -> Double {
+        let c = carrier(j, u: u, mhz: mhz, flakes: !knobs.dropoutCompensation)
         let noise = pow(10, -VcrChannel.carrierToNoiseDB(tapeFormat.system) / 10) * pow(knobs.transport.format.noiseScale, 2)
         let envelope = max(0, c.own - c.crosstalk)
         let cnr = 10 * log10(max(1e-12, envelope * envelope) / noise)
@@ -930,6 +994,9 @@ public final class ReceiverSimulator {
             }
         }
         var plan = VcrFieldPlan(lines: lines, tape: k.tape, deck: k.deck, format: fmt)
+        if let start = recordingStart, time - start < 1 {
+            plan.recordingStart = start
+        }
         if let old {
             plan.oldAmount = old.noise.amount
             plan.oldTime = Float(fieldTime(f * Int64(L)) - Self.warmup - old.start)
@@ -1130,10 +1197,13 @@ struct Knobs {
     let captions: Bool
     /// Burst-key loop rate per raster line (~6 NTSC lines).
     let gateAlpha: Double
+    /// Black-level clamp charge per raster line (two NTSC lines to 63%).
+    let clampAlpha: Double
     // Color reference loop rates, per raster line.
     let chromaAlpha: Double
     let accGamma: Double
     let killerKappa: Double
+    let colorAlpha: Double
 
     init(_ settings: GlitchSettings, raster: ReceiverRaster) {
         self.settings = settings
@@ -1193,9 +1263,11 @@ struct Knobs {
         rainbow = RainbowNoise(settings)
         captions = settings.flag("closed_captions")
         gateAlpha = 1 - exp(-1 / (6 * s))
+        clampAlpha = 1 - exp(-1 / (2 * s))
         chromaAlpha = 1 - exp(-1 / (4 * s))
         accGamma = 1 - exp(-1 / (8 * s))
         killerKappa = 1 - exp(-1 / (15 * s))
+        colorAlpha = 1 - exp(-1 / (2 * s))
     }
 }
 
@@ -1208,6 +1280,7 @@ struct ChromaReference {
     var gain = 1.0
     var killer = 1.0
     var colorOn = true
+    var envelope = 1.0
 
     mutating func step(_ gi: Double, _ gq: Double, k: Knobs) {
         let b0 = NTSCTiming.burstAmplitude
@@ -1223,11 +1296,22 @@ struct ChromaReference {
         }
         let c2 = cos(-phase), s2 = sin(-phase)
         let inPhase = (gi * c2 - gq * s2) * NTSCTiming.burstI + (gi * s2 + gq * c2) * NTSCTiming.burstQ
-        gain += k.accGamma * (b0 / max(inPhase, 0.25 * b0) - gain)
-        gain = min(3, max(0.3, gain))
-        killer += k.killerKappa * (min(1, max(-1, inPhase / b0)) - killer)
+        // Only a coherent burst can charge the ACC detector. Hold through
+        // a missed key, then relax toward unity while muted. A returning
+        // strong burst charges the peak detector faster than it discharges.
+        let level = inPhase / b0
+        if level > 0.3 {
+            let stored = 1 / gain
+            let alpha = level > stored ? k.colorAlpha : k.accGamma
+            gain = min(3, max(0.3, 1 / (stored + alpha * (level - stored))))
+        } else if !colorOn {
+            gain += k.accGamma * (1 - gain)
+        }
+        killer += k.killerKappa * (min(1, max(-1, level)) - killer)
         if colorOn, killer < 0.3 { colorOn = false }
         else if !colorOn, killer > 0.5 { colorOn = true }
+        // The switch has hysteresis. Its bias takes a few lines to settle.
+        envelope += k.colorAlpha * ((colorOn ? 1 : 0) - envelope)
     }
 }
 

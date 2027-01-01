@@ -506,6 +506,155 @@ final class VcrPlaybackTests: XCTestCase {
         XCTAssertLessThan(same(flaws, flawsLater, over: 0.3), 0.5, "flaws don't (0.26)")
     }
 
+    func testColorLoopTracksAcrossThePhaseBoundaryInEitherDirection() throws {
+        let src = VcrStage.metalSource + """
+
+        kernel void phaseProbe(device float* out [[buffer(0)]]) {
+            float d = M_PI_F / 180.0f;
+            out[0] = followBurst(179*d, -179*d) / d;
+            out[1] = followBurst(-179*d, 179*d) / d;
+            out[2] = followBurst(0, 100*d) / d;
+            float phase = 179*d;
+            for (int i = 0; i < 12; i++) phase = followBurst(phase, -179*d);
+            out[3] = phase / d;
+        }
+        """
+        let device = context.device
+        let lib = try device.makeLibrary(source: src, options: nil)
+        let fn = try XCTUnwrap(lib.makeFunction(name: "phaseProbe"))
+        let pipeline = try device.makeComputePipelineState(function: fn)
+        let buf = try XCTUnwrap(device.makeBuffer(length: 4 * MemoryLayout<Float>.stride, options: .storageModeShared))
+        let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(buf, offset: 0, index: 0)
+        let size = MTLSize(width: 1, height: 1, depth: 1)
+        enc.dispatchThreads(size, threadsPerThreadgroup: size)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let p = buf.contents().bindMemory(to: Float.self, capacity: 4)
+        XCTAssertEqual(p[0], 179.7, accuracy: 0.001)
+        XCTAssertEqual(p[1], -179.7, accuracy: 0.001)
+        XCTAssertEqual(p[2], 35, accuracy: 0.001)
+        XCTAssertEqual(p[3], -179, accuracy: 0.02)
+    }
+
+    /// Feed known bursts directly into the deck's color loops, independent
+    /// of tape noise, the picture and the receiver's own color reference.
+    private func colorResponse(_ rows: Int, scale: Int = 1,
+                               _ sample: (Int) -> (level: Float, phase: Float, flagged: Bool)) throws -> [SIMD4<Float>] {
+        let src = VcrStage.metalSource + """
+
+        kernel void lockProbe(device float2* burst [[buffer(0)]], device float4* color [[buffer(1)]]) {
+            for (uint y = 0; y < \(rows); y++) {
+                float2 polar = burst[y];
+                float2 quarterTurn = float2(-BURST_DIR.y, BURST_DIR.x);
+                burst[y] = polar.x * (cos(polar.y) * BURST_DIR + sin(polar.y) * quarterTurn);
+            }
+            trackBursts(\(rows), 1.0f, 262.5f * \(scale), burst, color);
+        }
+        """
+        let device = context.device
+        let lib = try device.makeLibrary(source: src, options: nil)
+        let fn = try XCTUnwrap(lib.makeFunction(name: "lockProbe"))
+        let pipeline = try device.makeComputePipelineState(function: fn)
+        let burst = try XCTUnwrap(device.makeBuffer(length: rows * MemoryLayout<SIMD2<Float>>.stride, options: .storageModeShared))
+        let color = try XCTUnwrap(device.makeBuffer(length: rows * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let b = burst.contents().bindMemory(to: SIMD2<Float>.self, capacity: rows)
+        let c = color.contents().bindMemory(to: SIMD4<Float>.self, capacity: rows)
+        for i in 0..<rows {
+            let s = sample(i)
+            b[i] = SIMD2(s.level, s.phase)
+            c[i] = SIMD4(0, 0, 0, s.flagged ? 1 : 0)
+        }
+        let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(burst, offset: 0, index: 0)
+        enc.setBuffer(color, offset: 0, index: 1)
+        let size = MTLSize(width: 1, height: 1, depth: 1)
+        enc.dispatchThreads(size, threadsPerThreadgroup: size)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+        return Array(UnsafeBufferPointer(start: c, count: rows))
+    }
+
+    func testShortBurstDipsHoldAndStrongFlaggedBurstsStayInColor() throws {
+        let c = try colorResponse(128) { y in
+            switch y {
+            case 16...17: return (0.2, .pi / 2, false)
+            case 24: return (0, 0, true)
+            case 32...95: return (1, .pi / 2, true)
+            default: return (1, 0, false)
+            }
+        }
+        for y in 16..<c.count {
+            XCTAssertEqual(c[y].z, 1, accuracy: 0.01, "gain on line \(y)")
+            XCTAssertEqual(c[y].x, 1, accuracy: 0.01, "phase on line \(y)")
+            XCTAssertEqual(c[y].y, 0, accuracy: 0.01, "phase on line \(y)")
+        }
+    }
+
+    func testSustainedBurstLossFadesAndReacquiresColorAndHue() throws {
+        let c = try colorResponse(128) { y in
+            if y < 16 { return (1, 0, false) }
+            if y < 64 { return (0, 0, true) }
+            return (1, .pi / 2, false)
+        }
+        XCTAssertEqual(c[16].z, 1, accuracy: 0.01)
+        XCTAssertGreaterThan(c[16..<64].filter { $0.z > 0.05 && $0.z < 0.95 }.count, 1)
+        XCTAssertLessThan(c[63].z, 0.05)
+        XCTAssertGreaterThan(c[64...].filter { $0.z > 0.05 && $0.z < 0.95 }.count, 1)
+        // A +90° burst calls for a -90° correction. The reference slews
+        // through intermediate angles as saturation comes back.
+        XCTAssertGreaterThan(c[64...].filter { $0.x > 0.05 && $0.y < -0.05 }.count, 1)
+        XCTAssertEqual(c[127].x, 0, accuracy: 0.01)
+        XCTAssertEqual(c[127].y, -1, accuracy: 0.01)
+        XCTAssertEqual(c[127].z, 1, accuracy: 0.01)
+    }
+
+    func testColorGainOvershootIsLimitedWhenContactImproves() throws {
+        let c = try colorResponse(128) { y in (y < 64 ? 0.25 : 0.7, 0, false) }
+        // Normalize by the signal returning from tape. The gain alone
+        // is expected to exceed unity even after the loop has settled.
+        XCTAssertEqual(0.25 * c[63].z, 1, accuracy: 0.05)
+        let peak = try XCTUnwrap(c[64...].map { 0.7 * $0.z }.max())
+        XCTAssertGreaterThan(peak, 1.01)
+        XCTAssertLessThan(peak, 1.5)
+        XCTAssertEqual(0.7 * c[127].z, 1, accuracy: 0.01)
+    }
+
+    func testWeakBurstTakesLongerToCorrectHue() throws {
+        func response(_ level: Float) throws -> [SIMD4<Float>] {
+            try colorResponse(128) { y in (level, y < 32 ? 0 : .pi / 2, false) }
+        }
+        let weak = try response(0.09)
+        let strong = try response(0.25)
+        // The remaining angle after a 90° step has sine cos(phase).
+        XCTAssertGreaterThan(weak[36].x, strong[36].x + 0.3)
+        XCTAssertLessThan(weak[36].x, 1)
+        XCTAssertEqual(weak[127].y, -1, accuracy: 0.01)
+    }
+
+    func testMissingBurstWithoutFMFlagFadesAtSameTimeAcrossRasters() throws {
+        func response(_ scale: Int) throws -> [SIMD4<Float>] {
+            try colorResponse(64 * scale, scale: scale) { y in
+                ((8..<40).contains(y / scale) ? 0 : 1, 0, false)
+            }
+        }
+        let single = try response(1)
+        let double = try response(2)
+        XCTAssertLessThan(single[39].z, 0.01)
+        XCTAssertEqual(single[63].z, 1, accuracy: 0.01)
+        for y in single.indices {
+            XCTAssertEqual(single[y].z, double[2 * y + 1].z, accuracy: 0.02)
+        }
+    }
+
     func testAFlawOverTheBurstDoesNotFloodTheNextLinesWithColor() throws {
         // ACC holds through a dropout on the burst; chasing it, it turned
         // the following lines' color up as far as 20× (bands of saturated

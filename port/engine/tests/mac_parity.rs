@@ -78,3 +78,18 @@ fn starting_shader_values_match_the_mac() {
     assert!(diffs.is_empty(), "{preset_id} starting values differ:\n{}", diffs.join("\n"));
     assert_eq!(ours.len(), mac.len(), "same parameters");
 }
+
+/// Captured from the Mac's 0.10.1 runtime, keeping the first declaration
+/// of each name. The controls following a section label belong to it.
+#[test]
+fn shader_controls_keep_their_order_and_sections() {
+    let root = ntscrt_engine::find_shaders().expect("slang-shaders");
+    let fixture = include_str!("fixtures/crt-parameters.txt");
+    assert_eq!(fixture.lines().count(), ntscrt_engine::CRT_SHADERS.len());
+    for line in fixture.lines() {
+        let (preset, names) = line.split_once(' ').unwrap();
+        let controls = ntscrt_engine::preset_parameters(&root.join(format!("crt/{preset}.slangp"))).unwrap();
+        let actual = controls.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(actual, names.split_whitespace().collect::<Vec<_>>(), "{preset}");
+    }
+}

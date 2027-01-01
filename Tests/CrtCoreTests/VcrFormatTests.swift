@@ -127,7 +127,7 @@ final class VcrFormatTests: XCTestCase {
         XCTAssertEqual(TapeSystem.vhs.colorUnderMHz, VcrChannel.colorUnderMHz)
         XCTAssertEqual(TapeSystem.vhs.syncTipMHz, VcrChannel.syncTipMHz)
         XCTAssertEqual(TapeSystem.vhs.lumaMHz, VcrChannel.lumaMHz)
-        XCTAssertNil(TapeSystem.vhs.recordMHz)
+        XCTAssertEqual(TapeSystem.vhs.recordMHz, 2.9)
         XCTAssertEqual(f.channelGain(mhz: 4, spacing: 0.2, gap: 0.3),
                        VcrChannel.channelGain(mhz: 4, spacing: 0.2, gap: 0.3))
     }

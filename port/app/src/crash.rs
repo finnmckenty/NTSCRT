@@ -128,7 +128,7 @@ fn open_log(path: PathBuf, limit: u64) -> Option<std::fs::File> {
 fn context(graphics_only: bool) -> String {
     let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let context = CONTEXT.lock().map(|c| c.iter()
-        .filter(|(k, _)| !graphics_only || matches!(*k, "os" | "memory" | "window gpu" | "gpu" | "video memory" | "held to" | "stages" | "picture"))
+        .filter(|(k, _)| !graphics_only || matches!(*k, "os" | "memory" | "window gpu" | "gpu" | "video memory" | "held to" | "stages" | "picture" | "integer scale" | "preview work"))
         .map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
     format!("[unix {when}] NTSCRT {} ({}); {context}", crate::update::current_version(), std::env::consts::OS)
 }

@@ -34,7 +34,9 @@ struct VcrU {
     fmTip: f32, irePerMHz: f32, fmLo: f32, fmHi: f32,
     recLP: f32, r1b0: f32, r1b1: f32, r1b2: f32,
     r1a1: f32, r1a2: f32, r2b0: f32, r2b1: f32,
-    r2b2: f32, r2a1: f32, r2a2: f32, recPad: f32,
+    r2b2: f32, r2a1: f32, r2a2: f32, modNoise: f32,
+    detail: f32, detailStep: f32, pad0: f32, pad1: f32,
+    recTaps: array<vec4<f32>, 8>,
 };
 struct VcrLine {
     originBase: i32, originOffset: f32, along0: f32, spacing: f32,
@@ -42,11 +44,16 @@ struct VcrLine {
     colorNoise: f32, oldShift: f32, oldLevel: f32, colorPhase: f32, colorSlope: f32,
 };
 
+// Track mix and four head strips at each segment center.
+struct TapeSegment {
+    center: i32, fm: array<f32, 3>, under: array<f32, 3>,
+    spacing: vec4<f32>, coating: vec4<f32>,
+};
 @group(0) @binding(0) var<uniform> U: VcrU;
 @group(0) @binding(1) var<storage, read> lines: array<VcrLine>;
 @group(0) @binding(2) var<storage, read_write> rf: array<f32>;
-@group(0) @binding(3) var<storage, read_write> seg: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> mag: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> seg: array<TapeSegment>;
+@group(0) @binding(4) var<storage, read_write> mag: array<f32>;
 @group(0) @binding(5) var<storage, read_write> pb: array<f32>;
 @group(0) @binding(6) var<storage, read_write> zb: array<vec2<f32>>;
 @group(0) @binding(7) var<storage, read_write> luma: array<f32>;
@@ -60,6 +67,8 @@ struct VcrLine {
 @group(0) @binding(15) var<storage, read_write> iq: array<vec2<f32>>;
 @group(0) @binding(16) var<storage, read_write> combed: array<vec2<f32>>;
 
+const KNEE: f32 = 6.0;
+const DOC_HOLD: u32 = 14u;
 const SYNC_END: f32 = 4.7;
 const BURST_S: f32 = 5.3;
 const BURST_E: f32 = 7.8;
@@ -346,9 +355,25 @@ fn vcr_input(@builtin(global_invocation_id) gid: vec3<u32>) {
         luma[j] = comp;
         chroma[j] = (2.0 / 92.5) * comp * vec2<f32>(cs, sn);
     } else {
-        rf[j] = ire;
+        if (U.recLP == 0.0) { luma[j] = ire; } else { rf[j] = ire; }
         iq[j] = c;
     }
+}
+
+// The first VHS recording limits Y to 2.9 MHz without delaying it.
+// Dubs have already passed through a deck and a composite trap.
+@compute @workgroup_size(64)
+fn vcr_limit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= U.n || gid.y >= U.rows) { return; }
+    let row = gid.y * U.n;
+    let i = gid.x;
+    var y = luma[row + i] * U.recTaps[0].x;
+    for (var k = 1u; k <= 30u; k++) {
+        let left = i - min(i, k);
+        let right = min(U.n - 1u, i + k);
+        y += (luma[row + left] + luma[row + right]) * U.recTaps[k / 4u][k % 4u];
+    }
+    rf[row + i] = y;
 }
 
 // Only recursive filtering and FM phase need scan order.
@@ -395,8 +420,16 @@ fn vcr_record(@builtin(global_invocation_id) gid: vec3<u32>) {
     var phase = TAU * tuni(U.seed ^ 0xA5A5u, U.field, i32(y), 1);
     var xPrev = rf[row];
     var ePrev = xPrev;
+    var trend = xPrev;
     for (var i = 0u; i < U.n; i++) {
-        let ire = rf[row + i];
+        var ire = rf[row + i];
+        // EP boosts fine detail above a 1 MHz low-pass. Limit the
+        // extra emphasis on large excursions near hard edges.
+        if (U.detail > 0.0) {
+            let h = ire - trend;
+            trend += U.detailStep * h;
+            ire += U.detail * h * KNEE / (KNEE + abs(h));
+        }
         let e = U.emB0 * ire + U.emB1 * xPrev - U.emA1 * ePrev;
         xPrev = ire;
         ePrev = e;
@@ -421,67 +454,66 @@ fn vcr_tape(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u = (f32(gid.x) + 0.5) * 16.0 * U.dt;
     let along = L.along0 + u / U.lineUS * U.lineLength;
     let delta = L.delta0 + L.deltaSlope * (along - L.along0);
-    var lift = 0.0;
-    var film = 0.0;
+    var s: TapeSegment;
     var outp = 0.0;
     for (var k = 0; k < 4; k++) {
         let across = -delta * U.pitch + (f32(k) - 1.5) * 0.25 * U.headW;
         let p = TPos(L.originBase, L.originOffset + (along * U.cosA - across * U.sinA) * 10.0,
                      U.trackStart + along * U.sinA + across * U.cosA);
         let t = tape_at(p);
-        lift += t.lift;
-        film += t.film;
+        // Append one strip at a time. After four shifts, x..w hold strips 0..3.
+        // Indexed writes here make FXC expand tape_at and can crash the
+        // Windows ARM software renderer during the startup test.
+        s.spacing = vec4<f32>(s.spacing.yzw, t.lift + L.spacing + max(t.film, L.grease));
+        s.coating = vec4<f32>(s.coating.yzw, t.outp);
         outp += t.outp;
     }
-    lift *= 0.25;
-    film *= 0.25;
-    outp *= 0.25;
-    let d = lift + L.spacing + max(film, L.grease);
-    let g = outp * L.gain;
+    var g = 0.25 * outp * L.gain;
+    if (U.modNoise > 0.0) {
+        g *= max(0.0, 1.0 + U.modNoise * gaussn(U.seed ^ 0x6d6f64u, U.field, i32(gid.x), i32(gid.y)));
+    }
     let kc = i32(floor(delta + 0.5));
     let lo = delta * U.pitchUM - 0.5 * U.headUM;
     let hi = delta * U.pitchUM + 0.5 * U.headUM;
-    var gF = array<f32, 3>(0.0, 0.0, 0.0);
-    var gC = array<f32, 3>(0.0, 0.0, 0.0);
+    s.center = kc;
     for (var t = 0; t < 3; t++) {
         let k = kc - 1 + t;
         let c = f32(k) * U.pitchUM;
         let o = max(0.0, min(hi, c + 0.5 * U.trackUM) - max(lo, c - 0.5 * U.trackUM));
         let share = o / U.refUM * g;
         let same = (k & 1) == 0;
-        gF[t] = select(share * sincf(U.azF * o), share, same);
-        gC[t] = select(share * sincf(U.azC * o), share, same);
+        s.fm[t] = select(share * sincf(U.azF * o), share, same);
+        s.under[t] = select(share * sincf(U.azC * o), share, same);
     }
-    let i = (gid.y * U.segs + gid.x) * 2u;
-    seg[i] = vec4<f32>(d, f32(kc), gF[0], gC[0]);
-    seg[i + 1u] = vec4<f32>(gF[1], gC[1], gF[2], gC[2]);
+    seg[gid.y * U.segs + gid.x] = s;
 }
 
-// ---- 3: what is magnetized under the head, and how far away ----
-// Each track's FM, and its chroma turned the way its own head turned it,
-// mixed in the head's shares of them. A neighbor's lines sit 1.5 lines
-// along (SP) from the head's own: that line's signal, aligned.
+struct Pair { a: u32, b: u32, fraction: f32, };
+fn segment_pair(gid: vec3<u32>) -> Pair {
+    let sf = (f32(gid.x) + 0.5) / 16.0 - 0.5;
+    let i = u32(clamp(i32(floor(sf)), 0, i32(U.segs) - 1));
+    let row = gid.y * U.segs;
+    return Pair(row + i, row + min(i + 1u, U.segs - 1u), saturate(sf - f32(i)));
+}
+
+// ---- 3: mixed magnetization under the head ----
 @compute @workgroup_size(64)
 fn vcr_magnet(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= U.n || gid.y >= U.rows) { return; }
-    let sf = (f32(gid.x) + 0.5) / 16.0 - 0.5;
-    let i0 = clamp(i32(floor(sf)), 0, i32(U.segs) - 1);
-    let i1 = min(i0 + 1, i32(U.segs) - 1);
-    var t = clamp(sf - f32(i0), 0.0, 1.0);
-    let b0 = (gid.y * U.segs + u32(i0)) * 2u;
-    let b1 = (gid.y * U.segs + u32(i1)) * 2u;
-    let a0 = seg[b0];
-    let c0 = seg[b0 + 1u];
-    let a1 = seg[b1];
-    let c1 = seg[b1 + 1u];
+    let pair = segment_pair(gid);
+    var t = pair.fraction;
     // Across a change of center track the shares belong to different
-    // tracks: take the nearer segment's.
-    if (a0.y != a1.y) { t = select(1.0, 0.0, t < 0.5); }
-    let a = mix(a0, a1, t);
-    let c = mix(c0, c1, t);
-    let kc = i32(select(a1.y, a0.y, t < 0.5));
-    var gF = array<f32, 3>(a.z, c.x, c.z);
-    var gC = array<f32, 3>(a.w, c.y, c.w);
+    // tracks. Use those of the nearer segment.
+    let a = seg[pair.a].center;
+    let b = seg[pair.b].center;
+    if (a != b) { t = select(1.0, 0.0, t < 0.5); }
+    let kc = select(b, a, t < 0.5);
+    var gF: array<f32, 3>;
+    var gC: array<f32, 3>;
+    for (var k = 0; k < 3; k++) {
+        gF[k] = mix(seg[pair.a].fm[k], seg[pair.b].fm[k], t);
+        gC[k] = mix(seg[pair.a].under[k], seg[pair.b].under[k], t);
+    }
     let own = select(-1, 1, lines[gid.y].head == 0u);
     let ang = U.cuStep * f32(gid.x);
     let ca = cos(ang);
@@ -519,7 +551,7 @@ fn vcr_magnet(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         acc += (gC[0] + gC[1] + gC[2]) * old * U.chromaLevel * sum;
     }
-    mag[gid.y * U.n + gid.x] = vec2<f32>(acc, a.x);
+    mag[gid.y * U.n + gid.x] = acc;
 }
 
 // ---- rainbow noise: the recordings that were there before ----
@@ -594,27 +626,51 @@ fn oldBand(k: u32, tx: f32, v: f32) -> vec4<f32> {
     return vec4<f32>(c * (gate * inside), uo, wl);
 }
 
-// ---- 4: the head reads it: spacing and gap losses, plus noise ----
-@compute @workgroup_size(64)
-fn vcr_play(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= U.n || gid.y >= U.rows) { return; }
-    let row = gid.y * U.n;
-    let i = i32(gid.x);
-    let d = mag[row + u32(i)].y;
-    let lv = sqrt(clamp(d / U.maxSpacing, 0.0, 1.0)) * f32(U.levels - 1u);
-    let l0 = min(i32(floor(lv)), i32(U.levels) - 2);
-    let t = lv - f32(l0);
+// ---- 4: spacing and gap losses across the head ----
+fn head_response(row: u32, i: i32, offset: u32, l0: u32, t: f32) -> f32 {
     let R = i32(U.reach);
-    let taps = u32(2 * R + 1);
-    let k0 = (lines[gid.y].head * U.levels + u32(l0)) * taps;
-    let k1 = k0 + taps;
+    let count = 2u * U.reach + 1u;
+    let k0 = offset + l0 * count;
+    let k1 = k0 + count;
     var acc = 0.0;
     let last = i32(U.n) - 1;
     for (var k = -R; k <= R; k++) {
         let j = clamp(i - k, 0, last);
         let w = mix(bank[k0 + u32(k + R)], bank[k1 + u32(k + R)], t);
-        acc += w * mag[row + u32(j)].x;
+        acc += w * mag[row + u32(j)];
     }
+    return acc;
+}
+
+// A scratch can leave part of the head in good contact. Sum each
+// strip's response weighted by its remaining coating. Within one bank
+// interval interpolation is linear, so a single convolution suffices.
+fn head_pickup(row: u32, i: i32, offset: u32, spacing: vec4<f32>, coating: vec4<f32>) -> f32 {
+    let lv = sqrt(saturate(spacing / U.maxSpacing)) * f32(U.levels - 1u);
+    let l0 = min(vec4<u32>(lv), vec4<u32>(U.levels - 2u));
+    let t = lv - vec4<f32>(l0);
+    if (all(spacing == spacing.xxxx)) { return head_response(row, i, offset, l0.x, t.x); }
+    let total = dot(coating, vec4<f32>(1.0));
+    var w = vec4<f32>(0.25);
+    if (total > 0.0) { w = coating / total; }
+    if (all(l0 == l0.xxxx)) { return head_response(row, i, offset, l0.x, dot(w, t)); }
+    var acc = 0.0;
+    for (var k = 0; k < 4; k++) {
+        acc += w[k] * head_response(row, i, offset, l0[k], t[k]);
+    }
+    return acc;
+}
+
+@compute @workgroup_size(64)
+fn vcr_play(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= U.n || gid.y >= U.rows) { return; }
+    let row = gid.y * U.n;
+    let i = i32(gid.x);
+    let pair = segment_pair(gid);
+    let spacing = mix(seg[pair.a].spacing, seg[pair.b].spacing, pair.fraction);
+    let coating = mix(seg[pair.a].coating, seg[pair.b].coating, pair.fraction);
+    let offset = lines[gid.y].head * U.levels * (2u * U.reach + 1u);
+    var acc = head_pickup(row, i, offset, spacing, coating);
     acc += U.noise * gaussn(U.seed ^ 0x51u, U.field, i, i32(gid.y));
     pb[row + u32(i)] = acc;
 }
@@ -644,6 +700,12 @@ fn vcr_fmband(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var j = 0u; j < 4u && start + j < U.n; j++) {
         zb[row + start + j] = vec2<f32>(re[j], im[j]);
     }
+    // Reuse record IQ. Store four adjacent amplitudes together across
+    // lines, so adjacent detector threads read contiguous addresses.
+    let amplitude = sqrt(re * re + im * im);
+    let pair = 2u * (gid.x * U.rows + gid.y);
+    iq[pair] = amplitude.xy;
+    iq[pair + 1u] = amplitude.zw;
 }
 
 fn biquad(s: ptr<function, vec4<f32>>, x: f32, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> f32 {
@@ -653,19 +715,145 @@ fn biquad(s: ptr<function, vec4<f32>>, x: f32, b0: f32, b1: f32, b2: f32, a1: f3
     return y;
 }
 
-// Independent FM and color-under samples. Recursive filters follow in
-// scan order in vcr_line.
+fn amplitudes(group: u32, y: u32) -> vec4<f32> {
+    let pair = 2u * (group * U.rows + y);
+    return vec4<f32>(iq[pair], iq[pair + 1u]);
+}
+
+// Watch the original FM even with compensation off. The color circuit
+// still needs to know when it can trust the burst. The magnetization
+// buffer is free after playback and now holds a flag for every sample.
+@compute @workgroup_size(64)
+fn vcr_detect(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let y = gid.x;
+    if (y >= U.rows) { return; }
+    let row = y * U.n;
+    var env = amplitudes(0u, y).x;
+    var top = vec4<f32>(env);
+    for (var i = 0u; i < 30u; i++) { top = max(top, amplitudes(i, y)); }
+    var peak = max(max(top.x, top.y), max(top.z, top.w));
+    var hold = 0u;
+    for (var i = 0u; i < U.n / 4u; i++) {
+        let samples = amplitudes(i, y);
+        for (var j = 0u; j < 4u; j++) {
+            env += U.docStep * (samples[j] - env);
+            peak = select(peak * 0.99885, peak + 0.05 * (env - peak), env > peak);
+            let on = max(0.9 * U.noise, U.docOn * peak);
+            let off = max(1.36 * U.noise, U.docOff * peak);
+            if (hold > 0u) {
+                hold = select(DOC_HOLD, hold - 1u, env > off);
+            } else if (env < on) {
+                hold = DOC_HOLD;
+            }
+            mag[row + i * 4u + j] = select(0.0, 1.0, hold > 0u);
+        }
+    }
+}
+
+// The FM path lags the detector by 14 samples. Cover an early
+// closure as well as the detector's full release time.
+fn replacing(row: u32, j: u32) -> bool {
+    return mag[row + j] > 0.5 || mag[row + min(U.n - 1u, j + DOC_HOLD)] > 0.5;
+}
+
+// Recirculating 1H delay. Each trip applies [1,2,1]/4 in baseband.
+// Rotate side taps onto the carrier before combining. The limiter
+// cancels the overall gain, leaving only the sideband loss.
+fn delayed_fm(row: u32, j: i32, trips: i32, stride: i32, angle: f32) -> vec2<f32> {
+    let center = zb[row + u32(j)];
+    var sum = center;
+    var weight = 1.0;
+    for (var d = 1; d <= trips; d++) {
+        weight *= f32(trips - d + 1) / f32(trips + d);
+        let left = j - d * stride;
+        let right = j + d * stride;
+        let a = angle * f32(d * stride);
+        let r = vec2<f32>(cos(a), sin(a));
+        var lo = center;
+        var hi = center;
+        if (left >= 0 && !replacing(row, u32(left))) {
+            let v = zb[row + u32(left)];
+            lo = v * r.x + vec2<f32>(-v.y, v.x) * r.y;
+        }
+        if (right < i32(U.n) && !replacing(row, u32(right))) {
+            let v = zb[row + u32(right)];
+            hi = v * r.x - vec2<f32>(-v.y, v.x) * r.y;
+        }
+        sum += weight * (lo + hi);
+    }
+    return sum;
+}
+
+// Follow the switch back through at most 12 trips. Round the full
+// elapsed distance once, so fractional rows don't accumulate.
+@compute @workgroup_size(64)
+fn vcr_switch(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= U.n || gid.y >= U.rows) { return; }
+    let pos = gid.y * U.n + gid.x;
+    var carrier = zb[pos];
+    var trips = 0u;
+    if (replacing(gid.y * U.n, gid.x)) {
+        var j = i32(gid.x);
+        for (var k = 1u; k <= 12u; k++) {
+            let back = u32(round(f32(k) * max(1.0, f32(U.linesPerField) / 262.5)));
+            if (back > gid.y) { break; }
+            let row = (gid.y - back) * U.n;
+            let slip = tuni(U.seed, U.field, i32(gid.y - back), 103);
+            j = clamp(j + i32(round((slip - 0.5) * 3.0)), 0, i32(U.n) - 1);
+            if (replacing(row, u32(j))) { continue; }
+            let mid = U.fmTip + 90.0 / U.irePerMHz;
+            let stride = i32(round(0.25 / (mid * U.dt)));
+            carrier = delayed_fm(row, j, i32(k), stride, TAU * mid * U.dt);
+            trips = k;
+            break;
+        }
+    }
+    iq[pos] = carrier;
+    rf[pos] = f32(trips);
+}
+
+fn fm_angle(prev: vec2<f32>, c: vec2<f32>) -> f32 {
+    return atan2(prev.x * c.y - prev.y * c.x, prev.x * c.x + prev.y * c.y);
+}
+
+// At a switch the phase can jump in either direction. Interpolate the
+// quarter-cycle discriminator aperture on one side of the cut to avoid
+// biasing random splice noise toward the sync tip.
+fn carrier_step(pos: u32, i: u32, aperture: f32) -> f32 {
+    if (i == 0u) { return 0.0; }
+    let lag = min(i, u32(round(aperture)));
+    if (U.doc != 0u && (rf[pos] != rf[pos - 1u] || rf[pos - 1u] != rf[pos - lag])) {
+        var slope = 1.57079632679 / aperture;
+        if (rf[pos] == rf[pos - 1u]) {
+            slope = fm_angle(zb[pos - 1u], zb[pos]);
+        } else if (i >= 2u && rf[pos - 1u] == rf[pos - 2u]) {
+            slope = fm_angle(zb[pos - 2u], zb[pos - 1u]);
+        }
+        let a = abs(fm_angle(zb[pos - lag], zb[pos]) + (aperture - f32(lag)) * slope);
+        return min(a, TAU - a) / aperture;
+    }
+    return fm_angle(zb[pos - 1u], zb[pos]);
+}
+
 @compute @workgroup_size(64)
 fn vcr_demod(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let y = gid.y;
     if (i >= U.n || y >= U.rows) { return; }
     let row = y * U.n;
-    let prev = zb[row + select(0u, i - 1u, i > 0u)];
-    let c = zb[row + i];
-    let dphi = atan2(prev.x * c.y - prev.y * c.x, prev.x * c.x + prev.y * c.y);
+    let dphi = carrier_step(row + i, i, 0.25 / ((U.fmTip + 90.0 / U.irePerMHz) * U.dt));
     let mhz = clamp(dphi / (TAU * U.dt), U.fmLo, U.fmHi);
     luma[row + i] = (mhz - U.fmTip) * U.irePerMHz - 40.0;
+}
+
+// Color comes from the live head even while the delayed FM is selected.
+// Its own dispatch keeps both kernels within the five-buffer limit.
+@compute @workgroup_size(64)
+fn vcr_color(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let y = gid.y;
+    if (i >= U.n || y >= U.rows) { return; }
+    let row = y * U.n;
     // Color-under: mix down, turning this line's phase back the way the
     // head's own track turned it, then zero-phase low-pass twice.
     // Tape and head wear don't fade the color (DeckParams::color_boost):
@@ -691,8 +879,7 @@ fn vcr_demod(@builtin(global_invocation_id) gid: vec3<u32>) {
     chroma[row + i] = x * vec2<f32>(cs.x, -cs.y);
 }
 
-// Three independent lanes per line. Reuse rf for the canceller and
-// picture, pb for dropout flags. Both buffers are free after demodulation.
+// Two independent lanes per line. Reuse rf for the canceller and picture.
 @compute @workgroup_size(64)
 fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = gid.x;
@@ -721,29 +908,6 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var i = 0u; i < N; i++) { chroma[row + i] *= k; }
         return;
     }
-    if (gid.y == 2u) {
-        // The detector follows the envelope's recent peak (~30 µs decay), so it
-        // reacts to sudden drops, not to a uniformly weak signal.
-        var env = length(zb[row]);
-        var refl = env;
-        for (var i = 0u; i < min(N, 120u); i++) { refl = max(refl, length(zb[row + i])); }
-        var flagged = false;
-        var hold = 0;
-        for (var i = 0u; i < N; i++) {
-            let c = zb[row + i];
-            env += U.docStep * (length(c) - env);
-            refl = select(refl * 0.99885, refl + 0.05 * (env - refl), env > refl);
-            // Floors against the head's own noise (a narrow LP or EP head's
-            // carrier and noise are both lower): below them it is noise.
-            let on = max(0.9 * U.noise, U.docOn * refl);
-            let off = max(1.36 * U.noise, U.docOff * refl);
-            if (flagged) {
-                if (env > off) { hold -= 1; if (hold <= 0) { flagged = false; } } else { hold = 14; }
-            } else if (env < on) { flagged = true; hold = 14; }
-            pb[row + i] = select(0.0, 1.0, flagged);
-        }
-        return;
-    }
     // Luma: zero-phase low-pass (two sections forward, then backward),
     // de-emphasis, and the noise canceller.
     var s = vec4<f32>(luma[row]);
@@ -761,11 +925,19 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
     var xp = luma[row];
     var yp = luma[row];
     var low = luma[row];
+    var trend = xp;
     for (var i = 0u; i < N; i++) {
         let x = luma[row + i];
-        let v = U.deB0 * x + U.deB1 * xp - U.deA1 * yp;
+        var v = U.deB0 * x + U.deB1 * xp - U.deA1 * yp;
         xp = x;
         yp = v;
+        if (U.detail > 0.0) {
+            let z = v - trend;
+            let b = KNEE * (1.0 + U.detail) - abs(z);
+            let h = sign(z) * 0.5 * (sqrt(b * b + 4.0 * KNEE * abs(z)) - b);
+            v = trend + h;
+            trend += U.detailStep * h;
+        }
         luma[row + i] = v;
         // The canceller's low-pass, forward.
         low += U.ncStep * (v - low);
@@ -778,7 +950,7 @@ fn vcr_line(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var i = i32(N) - 1; i >= 0; i--) {
         low += U.ncStep * (rf[row + u32(i)] - low);
         var v = luma[row + u32(i)];
-        v -= clamp(v - low, -U.ncClip, U.ncClip);
+        v -= clamp(v - low, -U.ncClip, U.ncClip) / (1.0 + U.detail);
         rf[row + u32(i)] = v;
     }
 }
@@ -793,7 +965,7 @@ fn vcr_comb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let y = gid.y;
     if (i >= U.n || y >= U.rows) { return; }
-    // Aperture correction and dropout tagging, now parallel per sample.
+    // Aperture correction follows the playback filters.
     let row = y * U.n;
     var v = rf[row + i];
     if (U.sharp != 0.0) {
@@ -802,7 +974,7 @@ fn vcr_comb(@builtin(global_invocation_id) gid: vec3<u32>) {
         let side = 0.5 * (rf[row + left] + rf[row + right]);
         v += U.sharp * (v - side);
     }
-    luma[row + i] = select(v, v + 10000.0, pb[row + i] > 0.5);
+    luma[row + i] = v;
     let prev = select(y, y - 1u, y > 0u);
     combed[y * U.n + i] = 0.5 * (chroma[y * U.n + i] + chroma[prev * U.n + i]);
 }
@@ -823,56 +995,90 @@ fn vcr_burst(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var i = b0; i < b1; i++) {
         let u = (f32(i) + 0.5) * U.dt;
         if (u >= BURST_S + 0.3 && u < BURST_E - 0.3) { b += combed[row + i]; cnt++; }
-        lost = lost || luma[row + i] > 5000.0 || luma[prev + i] > 5000.0;
+        lost = lost || mag[row + i] > 0.5 || mag[prev + i] > 0.5;
     }
     burst[y] = b / f32(max(cnt, 1));
     color[y] = vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, lost));
 }
 
 // ---- 7: ACC, APC and color killer, down the field ----
+// Take the short path across the phase wrap, including on reacquisition.
+fn follow_burst(phase: f32, measured: f32, strength: f32) -> f32 {
+    var delta = measured - phase;
+    if (delta > 3.14159265) { delta -= TAU; }
+    if (delta < -3.14159265) { delta += TAU; }
+    var next = phase + (0.35 * strength) * delta;
+    if (next > 3.14159265) { next -= TAU; }
+    if (next < -3.14159265) { next += TAU; }
+    return next;
+}
+
 @compute @workgroup_size(1)
 fn vcr_acc(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x != 0u) { return; }
     let refb = BURST_DIR * U.burstAmp;
     let nominal = U.burstAmp;
+    // Both time constants are measured in NTSC lines.
+    let h = 262.5 / f32(U.linesPerField);
+    let detectorTime = 2.25;
+    let switchTime = 2.0;
+    let detect = 1.0 - exp(-h / detectorTime);
+    let fade = 1.0 - exp(-h / switchTime);
     var gain = 1.0;
     var phase = 0.0;
     var killer = 1.0;
     var level = -1.0;
+    var held = 0.0;
+    var envelope = 1.0;
     var on = true;
     for (var y = 0u; y < U.rows; y++) {
-        // A dropout over the burst (on this line or the one the comb filter
-        // averaged it with, as the dropout detector flagged it): the loops
-        // hold rather than chase a burst that isn't there (chasing it, ACC
-        // turned the next lines' color up as far as 20x).
-        var lost = color[y].w > 0.5;
         let b = burst[y];
         let m = length(b);
-        // Nor do they follow a burst that dips for a line or two (a shallow
-        // dropout or a scratch the detector didn't flag): the ACC detector's
-        // capacitor holds its level, and only a burst that stays down brings
-        // it down (about four lines). Following every dip, each small flaw
-        // over a burst left a few lines of oversaturated color behind it.
+        let ratio = m / nominal;
+        // A shallow scratch can spoil a burst without tripping the
+        // FM detector. Hold through short dips in the measured level.
+        var lost = color[y].w > 0.5;
         if (!lost) {
             if (level < 0.0) { level = m; }
-            let dip = m < 0.6 * level;
-            level += select(0.5, 0.12, dip) * (m - level);
-            lost = dip;
+            lost = m < 0.6 * level;
+            level += select(0.5, 0.12, lost) * (m - level);
         }
-        if (!lost) {
+        if (!lost && ratio > 0.05) {
+            let strength = min(1.0, (ratio - 0.05) / (0.16 - 0.05));
             let err = atan2(refb.x * b.y - refb.y * b.x, refb.x * b.x + refb.y * b.y);
-            if (m > 0.08 * nominal) { phase += 0.35 * (err - phase); }
-            gain += 0.3 * (nominal / max(m, 0.05 * nominal) - gain);
-            gain = clamp(gain, 0.3, 20.0);
-            // The killer cuts chroma once the burst is ~26 dB down.
-            killer += 0.2 * (clamp(m / nominal, 0.0, 1.0) - killer);
-            if (on && killer < 0.05) { on = false; } else if (!on && killer > 0.08) { on = true; }
+            phase = follow_burst(phase, err, strength);
+            // A strong return briefly overshoots until the peak
+            // detector charges above its normal 20% headroom.
+            let normal = gain + 0.3 * (nominal / m - gain);
+            let stored = 1.0 / gain;
+            let peak = stored + 0.75 * (ratio - 1.2 * stored);
+            gain = clamp(min(normal, 1.0 / peak), 0.3, 20.0);
         }
-        color[y] = vec4<f32>(cos(-phase), sin(-phase), select(0.0, gain, on), 0.0);
+        // After two missing lines the detector may discharge. A bad
+        // key can never reestablish lock.
+        held = select(0.0, held + h, lost);
+        envelope += fade * (select(0.0, 1.0, on) - envelope);
+        if (!lost || held > 2.0) {
+            let sample = select(min(1.0, ratio), min(killer, ratio), lost);
+            var alpha = detect;
+            if (lost && held - h < 2.0) { alpha = 1.0 - exp(-(held - 2.0) / detectorTime); }
+            killer += alpha * (sample - killer);
+            let threshold = select(0.08, 0.05, on);
+            if (select(killer > threshold, killer < threshold, on)) {
+                // The switch moved partway through this row. Apply
+                // the new bias only for the remaining time.
+                let remaining = saturate((killer - sample) / (threshold - sample));
+                let moved = 1.0 - pow(remaining, detectorTime / switchTime);
+                envelope += select(moved, -moved, on);
+                on = !on;
+            }
+        }
+        let strength = gain * envelope;
+        color[y] = vec4<f32>(cos(-phase), sin(-phase), select(strength, 0.0, strength < 1e-4), 0.0);
     }
 }
 
-// ---- 8: back to pixels, with dropout compensation ----
+// ---- 8: back to pixels ----
 @compute @workgroup_size(64)
 fn vcr_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= U.width || gid.y >= U.rows) { return; }
@@ -883,21 +1089,7 @@ fn vcr_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ire = 0.0;
     var c = vec2<f32>(0.0);
     for (var i = n0; i < n1; i++) {
-        var v = luma[gid.y * U.n + u32(i)];
-        if (v > 5000.0) {
-            v -= 10000.0;
-            // With compensation the deck replays the line before from its
-            // one-line delay — that line's own output, so a tall flaw
-            // repeats one line down several.
-            if (U.doc != 0u) {
-                for (var k = 1; k <= 64 && i32(gid.y) - k >= 0; k++) {
-                    let w = luma[u32(i32(gid.y) - k) * U.n + u32(i)];
-                    if (w < 5000.0) { v = w; break; }
-                    v = w - 10000.0;
-                }
-            }
-        }
-        ire += v;
+        ire += luma[gid.y * U.n + u32(i)];
         c += combed[gid.y * U.n + u32(i)];
     }
     let cnt = f32(n1 - n0);

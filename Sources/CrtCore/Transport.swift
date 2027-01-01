@@ -19,6 +19,8 @@ public struct TransportParams: Equatable {
     /// The tracking control: where the servo puts the tape, in track
     /// pitches (±1 is a whole track).
     public var tracking: Double
+    public var autoTracking: Bool
+    public var recordingStart: Bool
     /// Picture search multiple (1 = normal play).
     public var search: Double
     public var format: TapeFormat
@@ -36,6 +38,8 @@ public struct TransportParams: Equatable {
         // noisier); the rest is where noise bands break out and take over.
         let k = min(1, max(-1, s["tracking_offset"]))
         tracking = (k < 0 ? -1 : 1) * (1 - (1 - abs(k)) * (1 - abs(k)))
+        autoTracking = s.vcr && s.flag("auto_tracking")
+        recordingStart = s.vcr && s.flag("recording_start")
         search = min(9, max(1, s["search_speed"]))
         format = TapeFormat(s)
     }
@@ -94,6 +98,8 @@ final class TransportSimulator {
 
     fileprivate struct State {
         var line: Int64 = -1            // last line stepped
+        var trim = 0.0
+        var recording = false
         var delta = 0.0                 // servo-held tape position error, pitches
         var speed = 0.0                 // capstan speed correction, pitches per frame
         var kick = 0.0                  // this frame's phase correction, pitches
@@ -215,6 +221,17 @@ final class TransportSimulator {
 
     private func fieldStep(_ f: Int64) {
         let p = params
+        // Ignore the two seconds of receiver pre-roll. An edit interrupts
+        // the phase of the control pulses. Let the ordinary capstan servo
+        // pull the tape back into lock, including its natural overshoot.
+        let visible = f >= Int64(ReceiverSimulator.warmup * NTSCTiming.fieldRate)
+        let recording = visible && p.recordingStart
+        if recording && !s.recording {
+            s.delta += s.delta.truncatingRemainder(dividingBy: 2) > 0 ? -0.94 : 0.94
+            s.trim = 0
+        }
+        s.recording = recording
+        if !p.autoTracking || p.searching { s.trim = 0 }
         // Picture search: the capstan runs n×, the servo is off, and each
         // sweep starts n−1 tracks on from the last.
         if p.searching {
@@ -241,7 +258,24 @@ final class TransportSimulator {
         // Where the tape should be: the tracking control's offset, plus the
         // recording deck's own (its control head sat a few µm elsewhere).
         let recorded = 1.5 * (2 * Double(TapeSurface.uni(tape.seed, 95, 0, 0)) - 1) / pitch
-        let target = p.tracking + recorded
+        let manual = p.tracking + recorded
+        // Compare the useful FM envelope either side of the servo point.
+        // A broad head has a flat maximum. Straddling the plateau lets
+        // the fine adjustment settle without dithering on every frame.
+        if p.autoTracking && f >= Int64(ReceiverSimulator.warmup * NTSCTiming.fieldRate) {
+            let x = wrap2(manual + s.trim)
+            // LP also has an unrecorded gap between tracks. Reach past
+            // it even when the head lands exactly on the wrong track.
+            let probe = 0.04 + (p.format.trackPitch - p.format.trackWidth
+                + 0.5 * (p.format.headWidth - p.format.trackWidth)) / p.format.trackPitch
+            func signal(_ offset: Double) -> Double {
+                let r = p.format.read(delta: offset)
+                return abs(r.center) <= 1 ? r.fm[1 - r.center] : 0
+            }
+            let slope = signal(x + probe) - signal(x - probe)
+            s.trim += max(-0.058, min(0.058, slope * 0.55))
+        }
+        let target = manual + s.trim
         // The pulse, as the control head reads it off the bottom edge. The
         // control amplifier has gain to spare: a weaker tape overall (worn
         // oxide) still reads, but missing coating or the tape held off the

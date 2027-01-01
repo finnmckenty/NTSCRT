@@ -144,7 +144,7 @@ extension ExportFrame {
             try g.renderer.downscaled(inputTexture, spec: $0, commandBuffer: cb)
         } ?? inputTexture
         let out = try g.renderer.encode(into: cb, chainInput: raster, time: g.time,
-                                        settings: g.settings, history: g.history)
+                                        settings: g.settings, history: g.history, clip: g.clip)
         return (out, nil)
     }
 }
@@ -155,9 +155,11 @@ public struct GlitchFrame {
     /// Seconds from the start of the export (or the clip).
     public let time: Double
     public let settings: GlitchSettings
+    public let clip: VcrClipFrame?
     public let history: GlitchHistory?
     public init(renderer: GlitchRenderer, time: Double, settings: GlitchSettings,
-                history: GlitchHistory? = nil) {
+                history: GlitchHistory? = nil, clip: VcrClipFrame? = nil) {
+        self.clip = clip
         self.renderer = renderer
         self.time = time
         self.settings = settings

@@ -76,6 +76,31 @@ final class VideoFrameTimeTests: XCTestCase {
         return try await VideoSource(url: url, device: context.device)
     }
 
+    func testVcrFieldAndEditRememberTheRightPicturesAcrossSeeks() async throws {
+        let source = try await makeClip("fields.mp4", frames: 20, frameDuration: CMTime(value: 1001, timescale: 60000))
+        let pictures = VcrPictures()
+        for i in [0, 1, 2, 11, 11, 7, 14] {
+            let clip = VcrClipFrame(source: source, index: i, crop: nil, downscale: nil, digital: nil) { _ in nil }
+            let tex = try await source.frame(atIndex: i)
+            let cb = try XCTUnwrap(context.queue.makeCommandBuffer())
+            let result = try pictures.inputs(clip, current: tex, time: Double(i) / 59.94, both: true,
+                                             start: i >= 5 ? 5 / 59.94 : nil, context: context, cb: cb)
+            func staging(_ frame: MTLTexture?) throws -> MTLTexture? {
+                guard let frame else { return nil }
+                let dst = try XCTUnwrap(makeStagingTexture(device: context.device, width: Self.width, height: Self.height))
+                let blit = try XCTUnwrap(cb.makeBlitCommandEncoder())
+                blit.copy(from: frame, to: dst)
+                blit.endEncoding()
+                return dst
+            }
+            let last = try staging(result.field), cut = try staging(result.old)
+            cb.commit()
+            await cb.completed()
+            XCTAssertEqual(last.map { number($0) }, i == 0 ? nil : i - 1)
+            XCTAssertEqual(cut.map { number($0) }, i < 5 ? nil : 4)
+        }
+    }
+
     // MARK: reading a frame's number
 
     private func number(bgra px: UnsafePointer<UInt8>, rowBytes: Int) -> Int {

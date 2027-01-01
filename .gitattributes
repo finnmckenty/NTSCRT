@@ -1,4 +1,12 @@
 # Batch files need Windows line endings.
 mcpb/server/*.cmd text eol=crlf
+# Ship the exact same preset files in both platform packages.
+presets/**/*.json text eol=lf
 # The Rust build applies this patch to an LF-normalized copy on both platforms.
 Vendor/ntscrs-optimized/ntsc.patch text eol=lf
+# These apply to LF sources, including in Git Bash on Windows.
+scripts/prepare-librashader.sh text eol=lf
+port/fetch-librashader.sh text eol=lf
+licenses/librashader-parameter-order.patch text eol=lf
+port/librashader-wgpu-serial-gl.patch text eol=lf
+port/wgpu-hal-vulkan-acquire.patch text eol=lf

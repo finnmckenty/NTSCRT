@@ -6,12 +6,12 @@ name: Windows port
 on:
   push:
     branches: ["**"]
-    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["port/**", "scripts/prepare-librashader.sh", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
     # A release tag always builds (path filters don't apply to tags): that
     # build is the release's Windows download, stamped with its version.
     tags: ["v*"]
   pull_request:
-    paths: ["port/**", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
+    paths: ["port/**", "scripts/prepare-librashader.sh", "licenses/*.patch", "Vendor/**", "presets/**", ".github/workflows/windows-port.yml"]
   workflow_dispatch:
 
 jobs:
@@ -25,16 +25,16 @@ jobs:
           fetch-depth: 0
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: librashader (pinned and patched)
-        shell: bash
-        run: port/fetch-librashader.sh
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             port/target
-          key: windows-port-${{ hashFiles('port/Cargo.lock', 'port/librashader-wgpu-push-constants.patch') }}
+          key: windows-port-${{ hashFiles('port/Cargo.lock', 'scripts/prepare-librashader.sh', 'port/*.patch', 'licenses/*.patch') }}
+      - name: librashader and window wgpu-hal (pinned and patched)
+        shell: bash
+        run: port/fetch-librashader.sh
       - name: Version (from the release tag, as the Mac's wrap-app.sh)
         shell: bash
         run: |
@@ -124,7 +124,7 @@ jobs:
           mkdir -p "$d/presets/Screen Loop"
           cp "presets/Screen Loop/"*.json "$d/presets/Screen Loop/"
           cp LICENSE THIRD_PARTY_NOTICES.md "$d/"
-          cp licenses/* port/licenses/rust-crates-windows.txt "$d/licenses/"
+          cp licenses/* port/librashader-wgpu-serial-gl.patch port/licenses/rust-crates-windows.txt "$d/licenses/"
           cp port/package-readme.txt "$d/README.txt"
       - name: Check the package loads every CRT shader
         shell: bash

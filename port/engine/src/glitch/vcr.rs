@@ -23,8 +23,8 @@ pub const SEGMENTS: u32 = SAMPLES_PER_LINE.div_ceil(SEGMENT);
 
 /// The graphics memory one frame's working buffers take for a picture of
 /// `rows` lines (`VcrGpu::encode`'s `Work`: the tape's signal at 1820
-/// samples a line, in eight forms): 98 KB a line — 35 MB at 360 lines, 106
-/// MB at 1080, 1.26 GB at 12,800.
+/// samples a line, in eight forms): 95 KB a line, 34 MB at 360 lines,
+/// 102 MB at 1080, 1.21 GB at 12,800.
 /// The largest single buffer among them (the device has a limit on one
 /// buffer and on one binding, apart from memory).
 pub fn largest_buffer(rows: u64) -> u64 {
@@ -41,7 +41,7 @@ pub fn stage_bytes(width: u64, rows: u64, generations: u64) -> u64 {
 
 pub fn work_bytes(rows: u64) -> u64 {
     let samples = rows * SAMPLES_PER_LINE as u64;
-    samples * (4 + 8 + 8 + 8 + 4 + 8 + 4 + 8) + rows * SEGMENTS as u64 * 32 + rows * (8 + 16)
+    samples * (4 + 8 + 8 + 4 + 4 + 8 + 4 + 8) + rows * SEGMENTS as u64 * 64 + rows * (8 + 16)
 }
 pub const CHROMA_LEVEL: f32 = 0.55;
 /// Head and preamp noise per sample (carrier = 1): about 34 dB across the
@@ -69,10 +69,8 @@ const CHROMA_MHZ: f64 = 0.55;
 fn sharpness_step(luma_mhz: f64) -> u32 {
     (sample_rate() / (2.0 * 0.8 * luma_mhz)).round() as u32
 }
-/// The dropout detector's envelope follower: its time constant, µs. The
-/// carrier has to stay down about twice this long before the compensator
-/// switches in, so every dropout starts with a tick of the demodulator's
-/// noise — the spark at the head of a dropout's dash. (A choice.)
+/// Time constant of the dropout detector's envelope follower, µs.
+/// The FM path lags the detector by 14 samples to catch short losses.
 const DROPOUT_DETECTOR_US: f64 = 0.9;
 pub const LEVELS: u32 = 64;
 pub const REACH: u32 = 40;
@@ -115,6 +113,23 @@ pub fn bank(gap: f32, speed: f64, fineness: f64) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Symmetric 61-tap Hamming-windowed VHS record low-pass. The last
+/// slot pads the 31 center-to-edge values to eight WGSL vectors.
+fn record_taps() -> &'static [f32; 32] {
+    static TAPS: std::sync::OnceLock<[f32; 32]> = std::sync::OnceLock::new();
+    TAPS.get_or_init(|| {
+        let f = TapeSystem::Vhs.record_mhz() / sample_rate();
+        let mut taps = [0.0; 32];
+        taps[0] = 2.0 * f;
+        for (i, t) in taps.iter_mut().enumerate().take(31).skip(1) {
+            let x = PI * i as f64;
+            *t = (2.0 * f * x).sin() / x * (0.54 + 0.46 * (x / 30.0).cos());
+        }
+        let gain = 2.0 * taps.iter().sum::<f64>() - taps[0];
+        taps.map(|t| (t / gain) as f32)
+    })
 }
 
 /// The FM band's analytic band-pass (Kaiser-windowed).
@@ -281,7 +296,7 @@ fn input_chroma_delay() -> i32 {
     (2.0 * 2f64.sqrt() / (2.0 * PI * INPUT_CHROMA_MHZ) * sample_rate()).round() as i32
 }
 
-/// The uniforms (mirrors `VcrU` in vcr.wgsl: 12 u32, 52 f32, 2 u32, 38 f32).
+/// The uniforms (mirrors `VcrU` in vcr.wgsl: 12 u32, 52 f32, 2 u32, 42 f32, 8 vec4).
 fn uniforms(plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster: &Raster, width: u32, rows: u32, field: u32) -> Vec<u8> {
     let t = &plan.tape;
     let fmt = plan.format;
@@ -300,8 +315,8 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster:
     let trap = input_trap();
     // The record side's low-pass (TapeSystem::record_mhz).
     let rec = sys.record_mhz();
-    let r1 = low_pass_q(rec.unwrap_or(1.0), LUMA_Q.0);
-    let r2 = low_pass_q(rec.unwrap_or(1.0), LUMA_Q.1);
+    let r1 = low_pass_q(rec, LUMA_Q.0);
+    let r2 = low_pass_q(rec, LUMA_Q.1);
     let limits = sys.fm_limits_mhz();
     let a = fmt.angle();
     let u32s: [u32; 12] = [
@@ -373,19 +388,21 @@ fn uniforms(plan: &VcrFieldPlan, compensate: bool, picture: DeckPicture, raster:
         picture.canceller_ire,
     ];
     let link: [u32; 2] = [plan.linked as u32, (input_chroma_delay() - plan.yc_mismatch).clamp(0, 31) as u32];
-    let tail: [f32; 38] = [
+    let tail: [f32; 42] = [
         trap[0], trap[1], trap[2], trap[3], trap[4], ck[0], ck[1], ck[2], ck[3], ck[4],
         lp2[0], lp2[1], lp2[2], lp2[3], lp2[4], doc_step, nc_step, picture.peaking,
         plan.old_amount, plan.old_time, fmt.width() as f32, sys.reference_width_um() as f32,
         sys.sync_tip_mhz() as f32, (140.0 / sys.deviation_mhz()) as f32, limits.0 as f32, limits.1 as f32,
-        if rec.is_some() { 1.0 } else { 0.0 }, r1[0], r1[1], r1[2], r1[3], r1[4],
-        r2[0], r2[1], r2[2], r2[3], r2[4], 0.0,
+        if sys == TapeSystem::Vhs { 0.0 } else { 1.0 }, r1[0], r1[1], r1[2], r1[3], r1[4],
+        r2[0], r2[1], r2[2], r2[3], r2[4], fmt.modulation_noise() as f32,
+        if sys == TapeSystem::Vhs && fmt.speed == 2 { 0.4 } else { 0.0 },
+        (1.0 - (-2.0 * PI / sample_rate()).exp()) as f32, 0.0, 0.0,
     ];
-    let mut out = Vec::with_capacity(416);
+    let mut out = Vec::with_capacity(560);
     u32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     f32s.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     link.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
-    tail.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+    tail.iter().chain(record_taps()).for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
     out
 }
 
@@ -402,20 +419,24 @@ pub struct VcrGpu {
     work: std::sync::Mutex<Option<(u64, Work)>>,
 }
 
-/// Each kernel and the bindings it uses (only those: WebGPU allows 8
-/// storage buffers per stage). 13 and 14 are the input and output
+/// Each kernel uses up to five storage buffers, the adapter minimum
+/// for the Windows build. 13 and 14 are the input and output
 /// pictures.
-pub(crate) const KERNELS: [(&str, &[u32]); 12] = [
+pub(crate) const KERNELS: [(&str, &[u32]); 16] = [
     ("vcr_input", &[0, 2, 7, 8, 13, 15]),
+    ("vcr_limit", &[0, 2, 7]),
     ("vcr_record", &[0, 2, 7, 8, 15]),
     ("vcr_tape", &[0, 1, 3]),
     ("vcr_magnet", &[0, 1, 2, 3, 4, 15]),
-    ("vcr_play", &[0, 1, 4, 5, 11]),
-    ("vcr_fmband", &[0, 5, 6, 12]),
-    ("vcr_demod", &[0, 1, 5, 6, 7, 8]),
-    ("vcr_line", &[0, 2, 5, 6, 7, 8]),
-    ("vcr_comb", &[0, 2, 5, 7, 8, 16]),
-    ("vcr_burst", &[0, 7, 9, 10, 16]),
+    ("vcr_play", &[0, 1, 3, 4, 5, 11]),
+    ("vcr_fmband", &[0, 5, 6, 12, 15]),
+    ("vcr_detect", &[0, 4, 15]),
+    ("vcr_switch", &[0, 2, 4, 6, 15]),
+    ("vcr_demod", &[0, 2, 6, 7]),
+    ("vcr_color", &[0, 1, 5, 8]),
+    ("vcr_line", &[0, 2, 7, 8]),
+    ("vcr_comb", &[0, 2, 7, 8, 16]),
+    ("vcr_burst", &[0, 4, 9, 10, 16]),
     ("vcr_acc", &[0, 9, 10]),
     ("vcr_out", &[0, 7, 10, 14, 16]),
 ];
@@ -514,8 +535,8 @@ impl VcrGpu {
             rf: make(samples * 4),
             iq: make(samples * 8),
             combed: make(samples * 8),
-            seg: make(rows * SEGMENTS as u64 * 32),
-            mag: make(samples * 8),
+            seg: make(rows * SEGMENTS as u64 * 64),
+            mag: make(samples * 4),
             pb: make(samples * 4),
             z: make(samples * 8),
             luma: make(samples * 4),
@@ -596,7 +617,7 @@ impl VcrGpu {
         let lines = Self::upload(device, queue, bytemuck::cast_slice(&plan.lines[..rows as usize]), wgpu::BufferUsages::STORAGE);
         let in_view = input.create_view(&Default::default());
         let out_view = output.create_view(&Default::default());
-        let resource = |b: u32| -> wgpu::BindingResource<'_> {
+        let resource = |name: &str, b: u32| -> wgpu::BindingResource<'_> {
             match b {
                 0 => ubuf.as_entire_binding(),
                 1 => lines.as_entire_binding(),
@@ -604,6 +625,10 @@ impl VcrGpu {
                 3 => work.seg.as_entire_binding(),
                 4 => work.mag.as_entire_binding(),
                 5 => work.pb.as_entire_binding(),
+                // The record IQ buffer becomes the FM envelope, then
+                // the switched carrier. With compensation off demodulate
+                // the unmodified signal directly.
+                6 if name == "vcr_demod" && compensate => work.iq.as_entire_binding(),
                 6 => work.z.as_entire_binding(),
                 7 => work.luma.as_entire_binding(),
                 8 => work.chroma.as_entire_binding(),
@@ -621,7 +646,7 @@ impl VcrGpu {
             .pipes
             .iter()
             .map(|(name, p, binds)| {
-                let entries: Vec<wgpu::BindGroupEntry> = binds.iter().map(|b| wgpu::BindGroupEntry { binding: *b, resource: resource(*b) }).collect();
+                let entries: Vec<wgpu::BindGroupEntry> = binds.iter().map(|b| wgpu::BindGroupEntry { binding: *b, resource: resource(name, *b) }).collect();
                 device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(name), layout: &p.get_bind_group_layout(0), entries: &entries })
             })
             .collect();
@@ -630,11 +655,13 @@ impl VcrGpu {
         let per_sample = SAMPLES_PER_LINE.div_ceil(64);
         for ((name, p, _), g) in self.pipes.iter().zip(&groups) {
             let (x, y) = match *name {
+                "vcr_limit" if plan.format.system != TapeSystem::Vhs || plan.linked => continue,
+                "vcr_switch" if !compensate => continue,
                 "vcr_record" => (per_row, if plan.linked { 2 } else { 1 }),
-                "vcr_burst" => (per_row, 1),
+                "vcr_detect" | "vcr_burst" => (per_row, 1),
                 "vcr_tape" => (SEGMENTS.div_ceil(64), rows),
                 "vcr_fmband" => (SAMPLES_PER_LINE.div_ceil(4 * 64), rows),
-                "vcr_line" => (per_row, 3),
+                "vcr_line" => (per_row, 2),
                 "vcr_acc" => (1, 1),
                 "vcr_out" => (width.div_ceil(64), rows),
                 _ => (per_sample, rows),

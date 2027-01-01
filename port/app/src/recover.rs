@@ -30,12 +30,35 @@ use ntscrt_engine::serde_json;
 use std::sync::Mutex;
 
 /// What a restart needs: kept up to date by the window (`App::remember`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub source: Option<PathBuf>,
     /// The look, as Save writes it.
     pub look: String,
     pub look_name: Option<String>,
+    // A window setting, independent of the preset. A backend switch
+    // must not re-enable the setting the user just turned off (#41).
+    pub integer_scale: bool,
+}
+
+impl Snapshot {
+    fn encode(&self) -> String {
+        let look: serde_json::Value = serde_json::from_str(&self.look).unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "source": self.source.as_ref().map(|p| p.to_string_lossy()),
+            "look": look, "look_name": self.look_name, "integer_scale": self.integer_scale
+        }).to_string()
+    }
+
+    fn decode(text: &str) -> Self {
+        let v = serde_json::from_str::<serde_json::Value>(text).unwrap_or_default();
+        Self {
+            source: v.get("source").and_then(|s| s.as_str()).map(PathBuf::from),
+            look: v.get("look").map(|l| l.to_string()).unwrap_or_default(),
+            look_name: v.get("look_name").and_then(|s| s.as_str()).map(String::from),
+            integer_scale: v.get("integer_scale").and_then(|s| s.as_bool()).unwrap_or(true),
+        }
+    }
 }
 
 static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -231,30 +254,26 @@ pub fn watch_window(state: &eframe::egui_wgpu::RenderState) {
     });
 }
 
-/// Each graphics card's memory as Windows counts it, for the crash log:
-/// what it has, and what this app holds of what Windows will let it hold
-/// (whichever of DirectX 12, Vulkan and OpenGL the app draws with: Windows
-/// counts them together). A card short of memory is one way to lose a
-/// device, and nothing in the log said how much there was. It keeps the
-/// adapters it found for the thread that asked: call it on the window's, or
-/// once (an export that failed, export.rs).
-pub fn video_memory() -> Option<String> {
+/// Keep the DXGI adapters for the lifetime of the window. A thread-local
+/// cache releases them under the Windows loader lock at teardown, which
+/// can raise exception 0x87A even after a successful DX12 preview.
+#[derive(Default)]
+pub struct VideoMemory {
     #[cfg(windows)]
-    unsafe {
-        use windows::core::Interface;
-        use windows::Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
-        };
-        // The cards are looked up once (on the window's thread, where this
-        // is called: making a DXGI factory and going through every adapter
-        // each time is not free, and on a laptop may wake a sleeping card);
-        // what each holds is asked each time.
-        thread_local! {
-            static CARDS: std::cell::RefCell<Option<Vec<(String, Option<IDXGIAdapter3>)>>> = const { std::cell::RefCell::new(None) };
-        }
-        return CARDS.with(|cards| {
-            let mut cards = cards.borrow_mut();
-            let cards = cards.get_or_insert_with(|| {
+    cards: Option<Vec<(String, Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter3>)>>,
+}
+
+impl VideoMemory {
+    /// Windows counts this process's use across all graphics backends.
+    /// Enumerating adapters can wake a sleeping GPU, so only do it once.
+    pub fn query(&mut self) -> Option<String> {
+        #[cfg(windows)]
+        unsafe {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+            };
+            let cards = self.cards.get_or_insert_with(|| {
                 let mut found = Vec::new();
                 let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return found };
                 let mut i = 0;
@@ -289,10 +308,10 @@ pub fn video_memory() -> Option<String> {
                 })
                 .collect();
             (!said.is_empty()).then(|| said.join("; "))
-        });
+        }
+        #[cfg(not(windows))]
+        None
     }
-    #[cfg(not(windows))]
-    None
 }
 
 /// Why the window's device was lost, if it has been.
@@ -323,14 +342,7 @@ pub fn take_over() -> Option<(Snapshot, Option<String>)> {
     if !crate::startup::starting() {
         finish_takeover();
     }
-    let snapshot = text
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| Snapshot {
-            source: v.get("source").and_then(|s| s.as_str()).map(PathBuf::from),
-            look: v.get("look").map(|l| l.to_string()).unwrap_or_default(),
-            look_name: v.get("look_name").and_then(|s| s.as_str()).map(String::from),
-        })
-        .unwrap_or_default();
+    let snapshot = Snapshot::decode(text.as_deref().unwrap_or_default());
     if count == 0 {
         return Some((snapshot, None));
     }
@@ -353,7 +365,7 @@ pub fn restart_now() -> bool {
 /// what it opens comes from the snapshot, not from this run's hooks.
 fn fresh(exe: PathBuf) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
-    for key in ["NTSCRT_CHILD", "NTSCRT_STARTING", "NTSCRT_GRAPHICS_MODE", "NTSCRT_GRAPHICS_FELL_BACK", "NTSCRT_LOST_GRAPHICS", "NTSCRT_SOURCE", "NTSCRT_LOOK"] {
+    for key in ["NTSCRT_CHILD", "NTSCRT_STARTING", "NTSCRT_GRAPHICS_MODE", "NTSCRT_GRAPHICS_FELL_BACK", "NTSCRT_LOST_GRAPHICS", "NTSCRT_SOURCE", "NTSCRT_LOOK", "NTSCRT_INTEGER_SCALE"] {
         command.env_remove(key);
     }
     command.env_remove("NTSCRT_RETRY_NO_DEVICE").env_remove("NTSCRT_SNAPSHOT_OWNER");
@@ -365,10 +377,8 @@ fn spawn_with_snapshot(child: &mut std::process::Command) -> bool {
     let owner = std::process::id();
     let path = recovery_path(owner);
     if let Some(s) = SNAPSHOT.lock().ok().and_then(|s| s.clone()) {
-        let look: serde_json::Value = serde_json::from_str(&s.look).unwrap_or(serde_json::Value::Null);
-        let v = serde_json::json!({ "source": s.source.as_ref().map(|p| p.to_string_lossy()), "look": look, "look_name": s.look_name });
         let _ = std::fs::create_dir_all(dir());
-        if std::fs::write(&path, v.to_string()).is_ok() {
+        if std::fs::write(&path, s.encode()).is_ok() {
             child.env("NTSCRT_SNAPSHOT_OWNER", owner.to_string());
         } else {
             let _ = std::fs::remove_file(&path);
@@ -502,13 +512,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_keeps_integer_scale_independent_of_the_look() {
+        let mut app = crate::App::headless();
+        for on in [true, false, true] {
+            app.integer_scale = on;
+            app.remember_now();
+            let saved = app.remembered.as_ref().unwrap();
+            assert_eq!(Snapshot::decode(&saved.encode()).integer_scale, on);
+        }
+        assert!(Snapshot::decode(r#"{"look":{}}"#).integer_scale);
+    }
+
+    #[test]
     fn recovery_sees_digital_toggles_before_the_first_preview() {
         let mut app = crate::App::headless();
         let ctx = eframe::egui::Context::default();
         app.remember_now();
         for enabled in [true, false] {
             app.digital_enabled = enabled;
-            let _ = ctx.run_ui(Default::default(), |ui| app.sidebar_contents(ui));
+            ctx.run_ui(Default::default(), |ui| app.sidebar_contents(ui)).textures_delta.clear();
             let snapshot = app.remembered.as_ref().unwrap();
             let look = ntscrt_engine::Look::parse(&snapshot.look).unwrap();
             assert_eq!(look.digital.unwrap().0, enabled);

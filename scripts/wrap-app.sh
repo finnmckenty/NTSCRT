@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 if (( $# )); then shift; fi
 
+./scripts/build-librashader.sh
+
 # Always build: this script used to wrap whatever binary the last build
 # left, and stamp it with the current git version — so a stale binary went
 # out titled as the new code (2026-10-05: the Screen Loop dots "missing").

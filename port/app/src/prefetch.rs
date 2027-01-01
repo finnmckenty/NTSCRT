@@ -176,6 +176,16 @@ fn run(mut decode: impl FnMut(usize) -> Result<ntscrt_media::Frame>, info: Video
 mod tests {
     use super::*;
 
+    impl Prefetch {
+        /// A small clip already decoded, for playback scheduling tests.
+        pub(crate) fn synthetic(total_frames: usize) -> Self {
+            let info = VideoInfo { width: 1, height: 1, fps: 30.0, fps_rational: (30, 1), total_frames, duration: total_frames as f64 / 30.0, rotation: 0 };
+            let ring = (0..total_frames).map(|n| (n, Arc::new(Image::new(1, 1, vec![n as u8; 4])))).collect();
+            let shared = Arc::new((Mutex::new(State { ring, ..Default::default() }), Condvar::new()));
+            Self { info, shared, thread: None }
+        }
+    }
+
     #[test]
     fn a_bad_future_frame_does_not_kill_the_decoder_or_lose_the_current_picture() {
         let info = VideoInfo { width: 1, height: 1, fps: 3.0, fps_rational: (3, 1), total_frames: 3, duration: 1.0, rotation: 0 };

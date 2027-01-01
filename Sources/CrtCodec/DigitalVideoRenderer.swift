@@ -134,7 +134,13 @@ public final class DigitalVideoRenderer {
         return deferredPixels
     }
 
-    public init() {}
+    /// A host may supply just a window of source frames. Start a fresh
+    /// stream at its left edge without renumbering captures or keyframes.
+    private let earliestFrame: Int
+
+    public init(earliestFrame: Int = 0) {
+        self.earliestFrame = max(0, earliestFrame)
+    }
 
     /// The capture size for a picture of `width` × `height` at a capture
     /// width — the Downscale's own rule (height from the aspect, even).
@@ -209,6 +215,7 @@ public final class DigitalVideoRenderer {
         /// What the sensor read of source frame `f`: nil when it can't be had.
         func sensedFrame(_ f: Int) -> [UInt8]? {
             if f == n || earlier == nil { return sensedNow }
+            guard f >= earliestFrame else { return nil }
             if let hit = sensed.first(where: { $0.frame == f }) {
                 if lights[f] == nil { lights[f] = hit.light }
                 return hit.pixels
@@ -250,7 +257,8 @@ public final class DigitalVideoRenderer {
                 from = min(from, k - Reaction.memory(s, fps: timing.captureFPS))
             }
             guard from < first else { return [] }
-            return (max(0, from)..<first).map { timing.frame(ofCapture: $0) }.filter { lights[$0] == nil }
+            return (max(0, from)..<first).map { timing.frame(ofCapture: $0) }
+                .filter { $0 >= earliestFrame && lights[$0] == nil }
         }
         /// Read the meter on `frames` (ascending).
         func meter(_ frames: [Int], before first: Int) {
@@ -311,6 +319,9 @@ public final class DigitalVideoRenderer {
                        settingsFor: (Int) -> DigitalSettings, unmetered: (Int) -> [Int],
                        meter: ([Int], Int) -> Void, deferAbove: Int? = nil) -> Bool {
         let g = timing.keyframeEvery
+        // A source frame can repeat an earlier capture. Only decode
+        // complete captures inside the available window.
+        let minimum = earliestFrame == 0 ? 0 : min(c, timing.capture(ofFrame: earliestFrame - 1) + 1)
         let checkpointSettings: DigitalSettings? = history == nil ? settingsFor(c) : nil
         var start: Int
         var restored: CodecState?
@@ -323,10 +334,10 @@ public final class DigitalVideoRenderer {
             let now = settingsFor(c)
             let held = now["data_loss"] > 0 && Int(now["loss_pattern"].rounded()) != 0
             let clean = (c / DigitalCodec.tapeRefresh) * DigitalCodec.tapeRefresh
-            start = max(0, (held ? min(c, clean) : c) - 1)
+            start = max(minimum, (held ? min(c, clean) : c) - 1)
         } else {
             var b = (c / g) * g
-            while b > 0 {
+            while b > minimum {
                 let then = settingsFor(b)
                 let kind = timing.kind(ofCapture: b, datamosh: then.effective("datamosh"), pattern: then.pattern)
                 if kind == .key { break }
@@ -334,7 +345,7 @@ public final class DigitalVideoRenderer {
                 if let saved = checkpoints[ck] { restored = saved.copy(); break }
                 b -= g
             }
-            start = b
+            start = max(minimum, b)
         }
         let first = restored == nil ? start : start + 1
         let dark = first <= c ? unmetered(first) : []

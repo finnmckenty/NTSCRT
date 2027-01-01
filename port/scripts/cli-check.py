@@ -117,6 +117,11 @@ check("png names carry the time", [pathmod.basename(o["path"]) for o in outs] ==
 check("png times", [o.get("time") for o in outs] == [0.5, 2], outs)
 code, _, _, d = run("render", picture, "-o", join(out, "zoom.png"), "--downscale", "160", "--crt", "royale", "--zoom", "8", "--zoom-at", "0.3,0.4", "--long-edge", "640")
 check("png zoomed", code == 0 and d and os.path.getsize(local(d["outputs"][0]["path"])) > 1000, d)
+code, _, stderr, d = run("render", picture, "-o", join(out, "ultimate.png"), "--look", "Ultimate CRT", "--long-edge", "1280")
+look = (d or {}).get("look", {})
+check("Ultimate CRT from the bundled presets", code == 0 and look.get("crt") == "royale"
+      and look.get("glitch") == "on" and look.get("vcr") == "off"
+      and os.path.getsize(local(d["outputs"][0]["path"])) > 1000, d or stderr)
 print(f"  ({time.time() - t0:.0f} s)")
 
 # a still's video: keyframes, loop, MP4 and GIF

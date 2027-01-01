@@ -2,6 +2,8 @@
 # Build a distributable, self-contained, signed + notarized NTSCRT release.
 #
 #   ./scripts/make-release.sh <version> [--adhoc]
+#   ./scripts/make-release.sh <version> --openfx
+#   ./scripts/make-release.sh <version> --openfx-dmg
 #
 #   <version>   e.g. 0.1.0 — stamped into the bundle and the DMG name.
 #   --adhoc     skip Developer ID signing + notarization (local testing of
@@ -15,19 +17,23 @@
 #           --apple-id YOU@EXAMPLE.COM --team-id TEAMID
 #     (uses an app-specific password from appleid.apple.com)
 #
-# Output: dist/NTSCRT-<version>.dmg
+# Output: dist/NTSCRT-<version>.dmg or dist/NTSCRT-OpenFX-<version>.{pkg,dmg}
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:?usage: make-release.sh <version> [--adhoc]}"
-ADHOC="${2:-}"
+VERSION="${1:?usage: make-release.sh <version> [--adhoc|--openfx|--openfx-dmg]}"
+MODE="${2:-}"
+case "$MODE" in
+  ""|--adhoc|--openfx|--openfx-dmg) ;;
+  *) echo "Unknown release mode: $MODE" >&2; exit 1 ;;
+esac
 PROFILE="ntscrt-notary"
 APP=dist/NTSCRT.app
 DMG="dist/NTSCRT-$VERSION.dmg"
 
 # ---- signing identity ----
-if [[ "$ADHOC" == "--adhoc" ]]; then
+if [[ "$MODE" == "--adhoc" ]]; then
   IDENTITY="-"
   echo "== ad-hoc mode: no notarization, local testing only =="
 else
@@ -41,6 +47,58 @@ else
   echo "== signing as: $IDENTITY =="
 fi
 
+# A separate product with its own version, installer, and tag. Leave the
+# desktop app's dist files and the Dock bundle alone.
+if [[ "$MODE" == "--openfx" || "$MODE" == "--openfx-dmg" ]]; then
+  bundle=build/NTSCRT.ofx.bundle
+  if [[ "$VERSION" != "$(plutil -extract CFBundleShortVersionString raw OFX/Info.plist)" ]]; then
+    echo 'The OpenFX version must match OFX/Info.plist.' >&2
+    exit 1
+  fi
+  if [[ "$MODE" == "--openfx" ]]; then
+    installer=$(security find-identity -v | awk -F'"' '/Developer ID Installer/ {print $2; exit}')
+    if [[ -z "$installer" ]]; then
+      echo 'No Developer ID Installer certificate found. Use --openfx-dmg for manual installation.' >&2
+      exit 1
+    fi
+  fi
+  ./scripts/build-ofx.sh
+  library="$bundle/Contents/Frameworks/librashader.dylib"
+  lipo "$bundle/Contents/MacOS/NTSCRT.ofx" -verify_arch arm64 x86_64
+  lipo "$library" -verify_arch arm64 x86_64
+  for item in "$library" "$bundle"; do
+    codesign --force --timestamp --options runtime --sign "$IDENTITY" "$item"
+  done
+  codesign --verify --deep --strict --all-architectures "$bundle"
+  ./scripts/test-ofx.sh
+  mkdir -p dist
+  if [[ "$MODE" == "--openfx" ]]; then
+    asset="dist/NTSCRT-OpenFX-$VERSION.pkg"
+    ./scripts/package-ofx.sh
+    productsign --sign "$installer" --timestamp dist/NTSCRT-OpenFX.pkg "$asset"
+    pkgutil --check-signature "$asset"
+    assess=(--type install)
+  else
+    asset="dist/NTSCRT-OpenFX-$VERSION.dmg"
+    stage=$(mktemp -d "$PWD/build/ofx-dmg.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    ditto --norsrc "$bundle" "$stage/NTSCRT.ofx.bundle"
+    cp OFX/Install.txt "$stage/"
+    hdiutil create -volname "NTSCRT OpenFX $VERSION" -srcfolder "$stage" -ov -format UDZO "$asset"
+    codesign --force --timestamp --sign "$IDENTITY" "$asset"
+    assess=(--type open --context context:primary-signature)
+  fi
+  xcrun notarytool submit "$asset" --keychain-profile "$PROFILE" --wait
+  xcrun stapler staple "$asset"
+  xcrun stapler validate "$asset"
+  spctl --assess "${assess[@]}" --verbose=2 "$asset"
+  echo "done: $asset"
+  exit 0
+fi
+
+# Run the preview and export tests with the library we will package.
+./scripts/build-librashader.sh
+
 # ---- regression gates ----
 # Preview sizing has broken silently before (integer scale quietly stopped
 # snapping). Cheap to check, so check every release.
@@ -49,10 +107,6 @@ echo "== running tests =="
 
 # ---- build everything ----
 echo "== building dylibs + app (release) =="
-if [[ ! -f Vendor/librashader/librashader.dylib ]]; then
-  echo "Vendor/librashader/librashader.dylib missing — see README build steps." >&2
-  exit 1
-fi
 ./scripts/build-ntscrs.sh
 # Universal app binary: SPM's multi-arch --arch flags need full Xcode's
 # XCBuild; per-triple builds + lipo work with just the Command Line Tools.
@@ -93,7 +147,7 @@ for bin in "$APP/Contents/MacOS/NTSCRT" "$APP/Contents/Frameworks/librashader.dy
   archs=$(lipo -archs "$bin")
   if [[ "$archs" != *arm64* || "$archs" != *x86_64* ]]; then
     echo "NOT UNIVERSAL: $bin ($archs)" >&2
-    echo 'librashader: build both targets and lipo (see DEVELOPMENT.md); ntscrs: install rustup stable + x86_64 target, re-run scripts/build-ntscrs.sh' >&2
+    echo 'Install rustup stable with both macOS targets and rebuild (see DEVELOPMENT.md).' >&2
     exit 1
   fi
 done

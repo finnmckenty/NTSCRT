@@ -7,6 +7,7 @@
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt;
 
 use super::params::GlitchSettings;
 use super::composite::{self, CompositeSignal};
@@ -342,6 +343,31 @@ impl Renderer {
     }
 }
 
+/// The three decoder bands use one windowed sinc at 2.5 samples per
+/// cutoff period. Each phase covers six Gaussian pairs. Normalize power
+/// at every phase to keep the receiver's RMS noise independent of width.
+fn snow_weights() -> Vec<f32> {
+    const PAIRS: usize = 6;
+    const PHASES: usize = 256;
+    let radius = (PAIRS - 1) as f64;
+    let mut table = Vec::with_capacity(PHASES * PAIRS * 2);
+    for p in 0..PHASES {
+        let center = radius - 1.0 + (2.0 * p as f64 + 1.0) / PHASES as f64;
+        let taps: [f64; 2 * PAIRS] = std::array::from_fn(|k| {
+            let x = k as f64 - center;
+            if x.abs() >= radius {
+                return 0.0;
+            }
+            let a = 2.0 * PI * x / 2.5;
+            let sinc = if a == 0.0 { 1.0 } else { a.sin() / a };
+            sinc * (0.54 + 0.46 * (PI * x / radius).cos())
+        });
+        let rms = taps.iter().map(|x| x * x).sum::<f64>().sqrt();
+        table.extend(taps.map(|x| (x / rms) as f32));
+    }
+    table
+}
+
 /// The three passes, compiled once, and the VCR's ahead of them.
 pub struct Gpu {
     layout: wgpu::BindGroupLayout,
@@ -349,6 +375,7 @@ pub struct Gpu {
     chroma: wgpu::ComputePipeline,
     compose: wgpu::ComputePipeline,
     weave: wgpu::ComputePipeline,
+    snow_taps: wgpu::Buffer,
     vcr: VcrGpu,
     vcr_output: std::sync::Mutex<Option<wgpu::Texture>>,
     /// The field before, while a frame holds both.
@@ -395,9 +422,10 @@ impl Gpu {
                     },
                     count: None,
                 },
+                buffer(8, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("glitch"), bind_group_layouts: &[&layout], immediate_size: 0 });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("glitch"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipe = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
@@ -421,6 +449,11 @@ impl Gpu {
             gate: pipe("glitch_gate"),
             chroma: pipe("glitch_chroma"),
             compose: pipe("glitch_compose"),
+            snow_taps: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("receiver noise filters"),
+                contents: bytemuck::cast_slice(&snow_weights()),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
             weave,
             layout,
             vcr: VcrGpu::new(device),
@@ -540,8 +573,7 @@ impl Gpu {
             // on).
             signal.on as u32,
             (plan.field_index as f64 / (raster.total_lines() as f64).max(1.0)).round() as u32,
-            ((0.38 / us_per_pixel).round() as u32).max(1),
-            ((0.83 / us_per_pixel).round() as u32).max(1),
+            0, 0, // padding in GlitchU
             plan.color_on as u32,
         ];
         let f32s: [f32; 24] = [
@@ -570,9 +602,9 @@ impl Gpu {
             signal.color_in_signal() as f32,
             signal.burst_gain() as f32,
             signal.taps_before() as f32,
-            0.0,
-            0.0,
-            0.0,
+            snap(plan.color_envelope, 1.0),
+            k.clamp_alpha as f32,
+            k.color_alpha as f32,
         ];
         let mut uniform: Vec<u8> = Vec::with_capacity(160);
         u32s.iter().for_each(|v| uniform.extend_from_slice(&v.to_le_bytes()));
@@ -585,7 +617,8 @@ impl Gpu {
         let ubuf = buffer(&uniform, wgpu::BufferUsages::UNIFORM);
         let rbuf = buffer(bytemuck::cast_slice(rows), wgpu::BufferUsages::STORAGE);
         let tbuf = buffer(bytemuck::cast_slice(&signal.signal_taps()), wgpu::BufferUsages::STORAGE);
-        let gate = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: rows.len() as u64 * 8, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+        // Burst I/Q, clamp level and rate, plus the preceding blank line.
+        let gate = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (rows.len() as u64 + 1) * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let color = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: rows.len() as u64 * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("glitch"),
@@ -598,6 +631,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 4, resource: tbuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&picture.create_view(&Default::default())) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&output.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 8, resource: self.snow_taps.as_entire_binding() },
             ],
         });
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("glitch"), timestamp_writes: None });
@@ -614,6 +648,16 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_snow_phase_preserves_noise_power() {
+        let taps = snow_weights();
+        assert_eq!(taps.len(), 256 * 12);
+        for phase in taps.chunks_exact(12) {
+            let power: f32 = phase.iter().map(|t| t * t).sum();
+            assert!((power - 1.0).abs() < 1e-6);
+        }
+    }
 
     fn settings(values: &[(&str, f64)]) -> GlitchSettings {
         let mut s = GlitchSettings::default();
@@ -645,6 +689,10 @@ mod tests {
         assert_eq!(a.rows, b.rows);
         assert_eq!(format!("{:?}", a.vcr), format!("{:?}", b.vcr));
         assert_eq!(a.chroma_phase, b.chroma_phase);
+        assert_eq!(a.chroma_gain, b.chroma_gain);
+        assert_eq!(a.killer, b.killer);
+        assert_eq!(a.color_on, b.color_on);
+        assert_eq!(a.color_envelope, b.color_envelope);
     }
 
     /// A timing knob turned on a paused frame far into a clip: the preview

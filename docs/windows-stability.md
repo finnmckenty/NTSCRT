@@ -1,5 +1,58 @@
 # Windows graphics stability
 
+## Issue 41 follow-up, 29 December 2026 UTC
+
+The [reporter's follow-up](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8170009118) describes two system symptoms. Sometimes Windows freezes until the power button is held down. Sometimes the PC powers off on its own. The reporter says disabling Integer Scale helps. **Do not ask them to reproduce either failure.** The [attached log](https://github.com/user-attachments/files/36880678/crash.log) predates this description. It establishes a window crash and separate effects failures on 0.31.0. It cannot establish which version, backend or settings were active at power loss.
+
+### What the newer logs show
+
+The [next update](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8170692082) reports a shutdown with Integer Scale on and a freeze with it off. The crash log is identical to the earlier one. The new graphics log records 0.34.1 using Intel UHD through DirectX 12. Both sessions opened a 1440 × 1080, 50 fps video with 3,649 frames. The last checkpoint in each session lists no active effects. The log does not say whether playback was paused or what happened at the time of failure. We [asked for existing Windows Reliability Monitor entries](https://github.com/finnmckenty/NTSCRT/issues/41#issuecomment-8171347697).
+
+A paused clip starts filling its cache after 250 ms without a preview request. With effects off, 0.34.1 still uploaded each decoded frame and immediately read back the same pixels. The renderer now caches pixels directly from RAM when possible, including the output of Digital Video and NTSC. Downscale and drivers requiring a colour conversion keep their GPU path. When the displayed preview needs resizing, only the resized image needs to come back from the GPU.
+
+On an 8 GiB Windows 11 VM using software DX12 and a synthetic clip matching the reported dimensions, rate and length, idle cache filling went from 86 upload/readback pairs to zero in **each** scale mode. This saved about 1 GiB of cumulative transfers per run. Cache capacity stayed the same. All 86 frame hashes and the visible preview matched 0.34.1 in both modes. The [regression test](../port/app/tests/preview_transfers.rs) counts uploads, readbacks and submissions. The VM did not reproduce a system freeze or shutdown.
+
+### Why the window crashed
+
+In the log, four Vulkan window failures occurred on 19 December at 17:20:32, 17:20:40, 17:22:09 and 17:22:23 UTC. Each reported `Unexpected error variant (driver implementation is at fault)`, followed by a dropped frame with `Validation` and a panic in egui's index upload. There was enough index space. Twice, the log also recorded surface timeouts and a separate effects device reporting `Device is lost` before the window error. One of those losses surfaced during an idle bake, which does not run the CRT or the display resize. A device can report a previous failure on its next use.
+
+The window uses wgpu 30. Its [Vulkan swapchain](https://github.com/gfx-rs/wgpu/blob/40f4a34ebaf56f9a046231f54125ad046239d3f3/wgpu-hal/src/vulkan/swapchain/native.rs#L460-L513) can successfully acquire an image, then time out waiting for Windows to release it for drawing. In wgpu-hal 30.0.1 the second wait maps a legal `VK_TIMEOUT` to an unexpected device error. wgpu invalidates the window device and discards the original result. The next upload fails on that invalid device. This explains why the driver message is unreliable. See [wgpu issue 9029](https://github.com/gfx-rs/wgpu/issues/9029) and [upstream fix 11000](https://github.com/gfx-rs/wgpu/pull/11000).
+
+In disposable Windows builds, return `Err(vk::Result::TIMEOUT)` at the sixth and seventh calls to the acquisition fence wait **after** a successful image acquisition. Leave the real wait intact on all other calls. The VM used Windows 11 build 26300, a SwiftShader Vulkan window and Parallels OpenGL effects. A still was enough to trigger the failure without Digital Video or a CRT.
+
+| Build | Observed result |
+| --- | --- |
+| 0.30.1, as in [#17](https://github.com/finnmckenty/NTSCRT/issues/17) | Panic at `renderer.rs:1033` on the first timeout. The original report did not record the window backend. |
+| 0.31.0, as in #41 | Same unexpected error, validation warning and staging panic as the attachment. The upload needed 77,700 bytes and had 154,152. |
+| 0.34.1 | The new loss handler intervened before the panic. It still treated the timeout as fatal to the window. |
+| Local patch on 0.34.1 | Both timeouts returned control to the window. The next wait succeeded and drawing resumed. |
+
+The [backport](../port/wgpu-hal-vulkan-acquire.patch) retains the pending image and synchronization objects across timeouts. Other errors still propagate. The fault injection was confined to test builds. The original log lacks the raw result, so this is a reproduced explanation for the window sequence. It cannot by itself invalidate the separate wgpu 28 effects device or account for a PC powering off.
+
+### What Integer Scale changes
+
+With the reported 1920 × 1440 video and 640-pixel Area downscale, the CRT renders at 3840 × 2880 in both modes. Integer Scale changes the footprint of the final Area filter, readback dimensions and placement. In the test window the display changed from 1280 × 960 to 1740 × 1305 with scaling off. The Digital Video preset's One field option changed the input from 640 × 480 to 640 × 240 while retaining a 4:3 display. The VM previewed a synthetic 50 fps clip in all four combinations with VCR and Hyllian, at reduced playback speed. These tests did not reproduce a system freeze.
+
+Tracing texture creations revealed a cost that the live resource counts below missed. In the pinned librashader wgpu runtime, a pass asking for mipmaps made the preceding output and feedback textures resize on every frame. Both replacements still had one level. NTSCRT also recreated the CRT output. For Hyllian and Glow Lanczos this meant **three new 3840 × 2880 RGBA8 textures per frame**, or 126.56 MiB of texture creation. This measures allocation traffic. It does not measure resident memory growth.
+
+The port now matches pass requests to the single level the runtime actually supplies and reuses the CRT output until resize, bypass or preset change. Warm frames created zero textures of that size. With CRT off, whole-pixel previews can skip the large intermediate. A comparison with 0.34.1 covered six previews and one export each for Hyllian, both Glow variants, Royale and CRT off, switching scale and Digital Video. All 35 images matched byte for byte on each of Metal, Windows OpenGL and Windows software DX12. All seven CRT presets passed the Mac reference comparison on Metal, with NTSC both on and off. The [allocation test](../port/app/tests/preview_allocations.rs) checks warm rendering, scale changes and export.
+
+On stills, Live noise with receiver effects could also submit the same frame on every UI repaint. Advancing receiver time only on a new tick eliminated duplicate requests in a four-DPI scheduling test. Graphics restarts now retain the Integer Scale choice. The new graphics log records the scale setting, raster, planned render and display sizes before work starts, plus rate-limited surface timeouts.
+
+### Separate DX12 failure on exit
+
+The Windows event report caught an Application Error 1000 after normal preview screenshots, with exception `0x0000087A` and no NTSCRT crash log. With a software DX12 window, GL effects and the same test video, the released x64 0.34.1 package and the native ARM64 test build both saved the screenshot and then exited with code 2170. Disabling the graphics memory query alone eliminated the error in two comparison runs.
+
+The query cached DXGI adapter references in thread-local storage. This deferred their release to thread teardown, when [DXGI calls can be unsafe](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi). The window now owns the cache and each export diagnostic uses a short-lived query. With memory reporting still active, three consecutive DX12 runs exited with code zero. Vulkan and OpenGL controls also passed. This failure occurs as the application closes and does not explain a PC losing power during playback.
+
+### What would identify the system failure
+
+Use existing evidence from the affected PC. Compare the approximate incident time, including time zone, with the latest `graphics.log`, `crash.log` and the output of [windows-graphics-report.ps1](../port/scripts/windows-graphics-report.ps1). The script reads recent Windows events and current driver versions without launching NTSCRT or uploading anything. A display recovery or LiveKernelEvent 141/117 would support a [GPU timeout](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery). Check for bugchecks, WHEA hardware events, thermal shutdowns and low virtual memory as well. [Kernel-Power 41](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/event-id-41-restart) is logged on the next boot and by itself establishes only an unclean shutdown. A hard power loss can leave no preceding event.
+
+The same Vulkan window path could explain #17's staging panic if the window used Vulkan. [#34](https://github.com/finnmckenty/NTSCRT/issues/34) describes DX12 exports, outside that path. The CRT allocation issue could apply if CRT was enabled. On software DX12, five consecutive H.264 exports passed with CRT off and another five passed with Hyllian active on both preview and export devices. The [tests](../port/app/src/export.rs) decode the last frame of each six-frame 640 × 480 file. The reporter's failing step is still unknown.
+
+## Earlier review for 0.34.1
+
 Reviewed 27 December 2026 against NTSCRT 0.34.0 (92be276). This covers all 11 Windows launch, preview, graphics and export stability reports in the issue tracker, including closed reports. The fixes below are part of the 0.34.1 update.
 
 ## What the evidence establishes
@@ -57,7 +110,7 @@ The Windows 11 test VM uses Parallels OpenGL and Microsoft's software DX12 rende
 
 ## Remaining hardware checks
 
-- The outstanding hardware targets are Intel UHD on the reported Windows build, RTX 2050 opening a video before any still, a legacy Radeon with the sRGB readback issue, and the DX12 export configuration from #34. Confirm with the same media and look on the affected machines. For #41 compare Digital on and off with identical VCR and CRT settings. For #34 compare more than three same-format exports with a PNG or GIF control.
+- The outstanding hardware targets are Intel UHD on the reported Windows build, RTX 2050 opening a video before any still, a legacy Radeon with the sRGB readback issue, and the DX12 export configuration from #34. Use a separate test machine for the Intel UHD comparison. For #34 compare more than three same-format exports with a PNG or GIF control.
 - Capture the time and whether just NTSCRT exited, the screen reset, or the whole PC restarted. The test build keeps a bounded local `graphics.log` beside `crash.log` in `%LOCALAPPDATA%\NTSCRT`. It records startup adapter information, driver version when available, video size, stage changes and export starts without media paths. Crash entries include the preview operation and DirectX removal codes when available. For a machine reset, correlate that time with Windows Reliability Monitor and the System log. [Windows GPU timeout recovery](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/timeout-detection-and-recovery) can affect multiple graphics clients. A staging error by itself cannot establish a timeout.
 
 These changes resolve the reproduced application faults. The outstanding hardware reports need current evidence before attributing all of them to a driver, memory exhaustion, or Digital video.

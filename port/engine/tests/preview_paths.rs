@@ -118,3 +118,34 @@ fn frames_the_codec_takes_unseen_leave_the_next_one_as_it_would_be() {
     digital_unseen(&mut digital, &frame(0), &before, None);
     assert_eq!(before.rgba, pics[0].rgba);
 }
+
+#[test]
+fn whole_pixel_preview_without_crt_preserves_each_texel_even_with_one_field() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut engine) = Engine::new() else {
+        eprintln!("no GPU: skipped");
+        return;
+    };
+    let s = ntscrt_engine::Settings { ntsc: None, downscale: None, digital: None, glitch: None, shader: None, frame: 0 };
+    for h in [240, 120] {
+        let src = picture(320, h, 7);
+        // Read the reference through the same adapter's conversion (#21).
+        engine.set_source(src.clone());
+        let reference = engine.render(&s, (320, h)).unwrap();
+        for k in [1, 2, 4] {
+            let plan = preview::plan((320, 240), (320 * k, 240 * k), true);
+            let shown = engine.render_preview_baked(&s, plan, false, &src).unwrap();
+            assert_eq!((shown.width, shown.height), (320 * k, 240 * k));
+            for (y, row) in shown.rgba.chunks_exact(shown.width as usize * 4).enumerate() {
+                let sy = y * h as usize / shown.height as usize;
+                for (x, px) in row.chunks_exact(4).enumerate() {
+                    let i = (sy * 320 + x / k as usize) * 4;
+                    assert_eq!(px, &reference.rgba[i..i + 4]);
+                }
+            }
+        }
+        let plan = preview::plan((320, 240), (640, 480), true);
+        let zoom = engine.render_preview_baked(&s, plan, true, &src).unwrap();
+        assert_eq!((zoom.width, zoom.height), (plan.render_width, plan.render_height));
+    }
+}

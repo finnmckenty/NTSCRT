@@ -700,7 +700,7 @@ final class AppState {
 
     /// Whether the crop can be adjusted on the preview: it's on, there's a
     /// picture, and the preview isn't zoomed in.
-    var cropEditable: Bool { activeCrop != nil && sourcePixelSize != nil && zoom <= 1.001 }
+    var cropEditable: Bool { activeCrop != nil && sourcePixelSize != nil && previewZoom <= 1.001 }
 
     /// Which ways the crop can move: wherever it's smaller than the picture.
     var cropRoom: (x: Bool, y: Bool) {
@@ -1093,6 +1093,20 @@ final class AppState {
         return r
     }()
 
+    var vcrClip: VcrClipFrame? {
+        guard let source = videoSource, glitchSettings.vcr,
+              glitchSettings.flag("both_fields") || glitchSettings.flag("recording_start") else { return nil }
+        return VcrClipFrame(source: source, index: currentFrameIndex, crop: activeCrop,
+                            downscale: downscaleSpec, generation: ntscGeneration,
+                            digital: digitalExport, cached: { [weak self] index in
+            guard let self, !Self.frameCacheOff, self.bakesChainInput else { return nil }
+            return self.chainInputCache.lookup(frame: index, stamp: self.currentCacheStamp)
+        }) { [weak self] index in
+            guard let self, self.ntscEnabled else { return nil }
+            return self.perFrameNtscJSON()?(index) ?? self.ntscStage?.settingsJSON()
+        }
+    }
+
     /// The receiver's clock for the frame on screen: a video's own time, the
     /// timeline's playhead on a still, or wall-clock time while Animate runs
     /// on a still without a timeline. Exports use the same mapping.
@@ -1164,16 +1178,21 @@ final class AppState {
     /// Normalized x-position of the compare line, 0..1.
     var compareLineX: Float = 0.5 { didSet { markViewDirty() } }
 
-    /// Integer scale: size the render target to a whole-number multiple of
-    /// the chain input (RetroArch's "Integer Scale"), letterboxed in the
-    /// preview. Gives uniform scanline/mask structure — non-integer scales
-    /// visually dilute beam-shape and scanline params.
-    var integerScale: Bool = true { didSet { markChainDirty() } }
+    /// The CRT render is fixed. Integer scale changes only its presentation.
+    var integerScale: Bool = true { didSet { markViewDirty() } }
 
-    /// Preview zoom factor (1.0 = fit, up to 12.0 = 1200%).
+    /// Shared with the palette so its percentage also follows a resize.
+    var previewScaling: PreviewScaling?
+    var previewZoom: Float {
+        guard let plan = previewScaling else { return zoom }
+        return PreviewGeometry.picture(plan: plan, integerScale: integerScale, zoom: zoom).zoom
+    }
+
+    /// Keep the continuous request so small wheel deltas can accumulate
+    /// between integer stops. Interactions use the zoom actually shown.
     var zoom: Float = 1.0 {
         didSet {
-            if zoom <= 1.0 { panX = 0; panY = 0 } else { clampPan() }
+            if previewZoom <= 1.0 { panX = 0; panY = 0 } else { clampPan() }
             markViewDirty()
         }
     }
@@ -1193,9 +1212,9 @@ final class AppState {
     func clampPan() {
         let picture = previewDisplaySize, view = previewViewSize
         guard picture.width > 0, picture.height > 0 else { return }
-        let limitX = PreviewGeometry.panLimit(zoom: zoom, viewExtent: Double(view.width),
+        let limitX = PreviewGeometry.panLimit(zoom: previewZoom, viewExtent: Double(view.width),
                                               pictureExtent: Double(picture.width))
-        let limitY = PreviewGeometry.panLimit(zoom: zoom, viewExtent: Double(view.height),
+        let limitY = PreviewGeometry.panLimit(zoom: previewZoom, viewExtent: Double(view.height),
                                               pictureExtent: Double(picture.height))
         let x = max(-limitX, min(limitX, panX)), y = max(-limitY, min(limitY, panY))
         if x != panX { panX = x }
@@ -1519,7 +1538,7 @@ final class AppState {
             if event.type == .keyDown {
                 if event.isARepeat { return self.spaceDecidesOnRelease ? event : nil }
                 self.spacePanned = false
-                if self.zoom > 1.001 {
+                if self.previewZoom > 1.001 {
                     self.spaceDecidesOnRelease = true
                     return event                  // the preview may pan with it
                 }
@@ -1925,7 +1944,7 @@ final class AppState {
                                         target: (size.width, size.height))
             let glitchFrame = (glitchStageActive ? glitchRenderer : nil).map {
                 GlitchFrame(renderer: $0, time: glitchTime, settings: stageGlitchSettings,
-                            history: glitchHistory)
+                            history: glitchHistory, clip: vcrClip)
             }
             try ExportFrame.encode(into: cb, pipeline: pipeline,
                                    chain: exportChain, bypass: ShaderBypass(context: context),

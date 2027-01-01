@@ -142,13 +142,9 @@ public enum TapeSystem: Int, CaseIterable, Sendable {
     /// The demodulated picture's low-pass corner, MHz (see
     /// `VcrChannel.lumaMHz`): 240 lines, 400, 250, 400.
     public var lumaMHz: Double { [2.7, 4.5, 2.8, 4.6][rawValue] }
-    /// What the deck lets through to its FM modulator, MHz (a fourth-order
-    /// low-pass a tenth above the band it plays back): detail above the
-    /// band would put sidebands on the color. nil for VHS, whose model has
-    /// no such filter — fine detail near 3 MHz and above 5 leaves false
-    /// color in its picture, more than a real deck's would — and keeps the
-    /// picture it has always given.
-    public var recordMHz: Double? { self == .vhs ? nil : 1.1 * lumaMHz }
+    /// Limit ahead of the FM modulator. VHS uses a symmetric input
+    /// filter. The other formats use two cascaded biquads.
+    public var recordMHz: Double { self == .vhs ? 2.9 : 1.1 * lumaMHz }
     /// How fine the format's tape and heads are, against VHS's: its
     /// shortest recorded wavelength (the white carrier's) over VHS's 1.32 µm
     /// (S-VHS 0.63, Betamax 1.10, Hi8 0.37). Everything that holds a head

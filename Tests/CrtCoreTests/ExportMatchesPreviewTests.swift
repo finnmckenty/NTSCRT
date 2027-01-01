@@ -91,9 +91,10 @@ final class ExportMatchesPreviewTests: XCTestCase {
     }
 
     /// What the preview draws into a drawable of `size`: the chain at the
-    /// plan's size, composited at zoom 1.
+    /// plan's size, composited at the requested zoom and pan.
     private func preview(_ source: MTLTexture, downscale: DownscaleSpec?, chain: LRShaderChain,
-                         size: (Int, Int), integerScale: Bool) throws -> (plan: PreviewScaling, pixels: [UInt8]) {
+                         size: (Int, Int), integerScale: Bool, zoom: Float = 1,
+                         pan: (Float, Float) = (0, 0)) throws -> (plan: PreviewScaling, pixels: [UInt8]) {
         let inW = downscale?.width ?? source.width, inH = downscale?.pictureHeight ?? source.height
         let plan = PreviewScaler.plan(inputWidth: inW, inputHeight: inH,
                                       drawableWidth: size.0, drawableHeight: size.1, integerScale: integerScale)
@@ -103,7 +104,7 @@ final class ExportMatchesPreviewTests: XCTestCase {
         try Pipeline(context: context).encode(into: cb, chain: chain, inputTexture: source,
                                               outputTexture: render, downscale: downscale, frameCount: 1)
         let g = PreviewGeometry.make(plan: plan, drawableWidth: size.0, drawableHeight: size.1,
-                                     integerScale: integerScale, zoom: 1, panX: 0, panY: 0)
+                                     integerScale: integerScale, zoom: zoom, panX: pan.0, panY: pan.1)
         PreviewCompositor(context: context).composite(
             primary: render, secondary: render, into: dst, plan: plan, geometry: g,
             overlay: .init(compareEnabled: false, compareLineX: 0.5),
@@ -176,6 +177,39 @@ final class ExportMatchesPreviewTests: XCTestCase {
                 let exported = try export(source, downscale: downscale, chain: chain, size: size)
                 XCTAssertLessThanOrEqual(largestDifference(shown.pixels, exported), 1, name)
                 XCTAssertGreaterThan(meanLuma(exported), 20, "\(name): a picture, not black")
+            }
+        }
+    }
+
+    /// A 384-line picture at 2× fit and ~245% zoom used to show a band
+    /// every 53 rows. Integer zoom must show the central crop of the 5×
+    /// export. At exactly 3×, skipping alternate render rows also fails
+    /// this comparison even though the displayed line spacing is uniform.
+    func testIntegerZoomMatchesExportCrop() throws {
+        let source = picture(384, 384)
+        let cases: [(width: Int, height: Int, zoom: Float, edge: Int, dx: Int, dy: Int)] = [
+            (1884, 1492, 2.4537266, 1920, 0, 0),
+            (1024, 902, 1.5, 1152, 36, -36)
+        ]
+        for shader in ["crtglow_gauss", "crt-aperture"] {
+            let chain = try chain(shader)
+            for c in cases {
+                let pan = (Float(c.dx) / Float(c.edge), Float(c.dy) / Float(c.edge))
+                let shown = try preview(source, downscale: nil, chain: chain, size: (c.width, c.height),
+                                        integerScale: true, zoom: c.zoom, pan: pan)
+                XCTAssertEqual(shown.plan.displayMultiple, 2)
+                let exported = try export(source, downscale: nil, chain: chain, size: (c.edge, c.edge))
+                let x = (c.edge - c.width) / 2 - c.dx
+                let y = (c.edge - c.height) / 2 - c.dy
+                var crop = [UInt8]()
+                crop.reserveCapacity(shown.pixels.count)
+                for row in y..<(y + c.height) {
+                    let offset = (row * c.edge + x) * 4
+                    crop.append(contentsOf: exported[offset..<(offset + c.width * 4)])
+                }
+                XCTAssertGreaterThan(meanLuma(crop), 20)
+                XCTAssertLessThanOrEqual(largestDifference(shown.pixels, crop), 1,
+                                         "\(shader), zoom \(c.zoom), \(c.edge)px export")
             }
         }
     }
