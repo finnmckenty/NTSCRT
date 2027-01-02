@@ -1,0 +1,35 @@
+name: Transport field-plan validation
+on:
+  push:
+    branches: [test/transport-reference]
+jobs:
+  plans:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and generate Swift field plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          core="Sources/CrtCore/Receiver.swift Sources/CrtCore/CompositeSignal.swift Sources/CrtCore/GlitchParams.swift Sources/CrtCore/Tape.swift Sources/CrtCore/Deck.swift Sources/CrtCore/Transport.swift Sources/CrtCore/VcrStage.swift Sources/CrtCore/RainbowNoise.swift"
+          xcrun swiftc -O -o "$RUNNER_TEMP/glitch-ref" $core port/scripts/glitch-ref/main.swift
+          mkdir -p transport-plans
+          for args in port/engine/tests/fixtures/glitch/*.args; do
+            name=$(basename "$args" .args)
+            read -r time knobs < "$args" || true
+            "$RUNNER_TEMP/glitch-ref" 320 240 "$time" $knobs > "transport-plans/$name.json"
+            echo "Swift plan $name generated"
+          done
+          python3 - <<'PY'
+          import pathlib, json
+          files = sorted(pathlib.Path('transport-plans').glob('*.json'))
+          for f in files:
+              old = json.loads((pathlib.Path('port/engine/tests/fixtures/glitch') / f.name).read_text())
+              current = json.loads(f.read_text())
+              print(f'{f.name}: {"unchanged" if old == current else "changed"}')
+          PY
+          tar -czf "$RUNNER_TEMP/transport-plans.tar.gz" transport-plans
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-swift-field-plans
+          path: transport-plans
