@@ -241,12 +241,12 @@ public struct GlitchParam: Identifiable, Sendable {
         GlitchParam(
             id: "back_tension", label: "Back tension", group: .deck,
             kind: .slider(min: -1, max: 1, percent: true, unit: ""), defaultValue: 0,
-            help: "How hard the supply reel holds the tape back, against the deck that recorded it. Tighter stretches the tape, so each field's lines arrive a little later than the last, and the heads switch with a jump: skew, the top of the picture hooking sideways (further on a TV with a slow AFC response). Too slack and the tension wanders, so the top of the picture waves from side to side, and the tape stops hugging the heads where they meet it, so the top of the picture gets noisy. Up to half is a deck out of adjustment; past that is a stretched tape or a reel hardly braked at all, and the heads can no longer follow the tracks the whole way down (noise bars, worst on LP and EP).",
+            help: "How hard the supply reel holds the tape back, against the deck that recorded it. Tighter stretches the tape, so each field's lines arrive a little later than the last, and the heads switch with a jump: skew, the top of the picture hooking sideways (further on a TV with a slow AFC response). Too slack and the tension wanders, so the top of the picture waves from side to side, and as the tape loses and regains contact with the heads, the noise at the top comes and goes. Up to half is a deck out of adjustment; past that is a stretched tape or a reel hardly braked at all, and the heads can no longer follow the tracks the whole way down (noise bars, worst on LP and EP).",
             section: "Transport"),
         GlitchParam(
             id: "transport_flutter", label: "Flutter", group: .deck,
             kind: .slider(min: 0, max: 1, percent: true, unit: ""), defaultValue: 0,
-            help: "A tired transport: a worn drum motor and bearings, stretched belts, a lumpy pinch roller. The drum's speed wavers smoothly, so the picture's verticals bow and sway, in a shape that crawls and changes — broad bends on a TV with slow AFC, tighter ones on a fast one — and the tape's speed wavers, so the tracking breathes. The second half of the travel goes well past any deck still in use.",
+            help: "A tired transport: a worn drum motor and bearings, stretched belts, a lumpy pinch roller. The drum's speed wavers smoothly, so the picture's verticals bow and sway, in a shape that crawls and changes — broad bends on a TV with slow AFC, tighter ones on a fast one — and the capstan, pinch roller and supply reel have distinct cycles, so the tracking breathes at rates set by tape speed. The second half of the travel goes well past any deck still in use.",
             section: "Transport"),
 
         // ...and the controls on its front.

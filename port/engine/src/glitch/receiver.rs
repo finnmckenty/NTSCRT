@@ -948,25 +948,10 @@ impl Simulator {
         e
     }
 
-    /// The tape's stretch against the recording as line j plays. Wrong back
-    /// tension isn't steady: the tension arm and its band brake hunt, far
-    /// more when the tape is slack (nothing holds the arm against the reel's
-    /// wobble) than when it is tight. So the jump at the head switch changes
-    /// from field to field, the TV starts each picture a different distance
-    /// out, and the top of the picture waves from side to side — the "flag
-    /// waving" repair notes give as the sign of low back tension. The share
-    /// that wanders (±60% slack, ±15% tight) and its rates are choices.
-    ///
-    /// Plus what a sticky patch is doing to the tape there (transport::sticky).
+    /// Current mechanical stretch, shared with the contact model below.
     fn strain(&self, j: i64) -> f64 {
-        let tr = &self.knobs.transport;
-        let sticky = self.transport.line(j).strain;
-        if tr.strain() == 0.0 {
-            return sticky;
-        }
-        let t = self.field_time(j);
-        let hunt = if tr.tension < 0.0 { 0.6 } else { 0.15 };
-        sticky + tr.strain() * (1.0 + hunt * (0.65 * value(self.seed, 44, t * 2.3) + 0.35 * value(self.seed, 45, t * 7.1)))
+        let line = self.transport.line(j);
+        line.strain + 8e-4 * line.tension
     }
 
     /// The drum's speed wavering, as time-base error (µs).
@@ -1091,8 +1076,8 @@ impl Simulator {
     /// Vertical hold knob's look, not this one's — and instead reaches
     /// further into the sweep: the top of the picture sinks into noise over
     /// a taller and taller band. Both are choices.
-    fn slack_spacing(&self, along: f64) -> f64 {
-        let slack = (-self.knobs.transport.tension).max(0.0);
+    fn slack_spacing(&self, j: i64, along: f64) -> f64 {
+        let slack = (-self.transport.line(j).tension).clamp(0.0, 4.0);
         if slack <= 0.0 {
             return 0.0;
         }
@@ -1118,7 +1103,7 @@ impl Simulator {
         let delta = self.head_delta(j, along, field);
         let p = tape_at_with(TapeGeometry::point(field, along, -delta * fmt.track_pitch(), fmt), &self.knobs.tape, false, flakes);
         let seed = self.knobs.tape.seed;
-        let d = (p.lift + dk.wear_spacing_at(h, field, along, seed) + dk.baseline_dirt_at(h, seed, field) + heads[h].debris + p.film.max(heads[h].grease)) as f64 + self.slack_spacing(along);
+        let d = (p.lift + dk.wear_spacing_at(h, field, along, seed) + dk.baseline_dirt_at(h, seed, field) + heads[h].debris + p.film.max(heads[h].grease)) as f64 + self.slack_spacing(j, along);
         let mut a = (p.output * dk.efficiency(h)) as f64 * fmt.channel_gain(mhz, d, dk.gap(h) as f64);
         if mhz < 1.0 {
             a *= dk.color_boost(h, &self.knobs.tape) as f64;
@@ -1236,7 +1221,7 @@ impl Simulator {
                     origin_base: origin.base,
                     origin_offset: origin.offset,
                     along0: along as f32,
-                    spacing: k.deck.wear_spacing_at(h, field, along, k.tape.seed) + k.deck.baseline_dirt_at(h, k.tape.seed, field) + heads[h].debris + self.slack_spacing(along) as f32,
+                    spacing: k.deck.wear_spacing_at(h, field, along, k.tape.seed) + k.deck.baseline_dirt_at(h, k.tape.seed, field) + heads[h].debris + self.slack_spacing(j, along) as f32,
                     grease: heads[h].grease,
                     gain: k.deck.efficiency(h),
                     head: h as u32,
@@ -1462,6 +1447,69 @@ mod tests {
         assert!(reference.color_on && reference.envelope > 0.0 && reference.envelope < 0.5);
         for _ in 0..24 { burst(&mut reference, 1.0); }
         assert!((reference.gain * reference.envelope - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tension_retains_the_calibrated_head_switch_jump() {
+        let raster = Raster::new(320, 240);
+        let samples = |knob: f64| {
+            let mut settings = GlitchSettings::default();
+            settings.values.insert("vcr".into(), 1.0);
+            settings.values.insert("back_tension".into(), knob);
+            let mut sim = Simulator::new(raster);
+            let mut out = Vec::new();
+            let mut between = 0.0f64;
+            let l = raster.total_lines() as i64;
+            for n in 1..=45 {
+                let t = 1.25 + n as f64 / T::FIELD_RATE;
+                sim.advance(t, &settings);
+                let f = ((t + Simulator::WARMUP) * T::FIELD_RATE) as i64 - 2;
+                let sw = f * l + l - sim.switch_lead();
+                out.push(sim.timebase_error(sw) - sim.timebase_error(sw - 1));
+                between = between.max((sim.timebase_error(sw - 2) - sim.timebase_error(sw - 1)).abs());
+            }
+            (out, between)
+        };
+        let mean = |a: &[f64]| a.iter().sum::<f64>() / a.len() as f64;
+        let spread = |a: &[f64]| (a.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - a.iter().copied().fold(f64::INFINITY, f64::min)) / mean(a).abs();
+        let one = samples(super::super::tape::knob_for_amount_gain(1.0, TransportParams::TENSION_TOP_END));
+        assert!((mean(&one.0) + 13.3).abs() < 2.2, "{:?}", mean(&one.0));
+        assert!(one.1 < 0.15);
+        assert!((mean(&samples(0.5).0) + 6.7).abs() < 1.1);
+        let tight = samples(1.0).0;
+        let slack = samples(-1.0).0;
+        assert!((mean(&tight) + 53.0).abs() < 9.0);
+        assert!(mean(&slack) > 30.0);
+        assert!(spread(&slack) > 0.3, "slack spread {}", spread(&slack));
+        assert!(spread(&tight) < 0.25, "tight spread {}", spread(&tight));
+    }
+
+    #[test]
+    fn slack_contact_and_skew_share_the_same_instantaneous_tension() {
+        let raster = Raster::new(320, 240);
+        let mut settings = GlitchSettings::default();
+        settings.values.insert("vcr".into(), 1.0);
+        settings.values.insert("back_tension".into(), -0.5);
+        let mut sim = Simulator::new(raster);
+        let mut samples = Vec::new();
+        for n in 0..180 {
+            sim.advance(n as f64 / 60.0, &settings);
+            let j = sim.transport.line(sim.r as i64 - 1);
+            // At the entrance to the drum and below the high-slack knee,
+            // lift is proportional to the same tension that creates skew.
+            let line = sim.r as i64 - 1;
+            let lift = sim.slack_spacing(line, 0.0);
+            assert!((lift + 0.6 * j.tension).abs() < 1e-7);
+            assert!((sim.strain(line) - 8e-4 * j.tension).abs() < 1e-12);
+            samples.push(lift);
+        }
+        let min = samples.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = samples.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max - min > 0.04, "contact must breathe, not remain fixed");
+        settings.values.insert("back_tension".into(), 0.5);
+        sim.advance(3.25, &settings);
+        assert_eq!(sim.slack_spacing(sim.r as i64 - 1, 0.0), 0.0);
     }
 
     #[test]

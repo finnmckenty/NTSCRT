@@ -693,24 +693,10 @@ public final class ReceiverSimulator {
         return e
     }
 
-    /// The tape's stretch against the recording as line j plays. Wrong back
-    /// tension isn't steady: the tension arm and its band brake hunt, far
-    /// more when the tape is slack (nothing holds the arm against the reel's
-    /// wobble) than when it is tight. So the jump at the head switch changes
-    /// from field to field, the TV starts each picture a different distance
-    /// out, and the top of the picture waves from side to side — the "flag
-    /// waving" repair notes give as the sign of low back tension. The share
-    /// that wanders (±60% slack, ±15% tight) and its rates are choices.
-    ///
-    /// Plus what a sticky patch is doing to the tape there (StickyTape).
+    /// Current mechanical stretch, shared with the contact model below.
     private func strain(_ j: Int64) -> Double {
-        let tr = knobs.transport
-        let sticky = transport.line(j).strain
-        guard tr.strain != 0 else { return sticky }
-        let t = fieldTime(j)
-        let hunt = tr.tension < 0 ? 0.6 : 0.15
-        return sticky + tr.strain * (1 + hunt * (0.65 * GlitchRandom.value(seed, 44, t * 2.3)
-                                                 + 0.35 * GlitchRandom.value(seed, 45, t * 7.1)))
+        let line = transport.line(j)
+        return line.strain + 8e-4 * line.tension
     }
 
     /// The drum's speed wavering, as time-base error (µs).
@@ -840,8 +826,8 @@ public final class ReceiverSimulator {
     /// Vertical hold knob's look, not this one's — and instead reaches
     /// further into the sweep: the top of the picture sinks into noise
     /// over a taller and taller band. Both are choices.
-    private func slackSpacing(_ along: Double) -> Double {
-        let slack = max(0, -knobs.transport.tension)
+    private func slackSpacing(_ j: Int64, _ along: Double) -> Double {
+        let slack = min(4, max(0, -transport.line(j).tension))
         guard slack > 0 else { return 0 }
         // The tape lifts most where it wraps onto the drum — the start of
         // the sweep, the top of the picture — and a little where it leaves.
@@ -869,7 +855,7 @@ public final class ReceiverSimulator {
                                knobs.tape, detail: false, flakes: flakes)
         let d = Double(p.lift + dk.wearSpacing(h, field: read.field, along: read.along, seed: knobs.tape.seed)
                        + dk.baselineDirt(h, seed: knobs.tape.seed, field: read.field)
-                       + heads[h].debris + max(p.film, heads[h].grease)) + slackSpacing(read.along)
+                       + heads[h].debris + max(p.film, heads[h].grease)) + slackSpacing(j, read.along)
         var a = Double(p.output * dk.efficiency(h)) * tapeFormat.channelGain(mhz: mhz, spacing: d, gap: Double(dk.gap(h)))
         if mhz < 1 { a *= Double(dk.colorBoost(h, tape: knobs.tape)) }
         let r = fmt.read(delta: delta)
@@ -973,7 +959,7 @@ public final class ReceiverSimulator {
                 originBase: origin.base, originOffset: origin.offset, along0: Float(read.along),
                 spacing: k.deck.wearSpacing(h, field: read.field, along: read.along, seed: k.tape.seed)
                     + k.deck.baselineDirt(h, seed: k.tape.seed, field: read.field) + heads[h].debris
-                    + Float(slackSpacing(read.along)),
+                    + Float(slackSpacing(j, read.along)),
                 grease: heads[h].grease,
                 gain: k.deck.efficiency(h),
                 head: UInt32(h),

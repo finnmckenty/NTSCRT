@@ -48,7 +48,7 @@ public struct TransportParams: Equatable {
     /// strain of ~0.85 N more tension on a VHS tape's 0.24 mm² of PET at
     /// tension 1 — a 13 µs jump at the head switch; 53 µs at the knob's end
     /// (0.3% longer: a tape a deck has stretched). The steady part: the
-    /// tension arm hunts around it (ReceiverSimulator.strain).
+    /// tension arm hunts around it (TransportSimulator.Line).
     public var strain: Double { 8e-4 * tension }
 
     public var searching: Bool { search > 1.02 }
@@ -94,6 +94,9 @@ final class TransportSimulator {
         /// How much a sticky patch is stretching the tape here (strain, on
         /// top of the back tension's).
         var strain = 0.0
+        /// Instantaneous supply-reel back tension, relative to the recording.
+        /// The same value controls stretch and loss of contact at the drum.
+        var tension = 0.0
     }
 
     fileprivate struct State {
@@ -101,6 +104,8 @@ final class TransportSimulator {
         var trim = 0.0
         var recording = false
         var delta = 0.0                 // servo-held tape position error, pitches
+        var travel = 0.0                // mm transported, continuous across speed edits
+        var mechanicalPosition: Double? // last rotating-component displacement (mm)
         var speed = 0.0                 // capstan speed correction, pitches per frame
         var kick = 0.0                  // this frame's phase correction, pitches
         var integ = 0.0                 // servo's integral term
@@ -168,7 +173,10 @@ final class TransportSimulator {
 
     /// Play on through signal line j.
     func advance(through j: Int64) {
-        if s.lines.isEmpty { s.line = j - 1 }
+        if s.lines.isEmpty {
+            s.line = j - 1
+            s.travel = Double(j - 1) / Double(linesPerField) * params.format.advancePerField * params.search
+        }
         while s.line < j { step(s.line + 1) }
     }
 
@@ -185,7 +193,22 @@ final class TransportSimulator {
         let t = Double(j) * NTSCTiming.line * 1e-6
         let motor = 0.004 * (2 * GlitchRandom.uniform(seed, 69, 0) - 1)
             + 0.006 * GlitchRandom.value(seed, 60, t / 3)
-        s.delta += (motor + s.speed + s.kick) / Double(2 * L)
+        // Advance the rotating hardware in physical tape distance, not in
+        // raster lines or frame count. The servo sees the position disturbance
+        // as it develops; it is not an extra displacement after the servo.
+        let distance = advance * p.search / Double(L)
+        let oldTravel = s.travel
+        s.travel += distance
+        var mechanical = 0.0
+        if p.flutter > 0 {
+            let before = s.mechanicalPosition ?? TransportMotion.longitudinal(oldTravel, seed: seed)
+            let after = TransportMotion.longitudinal(s.travel, seed: seed)
+            mechanical = p.flutter * (after - before) / advance
+            s.mechanicalPosition = after
+        } else {
+            s.mechanicalPosition = nil
+        }
+        s.delta += (motor + s.speed + s.kick) / Double(2 * L) + mechanical
         // A sticky patch under the guides: the tape is held back.
         let x = Double(f) * advance + Double(jf) / Double(L) * advance        // tape position, mm
         let grab = StickyTape.at(x, tape)
@@ -194,9 +217,9 @@ final class TransportSimulator {
         // next half second: the tracking sags and recovers).
         if grab.hold > 0 { s.delta -= StickyTape.slip * grab.hold / Double(L) }
 
-        // The pinch roller's wobble, too fast for the servo (residual).
-        let wobble = p.flutter * 0.03 * GlitchRandom.value(seed, 65, t * 3.5)
-        let delta = s.delta + wobble
+        let delta = s.delta
+        let seconds = Double(j) / (Double(L) * NTSCTiming.fieldRate)
+        let tension = TransportMotion.tension(p.tension, travel: s.travel, seconds: seconds, seed: seed)
         let alpha = p.format.trackOffsetLines
         // Soft-limited to under half a line: past that the heads are on the
         // next track and the picture is noise anyway.
@@ -209,7 +232,7 @@ final class TransportSimulator {
         if grab.squeal > 0 {
             tbe += grab.squeal * sin(2 * .pi * grab.pitch * t + 1.5 * GlitchRandom.value(seed, 106, t * 40))
         }
-        let line = Line(delta: delta, tbe: tbe, strain: grab.strain)
+        let line = Line(delta: delta, tbe: tbe, strain: grab.strain, tension: tension)
         if s.lines.count < cap {
             s.lines.append(line)
         } else {
@@ -306,6 +329,59 @@ final class TransportSimulator {
         s.speed = -s.integ
         s.kick = -0.377 * e
         s.integ = min(0.15, max(-0.15, s.integ + 0.0986 * e))
+    }
+}
+
+
+/// Reduced-order mechanical transport. Dimensions and amplitudes are choices
+/// for a plausible worn cassette deck, not measurements of a particular VCR.
+/// All phases are driven by accumulated tape travel, so SP/LP/EP and search
+/// change their rates without resetting their phases. A reel progressively
+/// unwinds; after the hub, continue at hub radius (the simulator is not an
+/// end-of-tape switch).
+enum TransportMotion {
+    static let capstanDiameter = 4.75       // mm
+    static let rollerDiameter = 13.0       // mm
+    static let reelStartRadius = 39.0      // mm
+    static let reelHubRadius = 15.0        // mm
+    static let tapeThickness = 0.019       // mm
+
+    static func reelTurns(_ travel: Double) -> Double {
+        let end = Double.pi * (reelStartRadius * reelStartRadius - reelHubRadius * reelHubRadius) / tapeThickness
+        let x = min(end, max(0, travel))
+        let radius = sqrt(reelStartRadius * reelStartRadius - tapeThickness * x / .pi)
+        // Rationalized form of (R0 - radius)/thickness avoids cancellation.
+        let turns = x / (.pi * (reelStartRadius + radius))
+        return turns + max(0, travel - end) / (2 * .pi * reelHubRadius)
+    }
+
+    private static func wave(_ turns: Double, _ seed: UInt64, _ purpose: UInt64) -> Double {
+        sin(2 * .pi * (turns + GlitchRandom.uniform(seed, purpose, 0)))
+    }
+
+    /// Position error in mm, before tracking correction: shaft eccentricity
+    /// and roller unevenness, with a weaker harmonic for a worn rubber spot.
+    /// At SP these are a few hundredths of a track pitch; EP is narrower.
+    static func longitudinal(_ travel: Double, seed: UInt64) -> Double {
+        let capstan = travel / (.pi * capstanDiameter)
+        let roller = travel / (.pi * rollerDiameter)
+        return 0.010 * wave(capstan, seed, 160)
+             + 0.013 * wave(roller, seed, 161)
+             + 0.004 * wave(2 * roller, seed, 162)
+             + 0.006 * wave(reelTurns(travel), seed, 163)
+    }
+
+    /// A supply reel's eccentricity and a tension arm seeking its balance.
+    /// Slack is less constrained than tight tape. Retain the existing mean
+    /// and calibrated hunt envelope, exchanging part of the stochastic
+    /// wander for a slowly changing reel cycle. Zero stays exactly zero.
+    static func tension(_ bias: Double, travel: Double, seconds: Double, seed: UInt64) -> Double {
+        guard bias != 0 else { return 0 }
+        let hunt = bias < 0 ? 0.6 : 0.15
+        let wander = 0.65 * GlitchRandom.value(seed, 44, seconds * 2.3)
+                   + 0.35 * GlitchRandom.value(seed, 45, seconds * 7.1)
+        let reel = wave(reelTurns(travel), seed, 163)
+        return bias * (1 + hunt * (0.82 * wander + 0.18 * reel))
     }
 }
 

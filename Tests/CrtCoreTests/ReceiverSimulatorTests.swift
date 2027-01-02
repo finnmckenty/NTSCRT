@@ -378,10 +378,12 @@ extension ReceiverSimulatorTests {
         let L = Int64(raster.totalLines)
         func jumps(_ knob: Double) -> (jump: [Double], between: Double) {
             let sim = ReceiverSimulator(raster: raster)
-            sim.advance(to: 2.0, settings: GlitchSettings(values: ["vcr": 1, "back_tension": knob]))
-            let last = Int64((2.0 + ReceiverSimulator.warmup) * NTSCTiming.fieldRate) - 2
+            let settings = GlitchSettings(values: ["vcr": 1, "back_tension": knob])
             var out: [Double] = [], between = 0.0
-            for f in (last - 40)...last {
+            for n in 1...45 {
+                let time = 1.25 + Double(n) / NTSCTiming.fieldRate
+                sim.advance(to: time, settings: settings)
+                let f = Int64((time + ReceiverSimulator.warmup) * NTSCTiming.fieldRate) - 2
                 let sw = f * L + L - Int64((3.5 * raster.scale).rounded())
                 out.append(sim.timebaseError(sw) - sim.timebaseError(sw - 1))
                 between = max(between, abs(sim.timebaseError(sw - 2) - sim.timebaseError(sw - 1)))
@@ -421,6 +423,31 @@ extension ReceiverSimulatorTests {
         let clean = loss([:]), on = loss(["tape_dropouts": 1]), off = loss(["tape_dropouts": 1, "dropout_compensation": 0])
         XCTAssertEqual(on, clean, accuracy: 0.002, "compensated: sync as on a tape without flaws")
         XCTAssertGreaterThan(off, on + 0.02, "uncompensated: \(off) of the sync lost, against \(on)")
+    }
+
+    func testTransportMotionFollowsTapeTravel() {
+        let early = TransportMotion.reelTurns(1000) - TransportMotion.reelTurns(0)
+        let late = TransportMotion.reelTurns(151000) - TransportMotion.reelTurns(150000)
+        XCTAssertGreaterThan(late, early * 1.25)
+        let seed: UInt64 = 0x4E54_5343_5254
+        let l = 260
+        let settings = GlitchSettings(values: ["vcr": 1, "back_tension": -0.5, "transport_flutter": 0.5])
+        let tr = TransportSimulator(linesPerField: l, seed: seed, settings: settings)
+        tr.advance(through: 0)
+        var samples: [Double] = []
+        for f in 1...180 {
+            tr.advance(through: Int64(f * l))
+            samples.append(tr.line(Int64(f * l)).tension)
+        }
+        XCTAssertGreaterThan(samples.max()! - samples.min()!, 0.08)
+        XCTAssertTrue(samples.allSatisfy { $0 < 0 })
+        let snap = tr.snapshot()
+        tr.advance(through: Int64(200 * l))
+        let expected = tr.line(Int64(200 * l))
+        tr.restore(snap)
+        tr.advance(through: Int64(200 * l))
+        XCTAssertEqual(tr.line(Int64(200 * l)), expected)
+        XCTAssertEqual(TransportMotion.tension(0, travel: 800, seconds: 2, seed: seed), 0)
     }
 
     func testOlderLooksKeepTheirBackTension() {
